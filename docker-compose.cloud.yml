@@ -78,6 +78,7 @@ services:
       RESTREAM_MAX: ${RESTREAM_MAX:-4}
       RESTREAM_SOURCE: ${RESTREAM_SOURCE:-}
       REPLAY_ALLOW_HOSTS: ${REPLAY_ALLOW_HOSTS:-}
+      NOTIFY_WEBHOOK: ${NOTIFY_WEBHOOK:-}   # a Discord webhook: yellow-bar warnings and Relay events also go there
     volumes:
       - data:/data
 

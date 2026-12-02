@@ -1,5 +1,7 @@
 FROM python:3.12-alpine
-RUN apk add --no-cache ffmpeg && pip install --no-cache-dir "boto3>=1.35,<2"
+# deno + yt-dlp[default]: Relay asks YouTube for a live's stream URLs; without a JavaScript runtime yt-dlp is
+# down to one deprecated client. No upper bound on yt-dlp on purpose: YouTube changes, each build takes the current one.
+RUN apk add --no-cache ffmpeg deno && pip install --no-cache-dir "boto3>=1.35,<2" "yt-dlp[default]"
 WORKDIR /app
 COPY app/app.py app/index.html ./
 ENV DATA_DIR=/data PORT=8080 PYTHONUNBUFFERED=1

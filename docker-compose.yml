@@ -74,6 +74,7 @@ services:
       RESTREAM_MAX: ${RESTREAM_MAX:-4}
       RESTREAM_SOURCE: ${RESTREAM_SOURCE:-}
       REPLAY_ALLOW_HOSTS: ${REPLAY_ALLOW_HOSTS:-}
+      NOTIFY_WEBHOOK: ${NOTIFY_WEBHOOK:-}   # a Discord webhook: yellow-bar warnings and Relay events also go there
     ports:
       # loopback only by default: reach it through an HTTPS reverse proxy
       - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:8080"
