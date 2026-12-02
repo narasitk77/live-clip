@@ -905,6 +905,7 @@ function renderRelay() {
       ${s.video && run ? `<div>ไลฟ์ที่ดึง: <a href="https://www.youtube.com/watch?v=${esc(s.video.id)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(s.video.title || s.video.id)}</a></div>` : ''}
       ${s.text ? `<div class="${bad ? 'err' : 'dim'}">${esc(s.text)}</div>` : ''}
       ${s.held ? `<div style="color:var(--warn)">${esc(s.held)}</div>` : ''}
+      ${s.note ? `<div style="color:var(--warn)">${esc(s.note)}</div>` : ''}
       ${outs ? `<div class="dim">${esc(outs)}</div>` : ''}
       ${last ? `<div class="${s.last.status === 'failed' ? 'err' : 'dim'}">${esc(last)}</div>` : ''}
       ${f ? `<div class="${f.cls}">${esc(f.text)}</div>` : ''}

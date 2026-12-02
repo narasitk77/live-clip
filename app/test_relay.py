@@ -22,6 +22,8 @@ kind = ('version' if '--version' in a else 'find' if '--flat-playlist' in a else
         else 'state' if '--ignore-no-formats-error' in a else 'resolve')
 if kind == 'version':
     print('2026.11.23'); sys.exit(0)
+if not any(x.startswith('youtube:') and 'lang=th' in x for x in a):
+    sys.stderr.write('ERROR: asked without lang=th: the titles would come back translated\n'); sys.exit(9)
 plan = json.load(open(d + '/yt.json')).get(kind) or [{'rc': 1, 'err': 'ERROR: no plan for ' + kind}]
 cnt = d + '/ytcount-' + kind
 n = int(open(cnt).read()) if os.path.exists(cnt) else 0
@@ -189,6 +191,7 @@ class Hook(BaseHTTPRequestHandler):
 hook = ThreadingHTTPServer(('127.0.0.1', 0), Hook)
 threading.Thread(target=hook.serve_forever, daemon=True).start()
 HOOK_URL = f'http://127.0.0.1:{hook.server_port}/hook'
+RELAY_DOORS = ['android', 'mweb,web_embedded', None]
 TP = 'https://www.youtube.com/@TPchannel10'
 V1, V2, V3 = 'aaaaaaaaaa1', 'bbbbbbbbbb2', 'ccccccccc_3'
 SITTING = '[Live] การประชุมสภาผู้แทนราษฎร | 26 พฤศจิกายน 2569'
@@ -274,6 +277,12 @@ def end(sid):
     until(lambda: not app.RESTREAM_RUN, what='its outputs to end')
 
 
+def at(day, hh, mm=0):
+    # a week far from the day the test runs on: 6 Jan 2031 is a Monday, so day 2 is its Wednesday,
+    # day 3 its Thursday, day 9 next Wednesday
+    return (datetime(2031, 1, 6, hh, mm, tzinfo=app.BKK) + app.timedelta(days=day)).timestamp()
+
+
 def main():
     # ---- off until the server is set up for it ----
     assert 'RESTREAM_PIN' in app.relay_off(), 'no PIN: off'
@@ -312,19 +321,18 @@ def main():
     assert s0['url'] == TP and s0['keywords'] == ['ประชุมสภา', 'วุฒิสภา'] and s0['note'] is None, s0
     nxt = datetime.fromtimestamp(s0['next'], app.BKK)
     assert nxt.weekday() == other and (nxt.hour, nxt.minute) == (8, 0) and s0['next'] > NOW, 'the server says when it starts next'
-    hhmm = f'{max(today.hour - 1, 0):02d}:00'
-    if today.hour >= 1 and today.hour < 21:
-        inside = app.save_relay_source({'name': 'เลยเวลา', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': hhmm, 'days': [today.weekday()],
-                                        'wait_minutes': 180})
-        assert inside['note'] and inside['last_fired'] == app.relay_today(NOW), 'saved inside today\'s window: it does not start by itself'
-        assert not app.relay_due(app.get_source(inside['id']), NOW)
-        app.delete_relay_source(inside['id'])
+    inside = app.save_relay_source({'name': 'เลยเวลา', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': '08:00', 'days': [2],
+                                    'wait_minutes': 180}, now=at(2, 9, 30))
+    assert inside['note'] and inside['last_fired'] == app.relay_today(at(2, 9, 30)), 'saved inside the day\'s window: it does not start by itself'
+    assert not app.relay_due(app.get_source(inside['id']), at(2, 9, 31)) and inside['next'] == at(9, 8)
+    app.delete_relay_source(inside['id'])
     app.delete_relay_source(s0['id'])
 
     # ---- three answers from YouTube: found, none, could not ask ----
     src = {'url': TP, 'keywords': ['ประชุมสภา']}
     plan()
     assert app.relay_find(src) == ('found', [{'id': V1, 'title': SITTING}])
+    assert asked('live') == 0, 'a list that shows a live is believed: the /live page is not asked on top'
     plan(find=[{'rc': 0, 'out': rows((V1, 'is_live', '[Live] การ​ประชุมสภา'))}])
     assert app.relay_find(src)[0] == 'found', 'a title pasted with a zero-width character still matches'
     plan(find=[{'rc': 0, 'out': rows((V3, 'is_live', '[Live] การประชุมวุฒิสภา'), (V1, 'was_live', SITTING))}])
@@ -335,7 +343,6 @@ def main():
     assert kind == 'unknown' and 'not a bot' in why and 'https://' not in why, why
     plan(find=[{'rc': 0, 'out': ''}])
     assert app.relay_find(src)[0] == 'unknown', 'no rows at all is "could not ask", not "nothing live"'
-    assert asked('live') == 0, 'a list that shows a live is believed: the /live page is not asked on top'
     # the list shows no live. Asked in Thai that is also how it looks when it stopped marking lives, so the
     # channel's /live page decides, and only its clear "not live" makes it "none"
     plan(find=[QUIET])
@@ -363,6 +370,7 @@ def main():
     # who is asked, for what, in which order: the one-stream source first, the costly two-stream one last
     def doors():
         return [x.split(' ')[1] for x in (tmp / 'ytcalls').read_text().splitlines() if x.startswith('resolve ')]
+    assert RELAY_DOORS == [c for c, _ in app.RELAY_ASKS]
     plan(resolve=[resolved(two=False)])
     kind, info = app.relay_resolve(V1)
     assert kind == 'ok' and len(info['urls']) == 1 and info['note'] is None and doors() == ['android'], (info, doors())
@@ -399,6 +407,7 @@ def main():
     assert refused(lambda: app.start_relay('9' * 32), BadRequest)
     app.start_relay(s1, auto=False)
     until(lambda: view(s1)['status'] == 'pulling', what='the first picture')
+    until(lambda: (app.get_source(s1).get('running') or {}).get('picture_at'), what='the run\'s progress on disk')
     v = view(s1)
     assert v['video'] == {'id': V1, 'title': SITTING} and v['deadline'] > time.time() and v['by'] == 'user', v
     cmd = pulls()[0]
@@ -407,6 +416,7 @@ def main():
     assert cmd.index('-isync') > cmd.index('-i'), '-isync belongs to the second input'
     assert '/itag/234/' in cmd[cmd.index('-i') + 1] and cmd[cmd.index('-map') + 1] == '1:v:0', \
         'the audio is opened first: seconds of video alone at the head of the stream make MediaMTX close the connection'
+    assert cmd.index('-probesize') < cmd.index('-i') and cmd[cmd.index('-probesize') + 1] == '8192'
     assert cmd.index('-analyzeduration') < cmd.index('-i') and cmd[cmd.index('-analyzeduration') + 1] == '200000', \
         'the audio is opened on the head of its first segment only: read further, ffmpeg stamps the sound a segment late'
     assert f'publish:{STAGE}:relay:relay-publish-pass' in cmd[-1] and 'passphrase=srt-secret-phrase' in cmd[-1]
@@ -587,10 +597,6 @@ def main():
     app.delete_relay_source(s3)
 
     # ---- the schedule ----
-    def at(day, hh, mm=0):
-        # a week far from the day the test runs on (saving inside today's window marks today as done):
-        # 6 Jan 2031 is a Monday, so day 2 is its Wednesday, day 3 its Thursday, day 9 next Wednesday
-        return (datetime(2031, 1, 6, hh, mm, tzinfo=app.BKK) + app.timedelta(days=day)).timestamp()
     assert datetime(2031, 1, 6).weekday() == 0
     sch = {'at': '08:00', 'days': [2, 3], 'wait_minutes': 120, 'last_fired': None}
     assert not app.relay_due(sch, at(2, 7, 59)) and app.relay_due(sch, at(2, 8, 0)) and app.relay_due(sch, at(2, 9, 59))
@@ -763,14 +769,15 @@ def main():
     HOOK.clear()
     app.relay_tick(at(wd, 8, 0))
     app.relay_tick(at(wd, 8, 1))
-    until(lambda: any('ตามตาราง' in m and 'กำลังดึงอยู่แล้ว' in m for m in HOOK), what='the notice that the round is waiting')
+    until(lambda: any('นับรอบที่ดึงอยู่เป็นรอบของวันนี้' in m for m in HOOK), what='the notice that this run is today\'s round')
     time.sleep(0.2)
-    assert sum('ตามตาราง' in m for m in HOOK) == 1 and app.get_source(s8)['last_fired'] is None, \
-        'a run by hand is not the scheduled round: said once, and the round is not spent on it'
-    end(s8)
+    assert sum('ตามตาราง' in m for m in HOOK) == 1 and app.get_source(s8)['last_fired'] == app.relay_today(at(wd, 8, 0)), \
+        'the run of this source that is on when its time comes IS today\'s round: said once'
+    assert app.RELAY_RUN[s8]['chain'] == at(wd, 8, 0), 'and its 24 hours count from the schedule time'
+    end(s8)                                              # a person stops it, inside the window
     app.relay_tick(at(wd, 8, 5))
-    until(lambda: s8 in app.RELAY_RUN and view(s8)['by'] == 'schedule', what='the scheduled round once the stage is free')
-    end(s8)
+    time.sleep(0.3)
+    assert not app.RELAY_RUN and not pulling(), 'a Stop inside the window is not undone by the schedule 20 seconds later'
     app.RESTREAM_PIN = ''
     app.relay_tick(at(wd, 9, 0))
     assert 'ตารางเวลาที่ตั้งไว้จะไม่เริ่ม' in app.WARNINGS.get('relayoff', ''), 'switched off with a schedule saved: said, not skipped in silence'
@@ -778,16 +785,15 @@ def main():
     app.relay_tick(at(wd, 11, 0))
     assert 'relayoff' not in app.WARNINGS and not app.RELAY_RUN
     app.delete_relay_source(s8)
-    d0 = datetime.fromtimestamp(time.time(), app.BKK)
-    if d0.hour < 20:
-        body = {'name': 'วันนี้', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': f'{d0.hour + 2:02d}:00', 'days': [d0.weekday()], 'wait_minutes': 30}
-        s9 = app.save_relay_source(body)['id']
-        app.set_source(s9, last_fired=app.relay_today(time.time()))     # this morning's round ran already
-        assert datetime.fromtimestamp(view(s9)['next'], app.BKK).date() != d0.date(), 'the next start shown is one that will happen'
-        again = app.save_relay_source({**body, 'id': s9})
-        assert again['last_fired'] is None and datetime.fromtimestamp(again['next'], app.BKK).date() == d0.date(), \
-            'saved with a start still ahead today: today\'s round is wanted'
-        app.delete_relay_source(s9)
+    body = {'name': 'วันนี้', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': '13:00', 'days': [2], 'wait_minutes': 30}
+    s9 = app.save_relay_source(body, now=at(2, 9, 0))['id']
+    day = app.relay_today(at(2, 9, 0))
+    app.set_source(s9, last_fired=day, skipped=day)          # this morning's round ran already, and was told the stage was busy
+    assert app.relay_next(app.get_source(s9), at(2, 9, 0)) == at(9, 13), 'the next start shown is one that will happen'
+    again = app.save_relay_source({**body, 'id': s9}, now=at(2, 9, 0))
+    assert again['last_fired'] is None and again['next'] == at(2, 13) and app.get_source(s9)['skipped'] is None, \
+        'saved with a start still ahead today: today\'s round is wanted, and a busy stage will be said again'
+    app.delete_relay_source(s9)
     plan()
     s10 = source(name='ยาว', max_hours=0.5, repeat=True)
     t0 = time.time()            # a chain that began almost 24 h ago: this run gets what is left of them, not its own hours
@@ -798,12 +804,133 @@ def main():
     assert s10 not in app.RELAY_RUN and 'ไม่ดึงใหม่เอง' in view(s10)['last']['text'], 'the end of the chain is said, not dressed as a routine cut'
     until(lambda: not pulling(), what='its pull to end')
     app.delete_relay_source(s10)
-    fake = {'id': 'f' * 32, 'proc': object(), 'next_info': None, 'refreshing': True}
+    fake = {'id': 'f' * 32, 'proc': object(), 'next_info': None, 'refreshing': True, 'stop': threading.Event(), 'tool': None}
     plan()
     app.relay_refresh(fake, V1, object())
     assert fake['next_info'] is None and fake['refreshing'] is True, 'URLs fetched for an ffmpeg that has ended are not swapped into its successor'
     app.relay_refresh(fake, V1, fake['proc'])
     assert fake['next_info']['urls']
+
+    # ---- a relay that fails takes the outputs it started down with it, as the system's doing ----
+    HOOK.clear()
+    app.NOTIFY_SENT.clear()
+    plan(pull=['air1.5', 'refuse'])
+    s13 = source(name='ล้มกลางอากาศ', out=[da, db])
+    app.start_relay(s13, auto=True)
+    until(lambda: len(app.get_source(s13).get('out_started') or []) == 2, what='both outputs to be started by the relay')
+    until(lambda: s13 not in app.RELAY_RUN, timeout=10, what='the relay to fail')
+    assert view(s13)['last']['status'] == 'failed', view(s13)['last']
+    until(lambda: dest(da)['status'] == 'stopped' and dest(db)['status'] == 'stopped', what='its outputs to be taken down')
+    assert dest(da)['by'] == 'system' and 'ตัวดึงสัญญาณ (Relay) ล้มเหลว' in dest(da)['text'], dest(da)
+    app.restream_state([STAGE])
+    assert sum(k.startswith('rs:') and k.endswith(':end') for k in app.WARNINGS) == 2, 'and each stands in the yellow bar: not a planned stop'
+    until(lambda: any('ล้มกลางอากาศ' in m and 'ล้มเหลว' in m for m in HOOK), what='the failure outside the page')
+    # the same source fails again a moment later: inside the hold-off of its key, and still said
+    plan(find=[BOT])
+    app.save_relay_source({'id': s13, 'name': 'ล้มกลางอากาศ', 'url': TP, 'keywords': ['ประชุมสภา'], 'wait_minutes': 5})
+    app.start_relay(s13, auto=False)
+    until(lambda: s13 not in app.RELAY_RUN and view(s13)['last'], what='the second failure')
+    until(lambda: sum('ล้มกลางอากาศ' in m and 'ล้มเหลว' in m for m in HOOK) == 2, what='the second failure outside the page too')
+    # the webhook is down when a run fails: the alarm is owed, and goes out when the loop next works the bar out
+    HOOK.clear()
+    HOOK_OK[0] = False
+    app.start_relay(s13, auto=False)
+    until(lambda: s13 not in app.RELAY_RUN and view(s13)['last'], what='the third failure')
+    until(lambda: f'relay:{s13}' not in app.NOTIFY_SENT, what='the undelivered alarm to be forgotten as sent')
+    HOOK_OK[0] = True
+    app.relay_loop_once(7)
+    until(lambda: any('ล้มกลางอากาศ' in m and 'ล้มเหลว' in m for m in HOOK), what='the alarm once the webhook is back')
+    app.delete_relay_source(s13)
+    app.sync_warnings('rs:', {})
+
+    # ---- the loop: the schedule every 10th turn, the alerts every 15th, with no page open ----
+    ticks, real_tick = [], app.relay_tick
+    app.relay_tick = lambda: ticks.append(1)
+    app.relay_loop_once(0)
+    app.relay_loop_once(1)
+    assert ticks == [1], 'the schedule runs from the loop, on its own turns'
+
+    def boom():
+        raise OSError('sources.json')
+    app.relay_tick = boom
+    app.relay_loop_once(10)
+    app.relay_tick = lambda: None
+    app.relay_loop_once(11)
+    assert 'ตารางเวลาอาจไม่ทำงาน' in app.WARNINGS.get('relayloop', ''), 'a schedule that could not run stays in the bar until it has run'
+    app.relay_loop_once(20)
+    assert 'relayloop' not in app.WARNINGS
+    app.relay_tick = real_tick
+    HOOK.clear()
+    app.NOTIFY_SENT.clear()
+    app.sync_warnings('rs:', {f'rs:{STAGE}:{da}': f'Restream {STAGE} → YouTube: ส่งไม่นิ่งมาตั้งแต่ 03:00'})
+    until(lambda: any('ส่งไม่นิ่ง' in m for m in HOOK), what='the "not holding" alert')
+    app.set_dest(STAGE, da, last={'status': 'failed', 'text': 'ปลายทางไม่รับ', 'at': time.time(), 'air': 0, 'by': None})
+    app.relay_loop_once(7)          # nobody has the page open: the loop works the bar out
+    until(lambda: any('ล้มเหลว' in m and 'ปลายทางไม่รับ' in m for m in HOOK), what='the output\'s end, after "not holding" on the same destination')
+    app.set_dest(STAGE, da, last=None)
+    app.restream_state([STAGE])
+    # a warning that comes back inside the hold-off is sent when the hold-off is over, not never
+    HOOK.clear()
+    app.NOTIFY_SENT.clear()
+    app.set_warning('rec:main', 'main: รับสัญญาณอยู่แต่ไม่ได้บันทึกบัฟเฟอร์')
+    def rec():
+        return sum('ไม่ได้บันทึกบัฟเฟอร์' in m for m in HOOK)
+    until(lambda: rec() == 1, what='the first alert')
+    app.set_warning('rec:main', None)
+    app.set_warning('rec:main', 'main: รับสัญญาณอยู่แต่ไม่ได้บันทึกบัฟเฟอร์')
+    app.warn_owed()
+    time.sleep(0.2)
+    assert rec() == 1, 'inside the hold-off: not yet'
+    app.NOTIFY_SENT['rec:main'] -= app.NOTIFY_AGAIN + 1          # ten minutes later it still stands
+    app.warn_owed()
+    until(lambda: rec() == 2, what='the alert that was held back')
+    app.set_warning('rec:main', None)
+
+    # ---- a Stop that lands in the last question of the wait is a stop, not "could not ask until the wait ran out" ----
+    plan(find=[{'rc': 1, 'err': 'ERROR: [youtube] x: HTTP Error 429\n', 'sleep': 0.7}])
+    s14 = source(name='หยุดตอนท้าย', wait_minutes=5)
+    app.start_relay(s14, auto=False)
+    time.sleep(1.15)                    # the wait (1 s here) is over and the second question is in flight
+    assert asked('find') == 2 and app.RELAY_RUN[s14]['tool'] is not None, asked('find')
+    app.stop_relay(s14)
+    until(lambda: s14 not in app.RELAY_RUN, what='the stop')
+    assert view(s14)['last']['status'] == 'stopped' and f'relay:{s14}' not in app.WARNINGS, view(s14)['last']
+    app.delete_relay_source(s14)
+
+    # ---- bounds ----
+    plan(find=[QUIET])
+    s15 = source(name='เพดาน', wait_minutes=30)
+    t0 = time.time()
+    app.start_relay(s15, auto=False, chain=t0 - app.RELAY_REPEAT_MAX * app.RELAY_HOUR + 0.4)
+    until(lambda: s15 not in app.RELAY_RUN and view(s15)['last'], what='the search to end with the chain')
+    assert time.time() - t0 < 2, 'a search does not run past the end of its chain (its own wait is 6 s here)'
+    alive.touch()
+    app.set_source(s15, running={'by': 'schedule', 'origin': 'schedule', 'fired_at': time.time() - 100, 'chain': time.time() - 100,
+                                 'picture_at': None, 'deadline': None, 'video': None, 'out': []})
+    app.resume_relays()
+    assert s15 not in app.RELAY_RUN and 'หมดช่วงรอ' in view(s15)['last']['text'], 'a search whose wait ran out while the app was away is not taken up again'
+    app.delete_relay_source(s15)
+    app.RELAY_MISS_WINDOW = 0           # twenty missed segments, but spread over more than the window: not a dead source
+    plan(pull=['allmiss0.1', 'hang'])
+    s16 = source(name='ท่อนหายห่าง ๆ')
+    app.start_relay(s16, auto=False)
+    until(lambda: view(s16)['status'] == 'pulling', what='the pull')
+    time.sleep(0.6)
+    assert len(pulls()) == 1, 'misses outside the window do not kill the pull'
+    end(s16)
+    app.RELAY_MISS_WINDOW = 60
+    app.delete_relay_source(s16)
+    # a pull that holds for a moment and drops again, over and over: said, although each time it reads "pulling"
+    app.RELAY_FLAP_WINDOW = 30
+    plan(pull=['air0.4'])
+    s17 = source(name='ติด ๆ ดับ ๆ')
+    app.start_relay(s17, auto=False)
+    until(lambda: f'relayflap:{s17}' in app.WARNINGS, timeout=10, what='the warning that the pull is not holding')
+    assert s17 in app.RELAY_RUN and 'หลุด 4 ครั้ง' in app.WARNINGS[f'relayflap:{s17}']
+    end(s17)
+    assert f'relayflap:{s17}' not in app.WARNINGS
+    app.RELAY_FLAP_WINDOW = 600
+    app.delete_relay_source(s17)
 
     # ---- the yellow bar leaves the page ----
     HOOK.clear()
