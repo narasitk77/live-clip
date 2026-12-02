@@ -2181,7 +2181,7 @@ def source_view(src, now=None):
     v = {k: src.get(k) for k in ('id', 'name', 'url', 'keywords', 'at', 'days', 'wait_minutes', 'max_hours',
                                  'repeat', 'out', 'last_fired', 'last')}
     v.update(status='idle', text=None, since=None, video=None, kbps=None, held=None, out_text=None,
-             deadline=None, by=None, run_out=None, next=relay_next(src, now))
+             deadline=None, by=None, run_out=None, fired_at=None, next=relay_next(src, now))
     run = RELAY_RUN.get(src['id'])
     if run:
         status, text = run['status'], run['text']
@@ -2190,7 +2190,7 @@ def source_view(src, now=None):
             status, text = 'stalled', f'ไม่มีภาพเข้ามาจากต้นทาง {idle:.0f} วินาทีแล้ว'
         v.update(status=status, text=text, since=run['since'], video=run['video'], held=run['held'],
                  kbps=run['kbps'] if status == 'pulling' else None, out_text=run['out_text'],
-                 deadline=run['deadline'], by=run['by'], run_out=list(run['out']))
+                 deadline=run['deadline'], by=run['by'], run_out=list(run['out']), fired_at=run['fired_at'])
     elif src.get('running'):
         # the file says running but no thread is: its end could not be written
         v.update(status='failed', text='ตัวดึงหยุดไปโดยไม่ได้บันทึกสาเหตุ ดู log ของ web แล้วกดเริ่มใหม่')
@@ -2206,7 +2206,7 @@ def relay_state(now):
         # never "nothing saved": say so, and keep the row (and Stop button) of what is running
         error = f'อ่านรายการดึงสัญญาณ (Relay) ไม่ได้: {type(e).__name__}: {e}'
         with RESTREAM_LOCK:
-            sources = [source_view({'id': r['id'], 'name': r['name'], 'url': ''}, now) for r in RELAY_RUN.values()]
+            sources = [source_view(r['src'], now) for r in RELAY_RUN.values()]
     sync_warnings('relayfile', {'relayfile': error} if error else {})
     with RESTREAM_LOCK:
         used = len(RESTREAM_RUN) + len(REPLAY_RUN)
