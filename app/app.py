@@ -1901,7 +1901,8 @@ RELAY_FORMAT = 'bv*[vcodec^=avc1][height<=1080][protocol^=m3u8]+ba[protocol^=m3u
 #    behind a playlist of the last 3 segments. Nothing to align, 18 MB received for 17 MB of stream.
 #  - as the default clients: picture and sound as two streams, each behind a playlist of the last HOUR
 #    (4 MB) that ffmpeg fetches again for every 1 s segment: it works, in sync, but receives ~40 Mbps
-#    for a 3 Mbps stream. Kept only as the way through if the first doors close.
+#    for a 3 Mbps stream (relay_weigh measures it and the operator is told). Kept only as the way
+#    through if the first doors close.
 RELAY_ASKS = (('android', RELAY_MUXED), ('mweb,web_embedded', RELAY_MUXED), (None, RELAY_FORMAT))
 RELAY_MIN_HEIGHT = 720       # a lower rendition means YouTube held formats back: said, not sent on
 RELAY_MAX_SOURCES = 8
@@ -1915,6 +1916,7 @@ RELAY_HOUR, RELAY_MINUTE = 3600, 60   # test_relay.py shrinks both
 RELAY_RESOLVE_MAX = 6        # questions to YouTube about one video per 10 minutes, whatever the loop does
 RELAY_REFRESH = 300          # this long before the URLs expire: fetch new ones first, then swap
 RELAY_OUT_WAIT = 60          # auto-out waits this long for the stage to deliver before saying it could not start
+RELAY_HEAVY = 5              # Mbps of playlist reloads above which the operator is told what the pull costs
 RELAY_MISS_WINDOW = 60       # 20 segments that could not be fetched inside this many seconds: the source is gone
 RELAY_FLAP, RELAY_FLAP_WINDOW = 4, 600   # this many drops inside this many seconds: the pull is not holding, said
 RELAY_REPEAT_MAX = 24        # hours: a run and its repeats end this long after the first one started, at the latest
@@ -2089,12 +2091,29 @@ def relay_resolve(vid, run=None):
     if len(fs) == 1 and str(v.get('acodec') or 'none') == 'none':
         return 'unknown', 'YouTube ให้มาแต่ภาพ ไม่มีเสียง จึงไม่ส่งต่อ'
     exp = [int(m[1]) for m in (re.search(r'/expire/(\d{10})/', u) for u in urls) if m]
-    # a playlist of the last hour is fetched whole for every segment: said, because it is the server's bandwidth
-    note = ('YouTube ให้สัญญาณแบบย้อนหลังได้ (DVR) ตัวดึงจะใช้เน็ตขาเข้าสูงกว่าบิตเรตของภาพหลายเท่า'
-            if any('/playlist_type/DVR' in u for u in urls) else None)
+    extra = relay_weigh(urls)
+    note = (f'รายการไฟล์ของไลฟ์นี้ยาวมาก ตัวดึงจะรับข้อมูลเพิ่มราว {extra:.0f} Mbps นอกเหนือจากตัวภาพ ตลอดเวลาที่ดึง'
+            if extra and extra >= RELAY_HEAVY else None)
     return 'ok', {'urls': urls, 'title': info.get('title'), 'channel': info.get('channel'), 'height': v.get('height'),
                   'fps': v.get('fps'), 'kbps': round(v.get('tbr') or 0) or None, 'expire': min(exp) if exp else None,
                   'note': note}
+
+
+def relay_weigh(urls):
+    """Megabits per second that the playlists alone will cost. ffmpeg fetches a live playlist again for
+    every segment, and one that lists the last hour in 1 s segments is 4 MB: 40 Mbps received for a
+    3 Mbps stream (measured). Weighed, not guessed from the URL: a playlist marked DVR can be a small one
+    (also measured). None = could not tell; that is never a reason not to pull."""
+    total = 0.0
+    try:
+        for u in urls:
+            with urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'live-clip-relay/1'}), timeout=8) as r:
+                body = r.read(16 << 20)
+            every = re.search(rb'#EXT-X-TARGETDURATION:(\d+)', body)
+            total += len(body) * 8 / 1e6 / max(int(every[1]) if every else 1, 1)
+    except Exception:  # noqa: BLE001
+        return None
+    return total
 
 
 def relay_locate(src, run=None):
@@ -2817,17 +2836,22 @@ def relay_finish(run, final, cut):
             relay_alarm(sid, f'Relay "{run["name"]}" ครบเวลาแล้วแต่ดึงใหม่ไม่ได้: {e}')
 
 
-def stop_relay(sid, reason=None):
+def stop_relay(sid, reason=None, now=None):
     """Stop from the page or a phone: the outputs this relay started stop here, in this request, not
     when the relay's thread gets round to it (it may sit in a 45 s question to YouTube)."""
     with RESTREAM_LOCK:
         run = RELAY_RUN.get(sid)
         if not run:
             raise ClipError('รายการนี้ไม่ได้ดึงอยู่แล้ว')
-        note = None
+        note, now = None, now or time.time()
         try:
+            # A person's Stop on a source inside its own schedule window is a decision about that source
+            # today: the schedule must not start it again 20 s later. Said, because it spends the round.
+            spent = relay_due(get_source(sid) or {}, now)
+            if spent:
+                note = 'หยุดในช่วงเวลาตามตารางของรายการนี้ รอบตามตารางของวันนี้จึงจะไม่เริ่มเอง กด "เริ่มดึง" ถ้าต้องการ'
             # on disk BEFORE signalling: a restart in the next seconds must not bring it back
-            src = set_source(sid, running=None) or {}
+            src = set_source(sid, running=None, **({'last_fired': relay_today(now)} if spent else {})) or {}
         except (OSError, ValueError) as e:
             log.exception('relay %s: could not save the stop', sid[:8])
             src = {}

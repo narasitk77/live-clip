@@ -132,6 +132,7 @@ app.RELAY_STALL, app.RELAY_CONNECT = 0.5, 0.6
 app.RELAY_HOUR, app.RELAY_MINUTE = 2, 0.2    # max_hours 0.5 = 1 s; wait_minutes 5 = 1 s
 app.NOTIFY_WAIT, app.NOTIFY_AGAIN = 0.01, 600
 app.host_addrs = lambda host: {'142.250.66.108'}
+app.relay_weigh = lambda urls: 40.0 * len(urls) if any('/playlist_type/DVR' in u for u in urls) else 0.2   # no network here
 for d in (app.DVR, app.CLIPS, app.SETTINGS, app.REPLAYS, app.RESTREAM, app.RELAY, app.YOUTUBE):
     d.mkdir(parents=True, exist_ok=True)
 STAGE, NOW = app.RELAY_STAGE, time.time()
@@ -382,7 +383,11 @@ def main():
     plan(resolve=[nofmt, nofmt, resolved(kind='DVR')], state=[{'rc': 0, 'out': 'is_live\n'}])
     kind, info = app.relay_resolve(V1)
     assert kind == 'ok' and len(info['urls']) == 2 and doors() == ['android', 'mweb,web_embedded', '-'], doors()
-    assert 'DVR' in info['note'], 'the last door works but is heavy on the line: said'
+    assert '80 Mbps' in info['note'], 'the last door works but is heavy on the line: said, with what it costs'
+    plan(resolve=[resolved(two=False, kind='DVR')])
+    app.RELAY_HEAVY, heavy = 50, app.RELAY_HEAVY
+    assert app.relay_resolve(V1)[1]['note'] is None, 'a playlist marked DVR that weighs little is not called heavy'
+    app.RELAY_HEAVY = heavy
     plan(resolve=[nofmt], state=[{'rc': 0, 'out': 'was_live\n'}])
     assert app.relay_resolve(V1)[0] == 'notlive' and doors() == ['android'], 'a live that is over costs two questions, not four'
     plan(resolve=[resolved(two=False, sound='none')])
@@ -778,6 +783,16 @@ def main():
     app.relay_tick(at(wd, 8, 5))
     time.sleep(0.3)
     assert not app.RELAY_RUN and not pulling(), 'a Stop inside the window is not undone by the schedule 20 seconds later'
+    # started by hand INSIDE the window, before any tick has seen it, and stopped: that Stop spends the round too
+    app.set_source(s8, last_fired=None)
+    app.start_relay(s8, auto=False)
+    until(lambda: view(s8)['status'] == 'pulling', what='the pull by hand')
+    r = app.stop_relay(s8, now=at(wd, 8, 30))
+    assert 'รอบตามตารางของวันนี้' in r['note'] and app.get_source(s8)['last_fired'] == app.relay_today(at(wd, 8, 30)), r
+    until(lambda: s8 not in app.RELAY_RUN and not pulling(), what='the stop')
+    app.relay_tick(at(wd, 8, 31))
+    time.sleep(0.3)
+    assert not app.RELAY_RUN, 'a Stop on a source inside its own window is not undone by the schedule'
     app.RESTREAM_PIN = ''
     app.relay_tick(at(wd, 9, 0))
     assert 'ตารางเวลาที่ตั้งไว้จะไม่เริ่ม' in app.WARNINGS.get('relayoff', ''), 'switched off with a schedule saved: said, not skipped in silence'
