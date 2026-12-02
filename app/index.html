@@ -182,6 +182,7 @@
             <span>เริ่มเองเวลา</span> <input type="time" id="ryAt"> <span class="dim">(เว้นว่าง = ไม่ตั้งเวลา กดเริ่มเอง)</span>
             <span id="ryDays"></span>
           </div>
+          <div class="row"><span>เวลาเพิ่มในวันเดียวกัน</span> <input class="name" id="ryAtMore" placeholder="ไม่ใส่ก็ได้ เช่น 13:00, 18:00" autocomplete="off"></div>
           <div class="row">
             <span>ถ้ายังไม่พบ ค้นต่ออีก</span> <input type="number" id="ryWait" min="5" max="600" step="5"> <span>นาที</span>
             <span>· ดึงนานสุด</span> <input type="number" id="ryMax" min="0.5" max="12" step="0.5"> <span>ชม.</span>
@@ -190,7 +191,9 @@
           <div class="row"><span>ส่งออกเองเมื่อภาพเข้าเวที:</span> <span id="ryOut"></span></div>
           <div class="row"><button class="primary" id="rySave">บันทึก</button> <button id="ryCancel">ยกเลิก</button>
             <span id="ryFormMsg" class="err"></span></div>
-          <p class="dim" style="margin:4px 0 0">ตั้งเวลา + ส่งออกเอง = รอบที่ออกช่องเราได้โดยไม่มีใครกด จึงต้องมีคีย์เวิร์ด และต้องส่งแจ้งเตือนเข้า Discord ได้ ·
+          <p class="dim" style="margin:4px 0 0">หลายเวลาในวันเดียว: แต่ละเวลาต้องห่างกันอย่างน้อยเท่าช่วง "ค้นต่ออีก" · ดึงได้ทีละรอบ ถ้ารอบก่อนยังดึงอยู่ตอนถึงเวลาถัดไป
+            จะนับรอบที่ดึงอยู่เป็นรอบนั้น ไม่เริ่มใหม่และไม่เริ่มส่งออกเอง ·
+            ตั้งเวลา + ส่งออกเอง = รอบที่ออกช่องเราได้โดยไม่มีใครกด จึงต้องมีคีย์เวิร์ด และต้องส่งแจ้งเตือนเข้า Discord ได้ ·
             ถ้าพบไลฟ์ที่ตรงคีย์เวิร์ดมากกว่าหนึ่งรายการ หรือส่งแจ้งเตือนไม่ได้ ระบบจะดึงเข้าเวทีแต่ไม่ส่งออกเอง รอคนกด ·
             ช่องที่คนกดหยุดไปแล้วจะไม่ถูกเปิดกลับเอง</p>
         </div>
@@ -885,8 +888,8 @@ function renderRelay() {
     const info = [s.kbps ? (s.kbps / 1000).toFixed(1) + ' Mbps' : '', run && s.since ? `สถานะนี้ตั้งแต่ ${hm(s.since * 1000)}` : '',
       run && s.by ? RY_BY[s.by] || '' : '', s.deadline ? `ตัดเมื่อครบเวลา ${rsDay(s.deadline * 1000)}` : ''].filter(Boolean).join(' · ');
     const plan = [s.keywords && s.keywords.length ? `คีย์เวิร์ด: ${s.keywords.join(', ')}` : 'ไม่ตั้งคีย์เวิร์ด',
-      s.at ? `เริ่มเอง ${s.at} น. วัน ${s.days.map((d) => RY_DAYS[d]).join(' ')} (ค้นต่อได้อีก ${s.wait_minutes} นาที)` : 'ไม่ตั้งเวลา',
-      s.at && s.next ? `รอบถัดไป ${rsDay(s.next * 1000)}` : '',
+      s.at.length ? `เริ่มเอง ${s.at.join(', ')} น. วัน ${s.days.map((d) => RY_DAYS[d]).join(' ')} (ค้นต่อได้อีก ${s.wait_minutes} นาที)` : 'ไม่ตั้งเวลา',
+      s.at.length && s.next ? `รอบถัดไป ${rsDay(s.next * 1000)}` : '',
       `ดึงนานสุด ${s.max_hours} ชม.${s.repeat ? ' แล้วดึงใหม่' : ''}`,
       run ? '' : s.out && s.out.length ? `ส่งออกเอง: ${ryOutNames(s).join(', ')}` : 'ไม่ส่งออกเอง'].filter(Boolean).join(' · ');
     const last = !run && s.last ? `ครั้งล่าสุด ${rsDay(s.last.at * 1000)} ${RY[s.last.status] || s.last.status}: ${s.last.text || ''}` : '';
@@ -981,9 +984,9 @@ function ryOpenForm(s) {
   $('ryForm').hidden = false;
   $('ryFormTitle').textContent = s ? `แก้รายการ "${s.name}"` : 'เพิ่มรายการดึง';
   $('ryName').value = s ? s.name : ''; $('ryUrl').value = s ? s.url : ''; $('ryKw').value = s ? s.keywords.join(', ') : '';
-  $('ryAt').value = s && s.at ? s.at : ''; $('ryWait').value = s ? s.wait_minutes : 120; $('ryMax').value = s ? s.max_hours : 8;
+  $('ryAt').value = s && s.at.length ? s.at[0] : ''; $('ryAtMore').value = s ? s.at.slice(1).join(', ') : ''; $('ryWait').value = s ? s.wait_minutes : 120; $('ryMax').value = s ? s.max_hours : 8;
   $('ryRepeat').checked = !!(s && s.repeat);
-  const days = s && s.at ? s.days : [0, 1, 2, 3, 4];
+  const days = s && s.at.length ? s.days : [0, 1, 2, 3, 4];
   $('ryDays').innerHTML = RY_DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${days.includes(i) ? 'checked' : ''}> ${d}</label>`).join(' ');
   const ds = ryDests().filter((d) => d.has_key), on = (s && s.out) || [];
   $('ryOut').innerHTML = ds.map((d) => `<label><input type="checkbox" value="${esc(d.id)}" ${on.includes(d.id) ? 'checked' : ''}> ${esc(d.name)}</label>`).join(' ')
@@ -995,10 +998,15 @@ $('ryCancel').onclick = () => { $('ryForm').hidden = true; ryEdit = null; };
 $('rySave').onclick = async () => {
   const msg = $('ryFormMsg'); msg.textContent = '';
   const picked = (box) => [...$(box).querySelectorAll('input:checked')].map((x) => x.value);
+  // clearing the main time is how a schedule is removed: with times left in the other field it would stay, unnoticed
+  if (!$('ryAt').value && $('ryAtMore').value.trim()) {
+    msg.textContent = 'ใส่เวลาเริ่มหลักก่อน หรือลบ "เวลาเพิ่มในวันเดียวกัน" ออกด้วยถ้าไม่ต้องการตั้งเวลา (ยังไม่ได้บันทึก)';
+    return;
+  }
   $('rySave').disabled = true;
   try {
     const r = await ryApi('source', { id: ryEdit || undefined, name: $('ryName').value.trim(), url: $('ryUrl').value.trim(), keywords: $('ryKw').value,
-      at: $('ryAt').value, days: picked('ryDays').map(Number), wait_minutes: $('ryWait').value, max_hours: $('ryMax').value,
+      at: [$('ryAt').value, ...$('ryAtMore').value.split(/[,\s]+/)].filter(Boolean), days: picked('ryDays').map(Number), wait_minutes: $('ryWait').value, max_hours: $('ryMax').value,
       repeat: $('ryRepeat').checked, out: picked('ryOut') });
     $('ryForm').hidden = true; ryEdit = null;
     $('ryMsg').textContent = r.note || '';

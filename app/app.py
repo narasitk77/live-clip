@@ -1906,6 +1906,7 @@ RELAY_FORMAT = 'bv*[vcodec^=avc1][height<=1080][protocol^=m3u8]+ba[protocol^=m3u
 RELAY_ASKS = (('android', RELAY_MUXED), ('mweb,web_embedded', RELAY_MUXED), (None, RELAY_FORMAT))
 RELAY_MIN_HEIGHT = 720       # a lower rendition means YouTube held formats back: said, not sent on
 RELAY_MAX_SOURCES = 8
+RELAY_TIMES_MAX = 6          # start times a day for one source
 RELAY_TOOL_TIMEOUT = 45
 RELAY_FIND_EVERY = 60
 RELAY_STALL = 30             # no bytes into the stage for this long: kill and pull again
@@ -2093,7 +2094,9 @@ def relay_resolve(vid, run=None):
     exp = [int(m[1]) for m in (re.search(r'/expire/(\d{10})/', u) for u in urls) if m]
     extra = relay_weigh(urls)
     note = (f'รายการไฟล์ของไลฟ์นี้ยาวมาก ตัวดึงจะรับข้อมูลเพิ่มราว {extra:.0f} Mbps นอกเหนือจากตัวภาพ ตลอดเวลาที่ดึง'
-            if extra and extra >= RELAY_HEAVY else None)
+            if extra and extra >= RELAY_HEAVY else
+            'ชั่งขนาดรายการไฟล์ของไลฟ์นี้ไม่ได้ และ YouTube ให้สัญญาณแบบสองสาย: ตัวดึงอาจรับข้อมูลมากกว่าบิตเรตของภาพหลายเท่า'
+            if extra is None and len(urls) > 1 else None)
     return 'ok', {'urls': urls, 'title': info.get('title'), 'channel': info.get('channel'), 'height': v.get('height'),
                   'fps': v.get('fps'), 'kbps': round(v.get('tbr') or 0) or None, 'expire': min(exp) if exp else None,
                   'note': note}
@@ -2180,39 +2183,53 @@ def relay_event(text):
     rs_event(RELAY_STAGE, 'Relay', text)   # one timeline with the stage's Restream events
 
 
-def relay_window(src, now):
-    """(start, end) of today's scheduled search in epoch seconds, or None."""
-    if not src.get('at'):
-        return None
-    d = datetime.fromtimestamp(now, BKK)
-    if d.weekday() not in (src.get('days') or []):
-        return None
-    h, m = map(int, src['at'].split(':'))
-    start = d.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
-    return start, start + src.get('wait_minutes', 120) * 60
+def relay_times(src):
+    """The start times of a source's schedule as 'HH:MM', in order. One source may have several a day."""
+    at = src.get('at') or []
+    return sorted({at} if isinstance(at, str) else set(at))
 
 
 def relay_today(now):
     return datetime.fromtimestamp(now, BKK).strftime('%Y-%m-%d')
 
 
+def relay_slot(src, now):
+    """The round whose search window `now` falls in: (start, end, key), or None. The windows of one
+    source never overlap (save_relay_source), so there is at most one. key = 'YYYY-MM-DD HH:MM' of the
+    round's start: what last_fired and skipped remember, so each round of a day fires once."""
+    d = datetime.fromtimestamp(now, BKK)
+    if d.weekday() not in (src.get('days') or []):
+        return None
+    wait = src.get('wait_minutes', 120) * 60
+    for hhmm in relay_times(src):
+        h, m = map(int, hhmm.split(':'))
+        start = d.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+        if start <= now < start + wait:
+            return start, start + wait, f'{d:%Y-%m-%d} {hhmm}'
+    return None
+
+
 def relay_due(src, now):
-    w = relay_window(src, now)
-    return bool(w and w[0] <= now < w[1] and src.get('last_fired') != relay_today(now))
+    """The key of the round that should start now, or None."""
+    slot = relay_slot(src, now)
+    # a day without a time (how a round was remembered before a source could have several) = that day is spent
+    return slot[2] if slot and src.get('last_fired') not in (slot[2], slot[2][:10]) else None
 
 
 def relay_next(src, now):
     """When the schedule starts next (epoch), computed here so the page cannot read the days differently."""
-    if not src.get('at') or not src.get('days'):
-        return None
-    h, m = map(int, src['at'].split(':'))
-    for add in range(8):
+    times, days = relay_times(src), src.get('days') or []
+    wait = src.get('wait_minutes', 120) * 60
+    for add in range(8 if times and days else 0):
         day = datetime.fromtimestamp(now, BKK) + timedelta(days=add)
-        t = day.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
-        if add == 0 and src.get('last_fired') == relay_today(now):
-            continue                    # today's round is spent: relay_due will not start it again
-        if day.weekday() in src['days'] and (t > now or (add == 0 and relay_due(src, now))):
-            return t
+        if day.weekday() not in days:
+            continue
+        for hhmm in times:
+            h, m = map(int, hhmm.split(':'))
+            t = day.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+            # ahead of now, or open right now and not started yet: never a round relay_due would refuse
+            if t > now or (now < t + wait and src.get('last_fired') not in (f'{day:%Y-%m-%d} {hhmm}', f'{day:%Y-%m-%d}')):
+                return t
     return None
 
 
@@ -2221,7 +2238,7 @@ def source_view(src, now=None):
     v = {k: src.get(k) for k in ('id', 'name', 'url', 'keywords', 'at', 'days', 'wait_minutes', 'max_hours',
                                  'repeat', 'out', 'last_fired', 'last')}
     v.update(status='idle', text=None, since=None, video=None, kbps=None, held=None, out_text=None,
-             deadline=None, by=None, run_out=None, fired_at=None, note=None, next=relay_next(src, now))
+             deadline=None, by=None, run_out=None, fired_at=None, note=None, at=relay_times(src), next=relay_next(src, now))
     run = RELAY_RUN.get(src['id'])
     if run:
         status, text = run['status'], run['text']
@@ -2279,16 +2296,27 @@ def save_relay_source(body, now=None):
         raise BadRequest('คีย์เวิร์ดต้องเป็นรายการคำ')
     kws = [k for k in (re.sub(r'[\x00-\x1f\x7f]', '', ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFC', str(k)))).strip()[:60]
                        for k in kws) if k][:8]
-    at = str(body.get('at') or '').strip() or None
-    if at and not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', at):
+    at = body.get('at') or []           # one time, or several a day: '08:00', '08:00, 13:00', ['08:00', '13:00']
+    if isinstance(at, str):
+        at = re.split(r'[,\s]+', at)
+    if not isinstance(at, list):
         raise BadRequest('เวลาเริ่มต้องเป็นแบบ HH:MM เช่น 08:00')
+    at = sorted({str(t).strip() for t in at if str(t).strip()})
+    if any(not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', t) for t in at):
+        raise BadRequest('เวลาเริ่มต้องเป็นแบบ HH:MM เช่น 08:00 (หลายเวลาคั่นด้วย ,)')
+    if len(at) > RELAY_TIMES_MAX:
+        raise BadRequest(f'ตั้งได้ไม่เกิน {RELAY_TIMES_MAX} เวลาต่อรายการ')
     days = sorted({int(d) for d in body.get('days') or [] if str(d).isdigit() and int(d) <= 6}) if at else []
     if at and not days:
         raise BadRequest('เลือกวันที่จะให้เริ่มเองอย่างน้อยหนึ่งวัน')
     wait = _relay_num(body.get('wait_minutes'), 120, 5, 600, 'ช่วงที่รอค้นหา (นาที)')
     max_hours = _relay_num(body.get('max_hours'), 8, 0.5, 12, 'ดึงนานสุด (ชม.)')
-    if at and int(at[:2]) * 60 + int(at[3:]) + wait >= 24 * 60:
-        raise BadRequest('เวลาเริ่ม + ช่วงที่รอค้นหา ต้องจบก่อนเที่ยงคืน')
+    mins = [int(t[:2]) * 60 + int(t[3:]) for t in at]
+    if at and mins[-1] + wait >= 24 * 60:
+        raise BadRequest('เวลาเริ่ม (รอบสุดท้ายของวัน) + ช่วงที่รอค้นหา ต้องจบก่อนเที่ยงคืน')
+    if any(b - a < wait for a, b in zip(mins, mins[1:])):
+        # two searches of one source never run over each other: at any moment at most one round is open
+        raise BadRequest(f'เวลาเริ่มแต่ละรอบต้องห่างกันอย่างน้อยเท่าช่วงที่รอค้นหา ({wait:g} นาที) หรือลดช่วงที่รอค้นหาลง')
     out = body.get('out') or []
     if not isinstance(out, list) or not all(isinstance(i, str) and CLIP_ID_RE.match(i) for i in out):
         raise BadRequest('รายการปลายทางที่จะส่งออกเองไม่ถูกต้อง')
@@ -2303,7 +2331,7 @@ def save_relay_source(body, now=None):
             raise BadRequest('ตั้งเวลา + ส่งออกเอง ต้องมีคีย์เวิร์ดอย่างน้อยหนึ่งคำ ไม่อย่างนั้นไลฟ์อะไรก็ตามของช่องนี้จะออกช่องเราเอง')
         if not NOTIFY_WEBHOOK:
             raise BadRequest('ตั้งเวลา + ส่งออกเอง ต้องตั้ง NOTIFY_WEBHOOK บนเซิร์ฟเวอร์ก่อน: รอบที่เริ่มเองตอนไม่มีคนดู ต้องแจ้งเตือนออกนอกหน้าเว็บได้')
-        if not notify_send(f'ทดสอบแจ้งเตือน: บันทึกตารางดึงสัญญาณ "{name}" เวลา {at} น. แบบส่งออกเอง'):
+        if not notify_send(f'ทดสอบแจ้งเตือน: บันทึกตารางดึงสัญญาณ "{name}" เวลา {", ".join(at)} น. แบบส่งออกเอง'):
             raise ClipError('ส่งข้อความทดสอบไปที่ NOTIFY_WEBHOOK ไม่ได้ จึงยังไม่บันทึกตารางที่ส่งออกเอง ตรวจ webhook ก่อน')
     now = now or time.time()
     with RESTREAM_LOCK:
@@ -2320,15 +2348,14 @@ def save_relay_source(body, now=None):
             items.append(rec)
         rec.update(name=name, url=url, keywords=kws, at=at, days=days, wait_minutes=wait, max_hours=max_hours,
                    repeat=bool(body.get('repeat')), out=out)
-        note, w = None, relay_window(rec, now)
-        if w and now < w[0]:
-            rec['last_fired'] = rec['skipped'] = None   # saved with a start still ahead today: today's round is wanted
-        elif relay_due(rec, now):
-            # the schedule fires on reaching its time, never because a form was saved inside the window
-            rec['last_fired'] = relay_today(now)
-            note = 'รอบของวันนี้เลยเวลาเริ่มมาแล้ว จึงไม่เริ่มเอง ถ้าต้องการวันนี้ให้กด "เริ่มดึง"'
+        note, key = None, relay_due(rec, now)
+        if key:
+            # The schedule fires on reaching a time, never because a form was saved inside the window.
+            # Only this round is spent: a time still ahead (today too) starts by itself.
+            rec['last_fired'] = key
+            note = f'รอบ {key[11:]} น. ของวันนี้เลยเวลาเริ่มมาแล้ว จึงไม่เริ่มเอง ถ้าต้องการรอบนี้ให้กด "เริ่มดึง"'
         save_sources(items)
-        relay_event(f'บันทึกรายการ "{name}"' + (f' เริ่มเอง {at} น.' if at else '') + (f' ส่งออกเอง {len(out)} ช่อง' if out else ''))
+        relay_event(f'บันทึกรายการ "{name}"' + (f' เริ่มเอง {", ".join(at)} น.' if at else '') + (f' ส่งออกเอง {len(out)} ช่อง' if out else ''))
         relay_unwarn(rec['id'])
         return {**source_view(rec, now), 'note': note}
 
@@ -2403,7 +2430,7 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
         if not resume:
             fields['out_started'] = []
         if by == 'schedule':
-            fields['last_fired'] = day or relay_today(now)   # the day the schedule saw, in the same save as the run
+            fields['last_fired'] = day or relay_due(src, now) or relay_today(now)   # the round the schedule saw, in the same save as the run
         src = set_source(sid, **fields)
         run = RELAY_RUN[sid] = {
             'id': sid, 'name': src.get('name'), 'src': src, 'stop': threading.Event(), 'reason': None,
@@ -2849,9 +2876,9 @@ def stop_relay(sid, reason=None, now=None):
             # today: the schedule must not start it again 20 s later. Said, because it spends the round.
             spent = relay_due(get_source(sid) or {}, now)
             if spent:
-                note = 'หยุดในช่วงเวลาตามตารางของรายการนี้ รอบตามตารางของวันนี้จึงจะไม่เริ่มเอง กด "เริ่มดึง" ถ้าต้องการ'
+                note = f'หยุดในช่วงเวลาตามตารางของรายการนี้ รอบ {spent[11:]} น. จึงจะไม่เริ่มเอง กด "เริ่มดึง" ถ้าต้องการ'
             # on disk BEFORE signalling: a restart in the next seconds must not bring it back
-            src = set_source(sid, running=None, **({'last_fired': relay_today(now)} if spent else {})) or {}
+            src = set_source(sid, running=None, **({'last_fired': spent} if spent else {})) or {}
         except (OSError, ValueError) as e:
             log.exception('relay %s: could not save the stop', sid[:8])
             src = {}
@@ -2900,44 +2927,52 @@ def relay_watch_once(now=None):
 
 
 def relay_tick(now=None):
-    """The schedule. A source fires once a day, when its time is reached and the stage is free."""
+    """The schedule. Each round of a source (it may have several times a day) fires once, when its time
+    is reached and the stage is free."""
     now = now or time.time()
     off, sources = relay_off(), load_sources()
     # a schedule that cannot run because of a setting is said, not skipped every morning in silence
-    set_warning('relayoff', f'Relay ปิดอยู่ ตารางเวลาที่ตั้งไว้จะไม่เริ่ม: {off}' if off and any(s.get('at') for s in sources) else None)
+    set_warning('relayoff', f'Relay ปิดอยู่ ตารางเวลาที่ตั้งไว้จะไม่เริ่ม: {off}' if off and any(relay_times(s) for s in sources) else None)
     if off:
         return
     for src in sources:
-        if not relay_due(src, now):
+        key = relay_due(src, now)       # 'YYYY-MM-DD HH:MM' of the round that should start
+        if not key:
             continue
-        sid, today = src['id'], relay_today(now)
+        sid = src['id']
         with RESTREAM_LOCK:
             busy = next(iter(RELAY_RUN), None)
         if busy == sid:
-            # The run of this very source that is on when its time comes (started by hand, or a chain from
-            # yesterday) IS today's round. Nothing starts over it, and - the reason for this branch - a
-            # Stop pressed later inside the window is not undone by the schedule 20 s afterwards. Said,
-            # because it also means the scheduled outputs do not start by themselves today.
-            set_source(sid, last_fired=today)
+            # The run of this very source that is on when a time of its schedule comes (started by hand,
+            # the round before it, or a chain from yesterday) IS that round. Nothing starts over it, and -
+            # the reason for this branch - a Stop pressed later inside the window is not undone by the
+            # schedule 20 s afterwards. Said, because it also means the scheduled outputs do not start
+            # by themselves for this round.
             with RESTREAM_LOCK:
                 run = RELAY_RUN.get(sid)
-                if run:
-                    run['chain'] = now      # today's round: its 24 hours count from here
-                    relay_keep(run, chain=now)
-            msg = (f'ถึงเวลาเริ่ม "{src.get("name")}" ตามตาราง แต่รายการนี้กำลังดึงอยู่แล้ว จึงนับรอบที่ดึงอยู่เป็นรอบของวันนี้ '
-                   '(ไม่เริ่มใหม่ และไม่เริ่มส่งออกเอง ถ้าต้องการส่งออกให้กด "เริ่มส่ง" ที่การ์ด Restream)')
+                if not run or not run['video']:
+                    # Still searching, with nothing on the stage: that is the round BEFORE this one in its
+                    # last seconds (two times exactly one wait apart), or a search by hand. It is not this
+                    # round. Left due: it starts on the tick after that search ends, or is counted on the
+                    # tick after it finds its live.
+                    continue
+                run['chain'] = now          # this round: its 24 hours count from here
+                relay_keep(run, chain=now)
+            set_source(sid, last_fired=key)
+            msg = (f'ถึงเวลาเริ่ม "{src.get("name")}" รอบ {key[11:]} น. ตามตาราง แต่รายการนี้กำลังดึงอยู่แล้ว จึงนับรอบที่ดึงอยู่เป็นรอบนี้ '
+                   '(ไม่เริ่มใหม่ ช่องที่ส่งออกอยู่ส่งต่อตามเดิม ช่องที่ยังไม่ได้ส่งจะไม่เริ่มเอง: กด "เริ่มส่ง" ที่การ์ด Restream ถ้าต้องการ)')
             relay_event(msg)
             notify('Relay: ' + msg)
         elif busy:
-            if src.get('skipped') != today:     # said once; it still starts if the stage frees inside the window
-                set_source(sid, skipped=today)
-                msg = (f'ถึงเวลาเริ่ม "{src.get("name")}" ตามตาราง แต่กำลังดึงรายการอื่นอยู่ '
-                       'จะเริ่มรอบตามตารางเองถ้าเวทีว่างก่อนหมดช่วงรอ')
+            if src.get('skipped') != key:       # said once; it still starts if the stage frees inside the window
+                set_source(sid, skipped=key)
+                msg = (f'ถึงเวลาเริ่ม "{src.get("name")}" รอบ {key[11:]} น. ตามตาราง แต่กำลังดึงรายการอื่นอยู่ '
+                       'จะเริ่มรอบนี้เองถ้าเวทีว่างก่อนหมดช่วงรอ')
                 relay_event(msg)
                 notify('Relay: ' + msg)
         else:
             try:
-                start_relay(sid, by='schedule', day=today)
+                start_relay(sid, by='schedule', day=key)
             except (ClipError, BadRequest, OSError, ValueError) as e:
                 if WARNINGS.get(f'relay:{sid}') != (msg := f'Relay "{src.get("name")}" เริ่มตามตารางไม่ได้: {e}'):
                     relay_alarm(sid, msg)       # the tick comes round every 20 s: said when it changes, not each time

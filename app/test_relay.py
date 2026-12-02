@@ -273,7 +273,10 @@ def source(**kw):
 def end(sid):
     """Stop a run and wait until nothing of it is left."""
     if sid in app.RELAY_RUN:
-        app.stop_relay(sid)
+        try:
+            app.stop_relay(sid)
+        except ClipError:
+            pass                # it ended between the look and the stop (a stop already sent, or its own end)
     until(lambda: sid not in app.RELAY_RUN and not pulling(), what='the relay to end')
     until(lambda: not app.RESTREAM_RUN, what='its outputs to end')
 
@@ -282,6 +285,11 @@ def at(day, hh, mm=0):
     # a week far from the day the test runs on: 6 Jan 2031 is a Monday, so day 2 is its Wednesday,
     # day 3 its Thursday, day 9 next Wednesday
     return (datetime(2031, 1, 6, hh, mm, tzinfo=app.BKK) + app.timedelta(days=day)).timestamp()
+
+
+def slot(day, hh, mm=0):
+    # how a source remembers which round it has started: the day and the time of that round
+    return f'{app.relay_today(at(day, hh, mm))} {hh:02d}:{mm:02d}'
 
 
 def main():
@@ -324,7 +332,13 @@ def main():
     assert nxt.weekday() == other and (nxt.hour, nxt.minute) == (8, 0) and s0['next'] > NOW, 'the server says when it starts next'
     inside = app.save_relay_source({'name': 'เลยเวลา', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': '08:00', 'days': [2],
                                     'wait_minutes': 180}, now=at(2, 9, 30))
-    assert inside['note'] and inside['last_fired'] == app.relay_today(at(2, 9, 30)), 'saved inside the day\'s window: it does not start by itself'
+    assert '08:00' in inside['note'] and inside['last_fired'] == slot(2, 8), 'saved inside a round\'s window: that round does not start by itself'
+    # several times a day, as one string or a list; rounds whose searches would run over each other are refused
+    assert refused(lambda: source(at='08:00, 09:00', days=[0], wait_minutes=120), BadRequest), 'two rounds 60 minutes apart, each searching for 120'
+    assert refused(lambda: source(at=['08:00', '25:00'], days=[0]), BadRequest)
+    assert refused(lambda: source(at=' '.join(f'{h:02d}:00' for h in range(6, 13)), days=[0], wait_minutes=30), BadRequest), 'at most six times a day'
+    assert refused(lambda: source(at='08:00 23:30', days=[0], wait_minutes=60), BadRequest), 'the last round of the day ends before midnight'
+    assert refused(lambda: source(at={'08:00': 1}, days=[0]), BadRequest)
     assert not app.relay_due(app.get_source(inside['id']), at(2, 9, 31)) and inside['next'] == at(9, 8)
     app.delete_relay_source(inside['id'])
     app.delete_relay_source(s0['id'])
@@ -390,6 +404,12 @@ def main():
     app.RELAY_HEAVY = heavy
     plan(resolve=[nofmt], state=[{'rc': 0, 'out': 'was_live\n'}])
     assert app.relay_resolve(V1)[0] == 'notlive' and doors() == ['android'], 'a live that is over costs two questions, not four'
+    weigh, app.relay_weigh = app.relay_weigh, lambda urls: None
+    plan(resolve=[nofmt, nofmt, resolved()], state=[{'rc': 0, 'out': 'is_live\n'}])
+    assert 'ชั่งขนาด' in app.relay_resolve(V1)[1]['note'], 'two streams that could not be weighed are not called light'
+    plan(resolve=[resolved(two=False)])
+    assert app.relay_resolve(V1)[1]['note'] is None
+    app.relay_weigh = weigh
     plan(resolve=[resolved(two=False, sound='none')])
     assert app.relay_resolve(V1)[0] == 'unknown', 'a single stream without sound is not sent on'
     plan(resolve=[resolved(live=False)])
@@ -438,7 +458,7 @@ def main():
 
     # ---- "could not ask YouTube" is never "no live" ----
     plan(find=[BOT])
-    s2 = source(name='บอทเช็ก', wait_minutes=5)
+    s2 = source(name='บอทเช็ก', wait_minutes=15)      # 3 s here: room for three questions and their spacing on a busy machine
     app.start_relay(s2, by='schedule')
     until(lambda: any('ถาม YouTube ไม่ได้ 3 ครั้ง' in w for w in app.WARNINGS.values()), what='the early alarm')
     assert s2 in app.RELAY_RUN, 'said after 3 tries, while it still keeps trying - not when the wait is over'
@@ -450,6 +470,7 @@ def main():
     until(lambda: any('บอทเช็ก' in m for m in HOOK), what='the failure to leave the page')
 
     plan(find=[{'rc': 0, 'out': rows((V3, 'is_live', '[Live] การประชุมวุฒิสภา'))}])
+    app.save_relay_source({'id': s2, 'name': 'บอทเช็ก', 'url': TP, 'keywords': ['ประชุมสภา'], 'wait_minutes': 5})
     app.start_relay(s2)
     until(lambda: s2 not in app.RELAY_RUN, what='the wait to end')
     last = view(s2)['last']
@@ -607,7 +628,10 @@ def main():
     assert not app.relay_due(sch, at(2, 7, 59)) and app.relay_due(sch, at(2, 8, 0)) and app.relay_due(sch, at(2, 9, 59))
     assert not app.relay_due(sch, at(2, 10, 0)), 'the window is closed: no catch-up'
     assert not app.relay_due(sch, at(4, 8, 30)) and app.relay_due(sch, at(3, 8, 30)), 'only on its days (0 = Monday)'
-    assert not app.relay_due({**sch, 'last_fired': '2031-01-08'}, at(2, 8, 30)), 'once a day'
+    assert not app.relay_due({**sch, 'last_fired': slot(2, 8)}, at(2, 8, 30)), 'each round once'
+    assert not app.relay_due({**sch, 'last_fired': slot(2, 8)[:10]}, at(2, 8, 30)), 'a day remembered without a time is a day that is spent'
+    assert app.relay_next({**sch, 'last_fired': slot(2, 8)[:10]}, at(2, 8, 30)) == at(3, 8)
+    assert app.relay_due(sch, at(2, 8, 30)) == slot(2, 8)
     assert app.relay_next(sch, at(2, 12)) == at(3, 8) and app.relay_next(sch, at(3, 12)) == at(9, 8)
     plan()
     wd = other                 # never the weekday the test runs on: a schedule saved inside today's window is marked done
@@ -617,7 +641,7 @@ def main():
     assert not app.RELAY_RUN
     app.relay_tick(at(wd, 8, 0))
     until(lambda: view(s4)['status'] == 'pulling', what='the scheduled start')
-    assert app.get_source(s4)['last_fired'] == app.relay_today(at(wd, 8, 0)) and view(s4)['by'] == 'schedule'
+    assert app.get_source(s4)['last_fired'] == slot(wd, 8) and view(s4)['by'] == 'schedule'
     HOOK.clear()
     app.relay_tick(at(wd, 8, 20))
     app.relay_tick(at(wd, 8, 21))
@@ -774,9 +798,9 @@ def main():
     HOOK.clear()
     app.relay_tick(at(wd, 8, 0))
     app.relay_tick(at(wd, 8, 1))
-    until(lambda: any('นับรอบที่ดึงอยู่เป็นรอบของวันนี้' in m for m in HOOK), what='the notice that this run is today\'s round')
+    until(lambda: any('รอบ 08:00' in m and 'จึงนับรอบที่ดึงอยู่เป็นรอบนี้' in m for m in HOOK), what='the notice that this run is the 08:00 round')
     time.sleep(0.2)
-    assert sum('ตามตาราง' in m for m in HOOK) == 1 and app.get_source(s8)['last_fired'] == app.relay_today(at(wd, 8, 0)), \
+    assert sum('ตามตาราง' in m for m in HOOK) == 1 and app.get_source(s8)['last_fired'] == slot(wd, 8), \
         'the run of this source that is on when its time comes IS today\'s round: said once'
     assert app.RELAY_RUN[s8]['chain'] == at(wd, 8, 0), 'and its 24 hours count from the schedule time'
     end(s8)                                              # a person stops it, inside the window
@@ -788,7 +812,7 @@ def main():
     app.start_relay(s8, auto=False)
     until(lambda: view(s8)['status'] == 'pulling', what='the pull by hand')
     r = app.stop_relay(s8, now=at(wd, 8, 30))
-    assert 'รอบตามตารางของวันนี้' in r['note'] and app.get_source(s8)['last_fired'] == app.relay_today(at(wd, 8, 30)), r
+    assert 'รอบ 08:00' in r['note'] and 'จะไม่เริ่มเอง' in r['note'] and app.get_source(s8)['last_fired'] == slot(wd, 8), r
     until(lambda: s8 not in app.RELAY_RUN and not pulling(), what='the stop')
     app.relay_tick(at(wd, 8, 31))
     time.sleep(0.3)
@@ -800,15 +824,64 @@ def main():
     app.relay_tick(at(wd, 11, 0))
     assert 'relayoff' not in app.WARNINGS and not app.RELAY_RUN
     app.delete_relay_source(s8)
-    body = {'name': 'วันนี้', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': '13:00', 'days': [2], 'wait_minutes': 30}
-    s9 = app.save_relay_source(body, now=at(2, 9, 0))['id']
-    day = app.relay_today(at(2, 9, 0))
-    app.set_source(s9, last_fired=day, skipped=day)          # this morning's round ran already, and was told the stage was busy
-    assert app.relay_next(app.get_source(s9), at(2, 9, 0)) == at(9, 13), 'the next start shown is one that will happen'
-    again = app.save_relay_source({**body, 'id': s9}, now=at(2, 9, 0))
-    assert again['last_fired'] is None and again['next'] == at(2, 13) and app.get_source(s9)['skipped'] is None, \
-        'saved with a start still ahead today: today\'s round is wanted, and a busy stage will be said again'
+    # ---- several times a day for one source ----
+    body = {'name': 'เช้า-บ่าย', 'url': TP, 'keywords': ['ประชุมสภา'], 'at': '13:00, 08:00', 'days': [2], 'wait_minutes': 30}
+    s9 = app.save_relay_source(body, now=at(2, 7, 0))
+    assert s9['at'] == ['08:00', '13:00'] and s9['next'] == at(2, 8) and s9['note'] is None, s9
+    s9 = s9['id']
+    app.set_source(s9, last_fired=slot(2, 8))                    # the 08:00 round has started
+    src9 = app.get_source(s9)
+    assert not app.relay_due(src9, at(2, 8, 10)) and app.relay_next(src9, at(2, 8, 10)) == at(2, 13), 'each round fires once; the afternoon is next'
+    assert app.relay_due(src9, at(2, 13, 5)) == slot(2, 13) and app.relay_next(src9, at(2, 13, 5)) == at(2, 13)
+    assert app.relay_next({**src9, 'last_fired': slot(2, 13)}, at(2, 13, 5)) == at(9, 8), 'the next start shown is one that will happen'
+    again = app.save_relay_source({**body, 'id': s9}, now=at(2, 8, 10))
+    assert again['note'] is None and again['last_fired'] == slot(2, 8), 'saved again inside a window whose round already ran: nothing to say'
+    late = app.save_relay_source({**body, 'id': s9, 'at': ['09:00', '13:00']}, now=at(2, 9, 10))
+    assert '09:00' in late['note'] and late['last_fired'] == slot(2, 9) and late['next'] == at(2, 13), \
+        'saved inside a window: only that round is spent, the afternoon still starts by itself'
     app.delete_relay_source(s9)
+    plan()
+    s18 = source(name='สองรอบ', at=['08:00', '13:00'], days=[wd], wait_minutes=60)
+    app.relay_tick(at(wd, 8, 0))
+    until(lambda: view(s18)['status'] == 'pulling', what='the morning round')
+    assert app.get_source(s18)['last_fired'] == slot(wd, 8)
+    end(s18)
+    app.relay_tick(at(wd, 8, 30))
+    time.sleep(0.2)
+    assert not app.RELAY_RUN, 'the morning round has had its turn'
+    app.relay_tick(at(wd, 13, 0))
+    until(lambda: view(s18)['status'] == 'pulling' and view(s18)['by'] == 'schedule', what='the afternoon round of the same day')
+    assert app.get_source(s18)['last_fired'] == slot(wd, 13) and len(pulls()) == 2
+    assert app.stop_relay(s18, now=at(wd, 13, 10))['note'] is None, 'a Stop on a round the schedule started has nothing to add'
+    until(lambda: s18 not in app.RELAY_RUN and not pulling(), what='the stop')
+    # one at a time: a morning round still pulling when the afternoon's time comes IS the afternoon round
+    app.set_source(s18, last_fired=None)
+    plan()
+    app.relay_tick(at(wd, 8, 0))
+    until(lambda: view(s18)['status'] == 'pulling', what='the morning round')
+    HOOK.clear()
+    app.relay_tick(at(wd, 13, 0))
+    until(lambda: any('รอบ 13:00' in m and 'จึงนับรอบที่ดึงอยู่เป็นรอบนี้' in m for m in HOOK), what='the notice at the afternoon time')
+    assert app.get_source(s18)['last_fired'] == slot(wd, 13) and len(pulls()) == 1 and s18 in app.RELAY_RUN, 'nothing started over it'
+    end(s18)
+    app.delete_relay_source(s18)
+    # two times exactly one wait apart: the first round's search, in its last seconds when the second time
+    # comes, is not the second round - that one must still ask YouTube itself
+    plan(find=[QUIET])
+    s20 = source(name='ชิดกัน', at=['08:00', '09:00'], days=[wd], wait_minutes=60)
+    app.relay_tick(at(wd, 8, 0))
+    until(lambda: s20 in app.RELAY_RUN and asked('find') >= 1, what='the first round to be searching')
+    HOOK.clear()
+    app.relay_tick(at(wd, 9, 0))
+    time.sleep(0.2)
+    assert app.get_source(s20)['last_fired'] == slot(wd, 8) and not any('รอบ 09:00' in m for m in HOOK), \
+        'a search with nothing on the stage is not counted as the next round'
+    end(s20)
+    plan()
+    app.relay_tick(at(wd, 9, 1))
+    until(lambda: view(s20)['status'] == 'pulling' and app.get_source(s20)['last_fired'] == slot(wd, 9), what='the second round, by itself')
+    end(s20)
+    app.delete_relay_source(s20)
     plan()
     s10 = source(name='ยาว', max_hours=0.5, repeat=True)
     t0 = time.time()            # a chain that began almost 24 h ago: this run gets what is left of them, not its own hours
@@ -900,6 +973,16 @@ def main():
     app.warn_owed()
     until(lambda: rec() == 2, what='the alert that was held back')
     app.set_warning('rec:main', None)
+
+    # ---- a Stop that lands in a re-ask between two tries is a stop, not the third failure ----
+    plan(pull=['air0.01', 'air0.01'], resolve=[resolved(), resolved(), {**resolved(), 'sleep': 0.6}])
+    s19 = source(name='หยุดตอนถามซ้ำ')
+    app.start_relay(s19, auto=False)
+    until(lambda: asked('resolve') == 3 and app.RELAY_RUN[s19]['tool'] is not None, what='the third question to be in flight')
+    app.stop_relay(s19)
+    until(lambda: s19 not in app.RELAY_RUN, what='the stop')
+    assert view(s19)['last']['status'] == 'stopped' and f'relay:{s19}' not in app.WARNINGS, view(s19)['last']
+    app.delete_relay_source(s19)
 
     # ---- a Stop that lands in the last question of the wait is a stop, not "could not ask until the wait ran out" ----
     plan(find=[{'rc': 1, 'err': 'ERROR: [youtube] x: HTTP Error 429\n', 'sleep': 0.7}])
