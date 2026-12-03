@@ -42,6 +42,8 @@ services:
   web:
     environment:
       INGEST_HELP: rtmp   # the sender help box on the web page shows RTMP + per-stage keys, not plain SRT
+      # Relay: the web app pulls a YouTube live and publishes it into the stage relay1 as MediaMTX user "relay"
+      RELAY_PUBLISH_PASS: ${RELAY_PUBLISH_PASS}
 
   # Same relay as docker-compose.cloud.yml; only the streamid gains the relay user's password (the
   # anonymous publish user is gone) and the log filter also hides the streamid.

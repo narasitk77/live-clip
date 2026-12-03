@@ -97,13 +97,16 @@ authInternalUsers:
       - action: publish
         path: xstage
   # 4: relay-wirecast (Wirecast SRT on UDP 8891 -> here). Path follows WIRECAST_NAME via env.
-  #    Never handed to anyone outside the VM.
+  #    Also the web app's Relay: it pulls a YouTube live and publishes it into relay1 (app.py, RELAY_STAGE).
+  #    Never handed to anyone outside the VM. Keep wirecast1 first: the env override edits permission 0.
   - user: relay
     pass: sha256:0Ca3zq07I1NDFiKCFY5rfzq+fdaBwuepnpyDSXwDxP4=
     ips: []
     permissions:
       - action: publish
         path: wirecast1
+      - action: publish
+        path: relay1
 
 pathDefaults:
   srtPublishPassphrase:

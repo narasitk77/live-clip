@@ -52,6 +52,16 @@
   code { background:#0b0d10; padding:1px 5px; border-radius:4px }
   kbd { border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font-size:12px }
   #playerMsg { color:#ff9c9c }
+  .ry { border-top:1px solid var(--line); padding:8px 0 } .ry .row { margin:4px 0 }
+  .row[hidden] { display:none }   /* .row is display:flex, which beats the hidden attribute */
+  #rmStop { flex:1; background:var(--live); border-color:var(--live); color:#fff; font-weight:600 }
+  /* ?remote: the phone view. Only the remote bar, Relay and Restream; 16px inputs so iOS does not zoom on focus */
+  body.remote main { display:block; min-height:0 } body.remote aside, body.remote header .chip:not(#rsChip) { display:none }
+  body.remote section.main > :not(#rmBar):not(#ryCard):not(#rsCard) { display:none }
+  body.remote button, body.remote input, body.remote select { padding:11px 14px; font-size:16px }
+  body.remote input[type=checkbox] { width:20px; height:20px; padding:0 }
+  /* the destination URL column goes, so status and the start/stop buttons fit a phone without scrolling sideways */
+  body.remote #rsCard table { min-width:0 !important } body.remote #rsCard :is(th, td):nth-child(2):not([colspan]) { display:none }
 </style>
 </head>
 <body>
@@ -79,6 +89,15 @@
     </details>
   </aside>
   <section class="main">
+    <div id="rmBar" class="card" hidden>
+      <div class="row" id="rmPinRow">
+        <input class="name" id="rmPin" type="password" placeholder="PIN (ขอจากผู้ดูแลระบบ)" autocomplete="off" data-1p-ignore data-lpignore="true">
+        <button class="primary" id="rmUnlock">ปลดล็อก</button>
+      </div>
+      <div class="row"><span id="rmWho" class="dim"></span> <button id="rmLock" hidden>ล็อก</button></div>
+      <div class="row"><button id="rmStop">หยุดทั้งหมด</button></div>
+      <div id="rmMsg" class="err"></div>
+    </div>
     <div class="row"><span id="nowPlaying" class="dim">เลือกสัญญาณทางซ้าย</span> <span id="playerMsg"></span></div>
     <video id="v" muted playsinline></video>
     <div class="bar" id="bar">
@@ -144,6 +163,47 @@
         รอบที่จบแล้วจะถูกลบตามเวลา "เก็บหลังจบไลฟ์" แต่ replay ที่กำลังส่งอยู่ส่งต่อได้จนกดหยุด</p>
     </details>
     <div id="replays"></div>
+    <details class="card" id="ryCard">
+      <summary>Relay: ดึงไลฟ์ YouTube ของช่องอื่นเข้าเวที ตามเวลาหรือกดเอง</summary>
+      <p id="ryOff" class="err" hidden></p>
+      <div id="ryBody">
+        <p id="ryStale" class="err" hidden></p>
+        <p id="ryInfo" class="dim" style="margin:6px 0"></p>
+        <div id="ryRows"></div>
+        <div id="ryMsg" class="err"></div>
+        <div class="row"><button id="ryAdd">+ เพิ่มรายการดึง</button>
+          <a href="?remote" target="_blank" rel="noopener" style="color:var(--accent); font-size:12px">หน้าสั่งจากมือถือ ↗</a></div>
+        <div id="ryForm" hidden class="card" style="background:var(--bg)">
+          <div class="row"><b id="ryFormTitle"></b></div>
+          <div class="row"><input class="name" id="ryName" placeholder="ชื่อรายการ เช่น ประชุมสภา (TPchannel)" maxlength="60"></div>
+          <div class="row"><input class="name" id="ryUrl" placeholder="ลิงก์ช่อง YouTube เช่น https://www.youtube.com/@TPchannel10 หรือลิงก์ไลฟ์ …/watch?v=…" autocomplete="off" inputmode="url"></div>
+          <div class="row"><input class="name" id="ryKw" placeholder="คีย์เวิร์ดในชื่อไลฟ์ คั่นด้วย , เช่น ประชุมสภา, ประชุมร่วมกันของรัฐสภา (เว้นว่าง = ไลฟ์อะไรก็ได้ของช่อง)"></div>
+          <div class="row">
+            <span>เริ่มเองเวลา</span> <input type="time" id="ryAt"> <span class="dim">(เว้นว่าง = ไม่ตั้งเวลา กดเริ่มเอง)</span>
+            <span id="ryDays"></span>
+          </div>
+          <div class="row"><span>เวลาเพิ่มในวันเดียวกัน</span> <input class="name" id="ryAtMore" placeholder="ไม่ใส่ก็ได้ เช่น 13:00, 18:00" autocomplete="off"></div>
+          <div class="row">
+            <span>ถ้ายังไม่พบ ค้นต่ออีก</span> <input type="number" id="ryWait" min="5" max="600" step="5"> <span>นาที</span>
+            <span>· ดึงนานสุด</span> <input type="number" id="ryMax" min="0.5" max="12" step="0.5"> <span>ชม.</span>
+            <label><input type="checkbox" id="ryRepeat"> ครบแล้วตัด แล้วค้นและดึงใหม่ทันที</label>
+          </div>
+          <div class="row"><span>ส่งออกเองเมื่อภาพเข้าเวที:</span> <span id="ryOut"></span></div>
+          <div class="row"><button class="primary" id="rySave">บันทึก</button> <button id="ryCancel">ยกเลิก</button>
+            <span id="ryFormMsg" class="err"></span></div>
+          <p class="dim" style="margin:4px 0 0">หลายเวลาในวันเดียว: แต่ละเวลาต้องห่างกันอย่างน้อยเท่าช่วง "ค้นต่ออีก" · ดึงได้ทีละรอบ ถ้ารอบก่อนยังดึงอยู่ตอนถึงเวลาถัดไป
+            จะนับรอบที่ดึงอยู่เป็นรอบนั้น ไม่เริ่มใหม่และไม่เริ่มส่งออกเอง ·
+            ตั้งเวลา + ส่งออกเอง = รอบที่ออกช่องเราได้โดยไม่มีใครกด จึงต้องมีคีย์เวิร์ด และต้องส่งแจ้งเตือนเข้า Discord ได้ ·
+            ถ้าพบไลฟ์ที่ตรงคีย์เวิร์ดมากกว่าหนึ่งรายการ หรือส่งแจ้งเตือนไม่ได้ ระบบจะดึงเข้าเวทีแต่ไม่ส่งออกเอง รอคนกด ·
+            ช่องที่คนกดหยุดไปแล้วจะไม่ถูกเปิดกลับเอง</p>
+        </div>
+        <p class="dim" style="margin:6px 0 0">ภาพที่ดึงมาเข้าเวทีเหมือนเครื่องส่งทั่วไป: ดูย้อนหลัง ตัดคลิป และส่งออกจากการ์ด Restream (เลือกเวทีเดียวกัน) ได้ ·
+          ดึงได้ทีละรายการ · ตอนต่อสัญญาณใหม่ (ต้นทางหลุด หรือลิงก์ของ YouTube หมดอายุทุกราว 6 ชม.) ภาพขาดไม่กี่วินาที ช่องที่ส่งออกอยู่จะรอและส่งต่อเอง ·
+          <b>ระบบสร้างไลฟ์ที่แพลตฟอร์มให้ไม่ได้</b>: Facebook ต้องกด Go Live เองทุกไลฟ์ (และไลฟ์ได้ไม่เกิน 8 ชม.) YouTube ต้องเปิด Auto-start หรือกด Go live TikTok ต้องใส่ key ใหม่ทุกไลฟ์ ·
+          <b>ใช้กับต้นทางที่กองบรรณาธิการมีสิทธิ์นำมาเผยแพร่เท่านั้น</b> การดึงผ่าน YouTube อยู่นอกข้อตกลงการใช้งานของ YouTube
+          และไลฟ์ที่ดึงจาก YouTube แล้วส่งกลับขึ้น YouTube อาจถูกจับว่าเป็นเนื้อหาซ้ำ</p>
+      </div>
+    </details>
     <details class="card" id="rsCard">
       <summary>Restream: ส่งเวทีสดออกหลายช่องพร้อมกัน (YouTube / Facebook / TikTok)</summary>
       <p id="rsOff" class="err" hidden></p>
@@ -216,6 +276,8 @@ let inMs = null, outMs = null, scrubbing = false;
 // hand is left alone until a newer one starts.
 const FOLLOW = (new URLSearchParams(location.search).get('stream') || '').match(/^[a-z0-9_-]{1,32}$/)?.[0] || null;
 let followSeen = null;
+// ?remote: start and stop Relay / Restream from a phone. Same page, same code, the editing parts hidden.
+const REMOTE = new URLSearchParams(location.search).has('remote');
 if (FOLLOW) {
   document.title = `${FOLLOW} · Live Clip`;
   document.querySelector('header h1').textContent = `Live Clip · ${FOLLOW}`;
@@ -413,7 +475,7 @@ function renderStreams() {
 }
 async function loadState() {
   try { state = await api('/api/state'); stateAt = Date.now(); stateStale = false; }
-  catch (e) { $('warnings').innerHTML = `<div>ติดต่อเซิร์ฟเวอร์ไม่ได้: ${esc(e.message)}</div>`; stateStale = true; renderRestream(); return; }
+  catch (e) { $('warnings').innerHTML = `<div>ติดต่อเซิร์ฟเวอร์ไม่ได้: ${esc(e.message)}</div>`; stateStale = true; renderRelay(); renderRestream(); return; }
   $('warnings').innerHTML = state.warnings.map((w) => `<div>${esc(w)}</div>`).join('');
   $('storage').textContent = state.storage === 'wasabi' ? 'เก็บคลิปที่ Wasabi' : 'เก็บคลิปในเครื่องเท่านั้น';
   $('disk').textContent = `ดิสก์ว่าง ${state.disk.free_gb} / ${state.disk.total_gb} GB`;
@@ -451,6 +513,7 @@ async function loadState() {
   }
   renderStreams();
   renderReplays();
+  renderRelay();
   renderRestream();
   renderReplayCard();
 }
@@ -605,6 +668,7 @@ const rsDay = (ms) => `${fmtD.format(ms)} ${hm(ms)}`;
 let rsEdit = null;    // id being edited, '' for a new one, null = form closed
 let rsPinMem = null;  // the PIN lives in this page only: a closed or restored tab asks again
 const rsExtra = new Set();   // stages typed in by hand, to prepare destinations before their first signal
+let rsChosen = false;        // the stage in the picker was picked by a person, not left there by the list
 let stateAt = null, stateStale = false;   // when /api/state last answered; true while it does not
 function rsStage() { return $('rsStage').value; }
 function rsDests() { const st = state && state.restream && state.restream.stages[rsStage()]; return (st && st.dests) || []; }
@@ -631,10 +695,13 @@ function renderRestream() {
   $('rsStale').hidden = !stateStale;
   $('rsStale').textContent = stateStale ? `ติดต่อเซิร์ฟเวอร์ไม่ได้ ไม่ทราบสถานะตอนนี้ · ที่เห็นคือข้อมูลเมื่อ ${stateAt ? clock(stateAt).slice(0, 8) : '?'} · เริ่มส่งไม่ได้จนกว่าจะติดต่อได้` : '';
   // rebuild the stage list only when it changes, so the picker does not jump while in use
+  if (state.relay && state.relay.enabled) rsExtra.add(state.relay.stage);
   const names = [...new Set([...state.streams.map((x) => x.name), ...Object.keys(rs.stages), ...rsExtra])].sort();
   const sel = $('rsStage');
   if (names.join('|') !== [...sel.options].map((o) => o.value).join('|')) {
-    const keep = sel.value || (cur && cur.stream) || names[0] || '';
+    const ry = state.relay && state.relay.stage;   // a phone opens on the relay stage; an editor's card never does by itself
+    const auto = (REMOTE && ry) || (cur && cur.stream) || names.find((x) => x !== ry) || names[0] || '';
+    const keep = names.includes(sel.value) && (rsChosen || REMOTE || sel.value !== ry) ? sel.value : auto;
     sel.innerHTML = names.map((n) => `<option>${esc(n)}</option>`).join('');
     if (names.includes(keep)) sel.value = keep;
   }
@@ -678,11 +745,13 @@ function renderRestream() {
 }
 // The PIN is kept in this page's memory only, and only after the server accepted it. Not in
 // sessionStorage: that survives "reopen closed tab" and session restore on a shared machine.
-async function rsPin() {
+async function rsPin(check) {
   if (rsPinMem) return rsPinMem;
-  const pin = prompt('PIN สำหรับสั่ง Restream (ขอจากผู้ดูแลระบบ)');
+  // a phone gets a real password field (rmBar): prompt() shows the PIN in clear and some in-app browsers drop it
+  if (REMOTE) { $('rmPin').focus(); throw new Error('ใส่ PIN ที่ช่องด้านบนแล้วกด "ปลดล็อก" ก่อน คำสั่งนี้ยังไม่ได้ทำ'); }
+  const pin = prompt('PIN สำหรับสั่ง Restream / Relay (ขอจากผู้ดูแลระบบ)');
   if (!pin) throw new Error('ยกเลิก: ยังไม่ได้ใส่ PIN จึงยังไม่ได้ทำอะไร');
-  await api(`/api/restream/${encodeURIComponent(rsStage())}/pin`, { pin });
+  await api(check || `/api/restream/${encodeURIComponent(rsStage())}/pin`, { pin });
   rsPinMem = pin;
   return pin;
 }
@@ -690,7 +759,7 @@ async function rsApi(path, body) {
   const pin = await rsPin();
   try { return await api(`/api/restream/${encodeURIComponent(rsStage())}/${path}`, { ...body, pin }); }
   catch (e) {
-    if (e.pin) { rsPinMem = null; e.message += ' · คำสั่งนี้ยังไม่ได้ทำ กดใหม่แล้วใส่ PIN อีกครั้ง'; }
+    if (e.pin) { rsPinMem = null; rmSync(); e.message += ' · คำสั่งนี้ยังไม่ได้ทำ กดใหม่แล้วใส่ PIN อีกครั้ง'; }
     throw e;
   }
 }
@@ -715,7 +784,7 @@ async function rsAction(what, id) {
       if (!rsConfirmStart([d])) return;
       rsShowResults(await rsApi('start', { ids: [id] }), 'เริ่มส่ง');
     } else if (what === 'stop') {
-      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\nแพลตฟอร์มจะเห็นว่าสัญญาณจบ แต่ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) return;
+      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\nแพลตฟอร์มจะเห็นว่าสัญญาณจบ แต่ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) { msg.textContent = NO_CONFIRM; return; }
       rsShowResults(await rsApi('stop', { ids: [id] }), 'หยุด');
     } else if (what === 'del') {
       if (!confirm(`ลบปลายทาง "${d.name}" และ key ที่เก็บไว้?`)) return;
@@ -746,7 +815,7 @@ function rsPresetChanged() {
 }
 $('rsPreset').onchange = rsPresetChanged;
 $('rsServer').oninput = () => { $('rsPresetNote').textContent = rsPlatform($('rsServer').value); };
-$('rsStage').onchange = () => { $('rsForm').hidden = true; rsEdit = null; $('rsMsg').textContent = ''; renderRestream(); };
+$('rsStage').onchange = () => { rsChosen = true; $('rsForm').hidden = true; rsEdit = null; $('rsMsg').textContent = ''; renderRestream(); };
 $('rsAdd').onclick = () => rsOpenForm(null);
 $('rsNewStage').onclick = () => {
   const name = (prompt('ชื่อเวที ต้องตรงกับชื่อที่เครื่องส่งใช้ (ตัวเล็ก a-z ตัวเลข - _) เช่น main หรือ xstage') || '').trim();
@@ -774,17 +843,251 @@ $('rsStartAll').onclick = async () => {
 };
 $('rsStopAll').onclick = async () => {
   const list = rsDests().filter((d) => RS_ON.includes(d.status));
-  if (!list.length || !confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ทั้ง ${list.length} ช่อง?\n${list.map((d) => '• ' + d.name).join('\n')}\nไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) return;
+  if (!list.length || !confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ทั้ง ${list.length} ช่อง?\n${list.map((d) => '• ' + d.name).join('\n')}\nไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) { if (list.length) $('rsMsg').textContent = NO_CONFIRM; return; }
   $('rsMsg').textContent = '';
   try { rsShowResults(await rsApi('stop', { ids: list.map((d) => d.id) }), 'หยุด'); await loadState(); }
   catch (e) { $('rsMsg').textContent = e.message; }
 };
 
+// ---- relay: pull another channel's YouTube live into the relay stage; every action needs the PIN ----
+const RY = { idle: 'ไม่ได้ดึง', searching: 'กำลังค้นหาไลฟ์', resolving: 'พบไลฟ์แล้ว กำลังขอสัญญาณจาก YouTube', connecting: 'กำลังต่อเข้าเวที',
+  pulling: 'กำลังดึงเข้าเวที', reconnecting: 'สัญญาณที่ดึงหลุด กำลังดึงใหม่', stalled: 'ไม่มีภาพเข้ามา', stopping: 'กำลังหยุด', failed: 'ล้มเหลว',
+  ended: 'จบแล้ว', stopped: 'หยุดแล้ว' };
+const RY_OFF = ['idle', 'failed'];                       // no run behind the row
+const RY_DAYS = ['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา'];   // the server counts Monday = 0
+const RY_BY = { user: 'กดเริ่มเอง', schedule: 'เริ่มตามตารางเวลา', repeat: 'ดึงรอบใหม่หลังครบเวลา' };
+let ryEdit = null;     // id being edited, '' for a new one, null = form closed
+const ryFound = {};    // source id -> {cls, text} of its last "ลองค้น"
+function ryDests() { const st = state && state.restream && state.relay && state.restream.stages[state.relay.stage]; return (st && st.dests) || []; }
+function ryGone() { const st = state.restream.stages[state.relay.stage]; return st && st.error ? 'อ่านรายการปลายทางไม่ได้' : 'ปลายทางที่ถูกลบไปแล้ว'; }
+function ryOutNames(s) { const ds = ryDests(); return (s.out || []).map((i) => (ds.find((d) => d.id === i) || {}).name || ryGone()); }
+function renderRelay() {
+  rmSync();
+  const ry = state && state.relay;
+  if (!ry) return;
+  $('ryOff').hidden = ry.enabled;
+  $('ryOff').textContent = ry.enabled ? '' : `Relay ปิดอยู่: ${ry.why_off}`;
+  $('ryBody').hidden = !ry.enabled;
+  if (!ry.enabled) return;
+  $('ryStale').hidden = !stateStale;
+  $('ryStale').textContent = stateStale ? `ติดต่อเซิร์ฟเวอร์ไม่ได้ ไม่ทราบสถานะตอนนี้ · ที่เห็นคือข้อมูลเมื่อ ${stateAt ? clock(stateAt).slice(0, 8) : '?'}` : '';
+  const src = state.streams.find((x) => x.name === ry.stage), t = ry.tools || {};
+  const busy = ry.sources.some((s) => !RY_OFF.includes(s.status)), noTool = 'ytdlp' in t && !t.ytdlp;
+  $('ryInfo').innerHTML = [`ดึงเข้าเวที <b>${esc(ry.stage)}</b>`,
+    src && src.receiving ? `<span style="color:var(--ok)">เวทีมีสัญญาณ${src.kbps ? ' ' + (src.kbps / 1000).toFixed(1) + ' Mbps' : ''}</span>`
+      : src && src.receiving === null ? '<span style="color:var(--warn)">ติดต่อ MediaMTX ไม่ได้ ไม่รู้ว่าเวทีมีสัญญาณไหม</span>' : 'เวทีไม่มีสัญญาณ',
+    `ช่องส่งออกที่ใช้อยู่ ${ry.slots.used}/${ry.slots.max} (นับรวมทุกเวทีและ Replay)`,
+    noTool ? '<span class="err">ไม่พบ yt-dlp ในอิมเมจนี้ ดึงไม่ได้ แจ้งผู้ดูแล</span>'
+      : t.ytdlp ? `yt-dlp ${esc(t.ytdlp)}${t.js ? '' : ' <span class="err">(ไม่มี JavaScript runtime: YouTube อาจไม่ให้สัญญาณ)</span>'}` : '',
+    ry.notify ? 'แจ้งเตือนเข้า Discord: เปิด' : '<span style="color:var(--warn)">แจ้งเตือนนอกหน้าเว็บ: ยังไม่ได้ตั้ง (NOTIFY_WEBHOOK) เหตุการณ์จะเห็นได้ที่หน้านี้เท่านั้น</span>',
+    ry.error ? `<span class="err">${esc(ry.error)}</span>` : ''].filter(Boolean).join(' · ');
+  $('ryAdd').disabled = !!ry.error || ry.sources.length >= ry.max_sources;
+  $('ryRows').innerHTML = ry.sources.map((s) => {
+    const run = !RY_OFF.includes(s.status), bad = ['failed', 'stalled', 'reconnecting'].includes(s.status);
+    const cls = s.status === 'pulling' ? 'st-done' : bad ? 'st-failed' : run ? 'st-run' : 'dim';
+    const info = [s.kbps ? (s.kbps / 1000).toFixed(1) + ' Mbps' : '', run && s.since ? `สถานะนี้ตั้งแต่ ${hm(s.since * 1000)}` : '',
+      run && s.by ? RY_BY[s.by] || '' : '', s.deadline ? `ตัดเมื่อครบเวลา ${rsDay(s.deadline * 1000)}` : ''].filter(Boolean).join(' · ');
+    const plan = [s.keywords && s.keywords.length ? `คีย์เวิร์ด: ${s.keywords.join(', ')}` : 'ไม่ตั้งคีย์เวิร์ด',
+      s.at.length ? `เริ่มเอง ${s.at.join(', ')} น. วัน ${s.days.map((d) => RY_DAYS[d]).join(' ')} (ค้นต่อได้อีก ${s.wait_minutes} นาที)` : 'ไม่ตั้งเวลา',
+      s.at.length && s.next ? `รอบถัดไป ${rsDay(s.next * 1000)}` : '',
+      `ดึงนานสุด ${s.max_hours} ชม.${s.repeat ? ' แล้วดึงใหม่' : ''}`,
+      run ? '' : s.out && s.out.length ? `ส่งออกเอง: ${ryOutNames(s).join(', ')}` : 'ไม่ส่งออกเอง'].filter(Boolean).join(' · ');
+    const last = !run && s.last ? `ครั้งล่าสุด ${rsDay(s.last.at * 1000)} ${RY[s.last.status] || s.last.status}: ${s.last.text || ''}` : '';
+    // what THIS run sends out and how each stands right now, not the saved plan and not a sentence from an hour ago
+    const outs = !run || !s.run_out ? '' : !s.run_out.length ? 'รอบนี้ไม่ส่งออกเอง'
+      : 'รอบนี้ส่งออก: ' + s.run_out.map((i) => { const d = ryDests().find((x) => x.id === i);
+        if (!d) return ryGone();
+        const old = !RS_ON.includes(d.status) && d.at && s.fired_at && d.at < s.fired_at;   // how it ended last time, not now
+        return `${d.name} (${old ? 'ยังไม่ได้เริ่มในรอบนี้' : d.status === 'stopped' && d.by === 'system' ? 'ระบบหยุดส่งเอง' : RS[d.status] || d.status})`; }).join(', ')
+        + ' · ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง';
+    if (run && ryFound[s.id] && ryFound[s.id].cls !== 'err') delete ryFound[s.id];   // "not started yet" stopped being true
+    const f = ryFound[s.id], off = stateStale || busy || noTool ? 'disabled' : '';
+    return `<div class="ry">
+      <div class="row"><b>${esc(s.name)}</b> <span class="${cls}">${RY[s.status] || esc(s.status)}</span> <small class="dim">${esc(info)}</small></div>
+      <div class="dim"><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(s.url.replace('https://www.youtube.com/', ''))}</a> · ${esc(plan)}</div>
+      ${s.video && run ? `<div>ไลฟ์ที่ดึง: <a href="https://www.youtube.com/watch?v=${esc(s.video.id)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(s.video.title || s.video.id)}</a></div>` : ''}
+      ${s.text ? `<div class="${bad ? 'err' : 'dim'}">${esc(s.text)}</div>` : ''}
+      ${s.held ? `<div style="color:var(--warn)">${esc(s.held)}</div>` : ''}
+      ${s.note ? `<div style="color:var(--warn)">${esc(s.note)}</div>` : ''}
+      ${outs ? `<div class="dim">${esc(outs)}</div>` : ''}
+      ${last ? `<div class="${s.last.status === 'failed' ? 'err' : 'dim'}">${esc(last)}</div>` : ''}
+      ${f ? `<div class="${f.cls}">${esc(f.text)}</div>` : ''}
+      <div class="row">${run ? `<button data-ry="stop" data-id="${esc(s.id)}" ${s.status === 'stopping' ? 'disabled' : ''}>หยุดดึง</button>`
+        : `<button class="primary" data-ry="start" data-id="${esc(s.id)}" ${off}>เริ่มดึง</button>
+           ${s.out && s.out.length ? `<button data-ry="startout" data-id="${esc(s.id)}" ${off}>เริ่มดึง + ส่งออก</button>` : ''}
+           <button data-ry="find" data-id="${esc(s.id)}" ${stateStale || noTool ? 'disabled' : ''}>ลองค้น</button>
+           <button data-ry="edit" data-id="${esc(s.id)}">แก้</button> <button data-ry="del" data-id="${esc(s.id)}">ลบ</button>`}</div>
+    </div>`;
+  }).join('') || (ry.error ? '<p class="err">อ่านรายการดึงไม่ได้ รายการและตารางเวลาที่ตั้งไว้ยังอยู่ในไฟล์บนเซิร์ฟเวอร์ แจ้งผู้ดูแล</p>'
+    : '<p class="dim">ยังไม่มีรายการดึง กด "+ เพิ่มรายการดึง"</p>');
+  $('ryRows').querySelectorAll('[data-ry]').forEach((b) => b.onclick = () => ryAction(b.dataset.ry, b.dataset.id));
+}
+const NO_CONFIRM = 'ยังไม่ได้หยุดอะไร: ไม่ได้กดยืนยัน · ถ้าไม่มีหน้าต่างถามขึ้นมา ให้เปิดหน้านี้ด้วย Safari หรือ Chrome';
+async function ryApi(path, body) {
+  const pin = await rsPin('/api/relay/pin');
+  try { return await api(`/api/relay/${path}`, { ...body, pin }); }
+  catch (e) {
+    if (e.pin) { rsPinMem = null; rmSync(); e.message += ' · คำสั่งนี้ยังไม่ได้ทำ กดใหม่แล้วใส่ PIN อีกครั้ง'; }
+    throw e;
+  }
+}
+// what the server said about the outputs a stop touched: a refusal, or "stopped but could not be saved"
+function ryOutNotes(list) {
+  return (list || []).filter((x) => !x.ok || x.error).map((x) =>
+    `หยุดส่งออก "${(ryDests().find((d) => d.id === x.id) || {}).name || String(x.id).slice(0, 8)}"${x.ok ? '' : ' ไม่ได้'}: ${x.error}`);
+}
+async function ryAction(what, id) {
+  const s = ((state.relay || {}).sources || []).find((x) => x.id === id), msg = $('ryMsg'), stage = state.relay.stage;
+  if (!s) return;
+  msg.textContent = '';
+  if (what !== 'edit') delete ryFound[id];
+  try {
+    if (what === 'start' || what === 'startout') {
+      const out = what === 'startout';
+      if (!confirm([`ดึง "${s.name}" เข้าเวที ${stage.toUpperCase()} เดี๋ยวนี้?`,
+        s.keywords.length ? `จะดึงไลฟ์ที่ชื่อมีคำว่า: ${s.keywords.join(', ')}` : 'จะดึงไลฟ์ที่กำลังสดอยู่ของลิงก์นี้ ไม่ว่าชื่ออะไร',
+        out ? `เมื่อภาพเข้าเวที จะส่งออกไปยัง: ${ryOutNames(s).join(', ')} โดยไม่ถามอีก` : 'ยังไม่ส่งออกไปไหน (ส่งออกเองได้จากการ์ด Restream)',
+        `ถ้ายังไม่พบ จะค้นต่ออีก ${s.wait_minutes} นาที · ดึงนานสุด ${s.max_hours} ชม.`].join('\n'))) return;
+      await ryApi(`${id}/start`, { out });
+      delete ryFound[id];   // "not started yet" is no longer true
+    } else if (what === 'stop') {
+      if (!confirm(`หยุดดึง "${s.name}"?\nเวที ${stage.toUpperCase()} จะไม่มีสัญญาณ และช่องที่ Relay นี้เริ่มส่งออกเองจะหยุดด้วย\nไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) throw new Error(NO_CONFIRM);
+      const r = await ryApi(`${id}/stop`, {});
+      const notes = [r.note, ...ryOutNotes(r.outputs)].filter(Boolean);
+      if (notes.length) ryFound[id] = { cls: 'err', text: `${rsDay(Date.now())} ${notes.join('\n')}` };
+    } else if (what === 'find') {
+      await rsPin('/api/relay/pin');   // ask for the PIN before saying "asking YouTube"
+      ryFound[id] = { cls: 'dim', text: 'กำลังถาม YouTube… (อาจใช้เวลาถึง 1–2 นาที)' }; renderRelay();
+      try {
+        const r = await ryApi(`${id}/find`, {});
+        const at = `ลองค้นเมื่อ ${clock(Date.now()).slice(0, 5)} · `;
+        ryFound[id] = r.found ? { cls: 'st-done', text: `${at}พบ: ${r.title || r.url} · ${r.height}p${r.fps ? ' ' + r.fps + ' fps' : ''}${r.kbps ? ' ~' + (r.kbps / 1000).toFixed(1) + ' Mbps' : ''}`
+            + (r.matches > 1 ? ` · ตรงคีย์เวิร์ด ${r.matches} รายการ จะดึงรายการแรก และจะไม่ส่งออกเอง` : '') + (r.note ? ` · ระวัง: ${r.note}` : '') + ' · ยังไม่ได้เริ่มดึง' }
+          : r.unknown ? { cls: 'err', text: `${at}ถาม YouTube ไม่สำเร็จ (ไม่ได้แปลว่าไม่มีไลฟ์): ${r.text}` }
+          : { cls: 'dim', text: at + (r.text || 'ตอนนี้ไม่มีไลฟ์ที่ตรงกับรายการนี้') + (r.live && r.live.length ? ` · ที่สดอยู่ตอนนี้: ${r.live.join(' | ')}` : '') };
+      } catch (e) { ryFound[id] = { cls: 'err', text: `${rsDay(Date.now())} ลองค้นไม่ได้: ${e.message}` }; }
+      renderRelay();
+      return;
+    } else if (what === 'del') {
+      if (!confirm(`ลบรายการดึง "${s.name}" และตารางเวลาของมัน?`)) return;
+      await ryApi(`source/${id}/delete`, {});
+      delete ryFound[id];
+    } else if (what === 'edit') {
+      ryOpenForm(s);
+      return;
+    }
+    await loadState();
+  } catch (e) { ryFound[id] = { cls: 'err', text: `${rsDay(Date.now())} ${e.message}` }; renderRelay(); }   // on the row that was pressed (with the time): on a phone the end of the list is off screen
+}
+function ryOpenForm(s) {
+  ryEdit = s ? s.id : '';
+  $('ryForm').hidden = false;
+  $('ryFormTitle').textContent = s ? `แก้รายการ "${s.name}"` : 'เพิ่มรายการดึง';
+  $('ryName').value = s ? s.name : ''; $('ryUrl').value = s ? s.url : ''; $('ryKw').value = s ? s.keywords.join(', ') : '';
+  $('ryAt').value = s && s.at.length ? s.at[0] : ''; $('ryAtMore').value = s ? s.at.slice(1).join(', ') : ''; $('ryWait').value = s ? s.wait_minutes : 120; $('ryMax').value = s ? s.max_hours : 8;
+  $('ryRepeat').checked = !!(s && s.repeat);
+  const days = s && s.at.length ? s.days : [0, 1, 2, 3, 4];
+  $('ryDays').innerHTML = RY_DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${days.includes(i) ? 'checked' : ''}> ${d}</label>`).join(' ');
+  const ds = ryDests().filter((d) => d.has_key), on = (s && s.out) || [];
+  $('ryOut').innerHTML = ds.map((d) => `<label><input type="checkbox" value="${esc(d.id)}" ${on.includes(d.id) ? 'checked' : ''}> ${esc(d.name)}</label>`).join(' ')
+    || `<span class="dim">เวที ${esc(state.relay.stage)} ยังไม่มีปลายทางที่มี key: เพิ่มที่การ์ด Restream (เลือกเวที ${esc(state.relay.stage)}) ก่อน แล้วกลับมาแก้รายการนี้</span>`;
+  $('ryFormMsg').textContent = '';
+}
+$('ryAdd').onclick = () => ryOpenForm(null);
+$('ryCancel').onclick = () => { $('ryForm').hidden = true; ryEdit = null; };
+$('rySave').onclick = async () => {
+  const msg = $('ryFormMsg'); msg.textContent = '';
+  const picked = (box) => [...$(box).querySelectorAll('input:checked')].map((x) => x.value);
+  // clearing the main time is how a schedule is removed: with times left in the other field it would stay, unnoticed
+  if (!$('ryAt').value && $('ryAtMore').value.trim()) {
+    msg.textContent = 'ใส่เวลาเริ่มหลักก่อน หรือลบ "เวลาเพิ่มในวันเดียวกัน" ออกด้วยถ้าไม่ต้องการตั้งเวลา (ยังไม่ได้บันทึก)';
+    return;
+  }
+  $('rySave').disabled = true;
+  try {
+    const r = await ryApi('source', { id: ryEdit || undefined, name: $('ryName').value.trim(), url: $('ryUrl').value.trim(), keywords: $('ryKw').value,
+      at: [$('ryAt').value, ...$('ryAtMore').value.split(/[,\s]+/)].filter(Boolean), days: picked('ryDays').map(Number), wait_minutes: $('ryWait').value, max_hours: $('ryMax').value,
+      repeat: $('ryRepeat').checked, out: picked('ryOut') });
+    $('ryForm').hidden = true; ryEdit = null;
+    $('ryMsg').textContent = r.note || '';
+    await loadState();
+  } catch (e) { msg.textContent = e.message; }
+  finally { $('rySave').disabled = false; }
+};
+
+// ---- ?remote: the phone view ----
+function rmSync() {
+  if (!REMOTE) return;
+  $('rmPinRow').hidden = !!rsPinMem; $('rmLock').hidden = !rsPinMem;
+  $('rmWho').textContent = rsPinMem ? 'ปลดล็อกแล้ว · PIN อยู่ในหน้านี้จนกว่าจะกด "ล็อก" หรือปิดแท็บ' : 'ดูสถานะได้เลย · จะสั่งเริ่ม/หยุดต้องใส่ PIN';
+  const ry = state && state.relay;
+  if (!ry || stateStale) {   // never "nothing is running" from an old or missing answer: the press reads it again
+    $('rmStop').disabled = false;
+    $('rmStop').textContent = 'ไม่ทราบสถานะตอนนี้ · กดเพื่ออ่านใหม่แล้วหยุดทั้งหมด';
+    return;
+  }
+  const on = ry.sources.filter((s) => !RY_OFF.includes(s.status)), outs = ryDests().filter((d) => RS_ON.includes(d.status));
+  $('rmStop').disabled = !on.length && !outs.length;
+  $('rmStop').textContent = on.length || outs.length
+    ? `หยุดทั้งหมด: ${[on.length ? 'หยุดดึง ' + on.map((s) => s.name).join(', ') : '', outs.length ? `หยุดส่งออก ${outs.length} ช่อง` : ''].filter(Boolean).join(' + ')}`
+    : `ไม่มีอะไรกำลังดึงหรือส่งออกอยู่ที่เวที ${ry.stage}`;
+}
+if (REMOTE) {
+  document.body.classList.add('remote');
+  document.title = 'Relay · Live Clip';
+  document.querySelector('header h1').textContent = 'Live Clip · สั่งจากมือถือ';
+  $('rmBar').hidden = false; $('ryCard').open = $('rsCard').open = true;
+  // a phone that was in a pocket shows whatever it last drew: ask again the moment it is looked at
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    stateStale = true; renderRelay(); renderRestream();   // what is on screen was drawn before the pocket
+    loadState();
+  });
+  rmSync();
+  const unlock = async () => {
+    const pin = $('rmPin').value; $('rmMsg').textContent = '';
+    if (!pin) return;
+    try { await api('/api/relay/pin', { pin }); rsPinMem = pin; $('rmPin').value = ''; rmSync(); }
+    catch (e) { $('rmMsg').textContent = e.message; }
+  };
+  $('rmUnlock').onclick = unlock;
+  $('rmPin').onkeydown = (e) => { if (e.key === 'Enter') unlock(); };
+  $('rmLock').onclick = () => { rsPinMem = null; rmSync(); };
+  $('rmStop').onclick = async () => {
+    const msg = $('rmMsg');
+    msg.textContent = '';
+    await loadState();   // decide from what is true now, not from what the screen last drew
+    if (!state || !state.relay || stateStale) { msg.textContent = 'อ่านสถานะจากเซิร์ฟเวอร์ไม่ได้ จึงยังไม่ได้หยุดอะไร ตรวจเน็ตแล้วกดอีกครั้ง'; return; }
+    const ry = state.relay, on = ry.sources.filter((s) => !RY_OFF.includes(s.status));
+    if (!on.length && !ryDests().some((d) => RS_ON.includes(d.status))) { msg.textContent = `อ่านสถานะใหม่แล้ว: ไม่มีอะไรกำลังดึงหรือส่งออกอยู่ที่เวที ${ry.stage}`; return; }
+    if (!confirm(`หยุดดึงสัญญาณ และหยุดส่งออกทุกช่องของเวที ${ry.stage.toUpperCase()}?\nไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น`)) { msg.textContent = NO_CONFIRM; return; }
+    const errs = [];
+    // each step on its own: one that fails must not leave the others running unsaid
+    for (const s of on) {
+      try { const r = await ryApi(`${s.id}/stop`, {}); errs.push(...[r.note, ...ryOutNotes(r.outputs)].filter(Boolean)); }
+      catch (e) { errs.push(`หยุดดึง "${s.name}" ไม่ได้: ${e.message}`); }
+    }
+    try {
+      await loadState();   // the relay's own outputs stopped with it; whatever still runs on the stage is stopped here
+      const left = ryDests().filter((d) => RS_ON.includes(d.status) && d.status !== 'stopping');
+      if (left.length) {
+        const r = await api(`/api/restream/${encodeURIComponent(ry.stage)}/stop`, { ids: left.map((d) => d.id), pin: await rsPin('/api/relay/pin') });
+        errs.push(...ryOutNotes(r.results));
+      }
+    } catch (e) {
+      if (e.pin) { rsPinMem = null; rmSync(); }   // the server no longer takes this PIN: the page must not go on saying "unlocked"
+      errs.push(`หยุดส่งออกไม่ได้: ${e.message}${e.pin ? ' · ใส่ PIN อีกครั้งแล้วกดใหม่' : ''}`);
+    }
+    msg.textContent = errs.length ? `${rsDay(Date.now())} ${errs.join('\n')}` : '';
+    await loadState();
+  };
+}
+
 renderPoints();
 loadState(); setInterval(loadState, 4000);
 // belt for the above: whatever the reason, state older than 12 s is not shown as current
-setInterval(() => { if (stateAt && !stateStale && Date.now() - stateAt > 12000) { stateStale = true; renderRestream(); } }, 2000);
-loadClips();
+setInterval(() => { if (stateAt && !stateStale && Date.now() - stateAt > 12000) { stateStale = true; renderRelay(); renderRestream(); } }, 2000);
+if (!REMOTE) loadClips();
 requestAnimationFrame(tick);
 </script>
 </body>
