@@ -2252,14 +2252,20 @@ def yt_start_time():
     return datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def yt_recorded():
-    """Every broadcast id written down on a destination or an orphan entry: never one a lost insert is."""
-    ids = {(o.get('yt_broadcast') or {}).get('id') for o in yt_load_orphans()}
+def yt_records():
+    """Everything that may hold something of ours on the channel: every stage's API destinations, and
+    what deleted ones left (orphans.json)."""
+    recs = list(yt_load_orphans())
     for f in sorted(RESTREAM.glob('*.json')) if RESTREAM.exists() else []:
         if NAME_RE.match(f.stem):
             with RESTREAM_LOCK:
-                ids |= {(d.get('yt_broadcast') or {}).get('id') for d in load_dests(f.stem)}
-    return ids - {None}
+                recs += [d for d in load_dests(f.stem) if d.get('kind') == 'ytapi']
+    return recs
+
+
+def yt_recorded():
+    """Every broadcast id written down on a destination or an orphan entry: never one a lost insert is."""
+    return {(r.get('yt_broadcast') or {}).get('id') for r in yt_records()} - {None}
 
 
 def yt_find(pending):
@@ -2403,15 +2409,13 @@ def yt_settle_pending(stage, d, now):
                 continue
         try:
             yt_guard(d)
-            made = yt_find(p)
-            if made and (made.get('status') or {}).get('lifeCycleStatus') in ('created', 'ready'):
+            made = yt_find(p)       # (only ever one that has not started: the list asked for is "upcoming")
+            set_warning(f'ytpending:{p["start"]}', None)     # the look-up works (again)
+            if made:
                 yt_call('DELETE', 'liveBroadcasts', {'id': made['id']})
                 rs_event(stage, d.get('name'), f'ลบไลฟ์ที่สร้างค้างไว้ตอนไม่ได้คำตอบ ({p["title"]}) แล้ว')
-            elif made:
-                set_warning(f'ytpending:{made["id"]}', f'ไลฟ์ https://youtu.be/{made["id"]} ที่ระบบสร้างค้างไว้ถูกนำไปใช้แล้ว ระบบไม่แตะ')
             elif now - p['at'] < YT_PENDING_GIVEUP:
                 continue
-            set_warning(f'ytpending:{p["start"]}', None)
         except YTError as e:
             set_warning(f'ytpending:{p["start"]}', f'ตามหาไลฟ์ "{p["title"]}" ที่สร้างให้ "{d.get("name")}" แล้วไม่ได้คำตอบไม่ได้: {e} '
                                                   'อาจค้างใน Upcoming ของช่อง ระบบจะลองอีกทุกนาที')
@@ -2512,9 +2516,13 @@ def repair_ytapi():
                 log.exception('ytapi: could not settle what deleted destination %s left', o.get('id', '?')[:8])
         # a bar about something no longer written down anywhere goes (e.g. an orphan entry an admin removed by hand)
         with LOCK:
-            keys = [k for k in WARNINGS if k.startswith(('ytorphan:', 'ytend:'))]
+            keys = [k for k in WARNINGS if k.startswith(('ytorphan:', 'ytend:', 'ytpending:', 'ytstream:'))]
         if keys:
-            known = {'ytorphan:' + o['id'] for o in yt_load_orphans()} | {'ytend:' + b for b in yt_recorded()}
+            recs = yt_records()
+            known = ({'ytend:' + r['yt_broadcast']['id'] for r in recs if (r.get('yt_broadcast') or {}).get('id')}
+                     | {'ytpending:' + p['start'] for r in recs for p in r.get('yt_pending') or []}
+                     | {'ytorphan:' + r['id'] for r in recs if r.get('orphan')}
+                     | {'ytstream:' + r['yt_stream'] for r in recs if r.get('orphan') and r.get('yt_stream')})
             for k in keys:
                 if k not in known:
                     set_warning(k, None)

@@ -502,8 +502,13 @@ def main():
     lost = rec(did)['yt_pending']
     assert len(lost) == 1, ('the lost one is written down to be looked for', lost)
     app.YT_PENDING_WAIT = 0
+    G['api_401'] = True          # the look-up itself fails: said
+    app.repair_ytapi()
+    assert any(k.startswith('ytpending:') for k in app.WARNINGS) and len(rec(did)['yt_pending']) == 1, app.WARNINGS
+    G['api_401'] = False
     app.repair_ytapi()
     assert len(rec(did)['yt_pending']) == 1, 'not there yet: kept, looked for again'
+    assert not any(k.startswith('ytpending:') for k in app.WARNINGS), 'the look-up works again: nothing to say'
     app.YT_PENDING_GIVEUP = 0
     app.repair_ytapi()
     assert not rec(did)['yt_pending'], 'still not there long after: it was never made'
