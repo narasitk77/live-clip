@@ -1,0 +1,381 @@
+"""Self-check for live sets ("ชุดไลฟ์"): several destinations of a stage started, captioned and stopped as one, by hand
+or at times set ahead. Runs a fake ffmpeg and a fake MediaMTX: no network. Run: python test_shows.py"""
+import base64, http.client, json, os, sys, tempfile, threading, time
+from datetime import datetime
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+tmp = Path(tempfile.mkdtemp())
+os.environ['DATA_DIR'] = str(tmp / 'data')
+os.environ['MEDIAMTX_API_PASS'] = 'mtx-secret-pass'
+import app  # noqa: E402  (reads DATA_DIR at import)
+from app import BadRequest, ClipError  # noqa: E402
+
+FAKE = tmp / 'fake_ffmpeg.py'
+FAKE.write_text(r'''
+import json, os, signal, sys, time
+key = sys.argv[sys.argv.index('-rtmp_playpath') + 1]
+d = os.environ['FAKE_DIR']
+plan = json.load(open(d + '/plan.json'))[key]
+cnt = d + '/count-' + key
+n = int(open(cnt).read()) if os.path.exists(cnt) else 0
+open(cnt, 'w').write(str(n + 1))
+step = plan[min(n, len(plan) - 1)]
+with open(d + '/calls-' + key, 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\n')
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(255))
+src, url = sys.argv[sys.argv.index('-i') + 1], sys.argv[-1]
+def block(t):
+    print('bitrate= 512.3kbits/s', file=sys.stderr)          # real ffmpeg pads some values
+    print('speed=   1x', file=sys.stderr)
+    print(f'total_size={int(t * 700000)}', file=sys.stderr)
+    print(f'out_time_us={int(t * 1e6)}', file=sys.stderr)
+    print('progress=continue', file=sys.stderr, flush=True)
+def on_air(seconds, frozen_after=None):
+    t0 = time.time()
+    while seconds is None or time.time() - t0 < seconds:
+        t = max(0.05, time.time() - t0)
+        block(min(t, frozen_after) if frozen_after else t)   # frozen: same numbers, lines keep coming
+        time.sleep(0.05)
+if step == 'refuse':                    # the platform refuses the key: output never opens
+    print('[tls @ 0x1] IO error: End of file', file=sys.stderr)
+    print(f'[out#0/flv @ 0x2] Error opening output {url}/{key} I/O error', file=sys.stderr)
+    print(f'Error opening output file {url}/{key}.', file=sys.stderr)
+    print('Error opening output files: I/O error', file=sys.stderr)
+    sys.exit(1)
+if step == 'nosrc':                     # ffmpeg cannot open the stage (RTSP off, no read permission)
+    print('[in#0 @ 0x3] Error opening input: Server returned 401 Unauthorized', file=sys.stderr)
+    print(f'Error opening input file {src}.', file=sys.stderr)
+    sys.exit(8)
+if step.startswith('air'):              # sending, then the platform drops the connection
+    on_air(float(step[3:]))
+    print(f'[out#0/flv @ 0x2] Error writing trailer of {url}/{key}: Broken pipe', file=sys.stderr)
+    sys.exit(1)
+if step.startswith('end'):              # sending, then the input ends: ffmpeg finishes with 0
+    on_air(float(step[3:]))
+    sys.exit(0)
+if step == 'freeze':                    # sending, then nothing moves but the process stays and reports
+    on_air(None, frozen_after=0.15)
+if step == 'lag':                       # bytes keep leaving, but only half a second of picture per second
+    t0 = time.time()
+    while True:
+        t = time.time() - t0
+        print(f'total_size={int(t * 700000) + 500}', file=sys.stderr)
+        print(f'out_time_us={int((0.05 + t * 0.5) * 1e6)}', file=sys.stderr)
+        print('progress=continue', file=sys.stderr, flush=True)
+        time.sleep(0.05)
+if step == 'deaf':                      # sending, and slow to close when told to stop
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    on_air(None)
+if step == 'slow':                      # never gets through to the platform, never says so
+    while True:
+        time.sleep(0.05)
+on_air(None)                            # 'hang': sending until told to stop
+''')
+app.REPLAY_FFMPEG = [sys.executable, str(FAKE)]
+app.REPLAY_STEADY = 0.4
+app.RESTREAM_PIN = 'test-pin-abc123'
+app.RESTREAM_TICK = 0.05
+app.RESTREAM_SAMPLE_GAP = 0.05
+app.RESTREAM_MIN_GAP = 0.01
+app.RESTREAM_FRESH = 0.2
+app.RESTREAM_STALL = 0.5
+app.RESTREAM_CONNECT = 0.6
+app.RESTREAM_GIVEUP = 1.2
+app.RESTREAM_WARN_AFTER = 0.3
+app.RESTREAM_BACKOFF = (0.05, 0.05)
+app.RECONNECT_MIN = 0.02
+app.host_addrs = lambda host: {'142.250.66.108'}
+for d in (app.DVR, app.CLIPS, app.SETTINGS, app.REPLAYS, app.RESTREAM, app.YOUTUBE):
+    d.mkdir(parents=True, exist_ok=True)
+os.environ['FAKE_DIR'] = str(tmp)
+app.SHOW_RETRY = 0
+READY, DELIVERING, BYTES = set(), set(), {}
+
+
+def fake_paths():
+    for name in DELIVERING:
+        BYTES[name] = BYTES.get(name, 0) + 1000
+    return {name: {'ready': True, 'bytesReceived': BYTES.get(name, 0), 'tracks': ['H264', 'MPEG-4 Audio']} for name in READY}
+
+
+app.mediamtx_paths = fake_paths
+threading.Thread(target=app.restream_watch_loop, daemon=True).start()
+STAGE = 'main'
+PLAN = {}
+
+
+def plan(key, *steps):
+    PLAN[key] = list(steps)
+    (tmp / 'plan.json').write_text(json.dumps(PLAN))
+    for f in list(tmp.glob(f'count-{key}')):
+        f.unlink()
+
+
+def until(cond, timeout=6, what=''):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if cond():
+            return True
+        time.sleep(0.03)
+    raise AssertionError(f'timed out waiting for: {what} (rows: {[(d["name"], d["status"], d.get("text")) for d in rows()]})')
+
+
+def rows():
+    return app.restream_state([STAGE])['stages'][STAGE]['dests']
+
+
+def view(did):
+    return next(d for d in rows() if d['id'] == did)
+
+
+def show(sid):
+    return next(x for x in app.restream_state([STAGE])['stages'][STAGE]['shows'] if x['id'] == sid)
+
+
+def running(did):
+    return (STAGE, did) in app.RESTREAM_RUN
+
+
+def refused(fn, kind):
+    try:
+        fn()
+    except kind as e:
+        return str(e) or True
+    return False
+
+
+def bkk(t):
+    return datetime.fromtimestamp(t, app.BKK).strftime('%Y-%m-%dT%H:%M')
+
+
+def events():
+    p = app.RESTREAM / f'{STAGE}.log'
+    return p.read_text() if p.exists() else ''
+
+
+def ticking(now, cond, what):
+    """What the show loop does: a turn every SHOW_TICK (0 here), until the condition holds. A due start that hits a
+    moment the stage cannot be asked is tried again on the next turn, as in production."""
+    until(lambda: (app.show_tick(now), cond())[1], what=what)
+
+
+def settle(*ids):
+    until(lambda: not any(running(i) for i in ids), what='every push to end')
+
+
+def main():
+    yt = app.save_restream_dest(STAGE, {'name': 'YouTube', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-yt'})['id']
+    fb = app.save_restream_dest(STAGE, {'name': 'Facebook', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-fb'})['id']
+    tk = app.save_restream_dest(STAGE, {'name': 'TikTok', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-tk'})['id']
+    other = app.save_restream_dest('xstage', {'name': 'อีกเวที', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-x'})['id']
+    now = time.time()
+
+    # ---- saving: what a set must have, and what it may not ----
+    assert 'ชื่อ' in refused(lambda: app.save_show(STAGE, {'dests': [yt]}), BadRequest)
+    assert 'เลือกปลายทาง' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': []}), BadRequest)
+    assert 'เลือกปลายทาง' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [other]}), BadRequest), 'another stage\'s destination'
+    assert 'ผ่านไปแล้ว' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'start': bkk(now - 600)}), BadRequest)
+    assert 'ผ่านไปแล้ว' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'end': bkk(now - 600)}), BadRequest)
+    assert 'หลังเวลาเริ่ม' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'start': bkk(now + 7200), 'end': bkk(now + 3600)}), BadRequest)
+    assert 'อ่านไม่ออก' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'start': 'พรุ่งนี้'}), BadRequest)
+    assert 'ไบต์' in refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'caption': 'ก' * 2000}), BadRequest), '6000 bytes of Thai'
+    v = app.save_show(STAGE, {'name': 'ข่าวเช้า', 'dests': [yt, fb, yt], 'title': 'ไลฟ์ <ข่าว> เช้า', 'caption': 'บรรทัดแรก\r\nบรรทัด <สอง>\x07'})
+    sid = v['id']
+    assert v['dests'] == [yt, fb] and v['title'] == 'ไลฟ์ ข่าว เช้า' and v['caption'] == 'บรรทัดแรก\nบรรทัด สอง' and v['state'] == 'idle', v
+    assert app.SHOWS.exists() and show(sid)['name'] == 'ข่าวเช้า'
+    assert 'ไม่พบชุดไลฟ์' in refused(lambda: app.save_show('xstage', {'id': sid, 'name': 'x', 'dests': [other]}), BadRequest), 'a set belongs to its stage'
+
+    # ---- start by hand: every member at once; refused whole when the stage has no signal ----
+    plan('key-yt', 'hang'); plan('key-fb', 'hang'); plan('key-tk', 'hang')
+    assert 'ไม่มีสัญญาณ' in refused(lambda: app.show_start(STAGE, sid), ClipError)
+    assert not running(yt) and not running(fb) and show(sid)['state'] == 'idle'
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    got = app.show_start(STAGE, sid, ['ytapi', 'fbapi'])
+    assert got['ok'] and [r['ok'] for r in got['results']] == [True, True], got
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
+    assert show(sid)['state'] == 'live' and 'เริ่มทั้งชุด 2 ช่อง' in show(sid)['text']
+    assert 'caption' not in next(d for d in app.load_dests(STAGE) if d['id'] == yt), 'a key destination takes no caption from here'
+    assert 'กำลังส่งอยู่แล้ว' in refused(lambda: app.show_start(STAGE, sid), ClipError)
+    # while on air: only its name and end can change, and it cannot be deleted
+    assert 'แก้ได้แค่' in refused(lambda: app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt]}), BadRequest)
+    assert app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า 2', 'dests': [yt, fb], 'title': 'ไลฟ์ ข่าว เช้า',
+                                 'caption': 'บรรทัดแรก\nบรรทัด สอง', 'end': bkk(time.time() + 3600)})['end_at']
+    assert 'หยุดทั้งชุดก่อน' in refused(lambda: app.delete_show(STAGE, sid), ClipError)
+    # a destination of a set on air cannot be taken into another set's start
+    s2 = app.save_show(STAGE, {'name': 'อีกชุด', 'dests': [fb, tk]})['id']
+    assert 'กำลังส่งอยู่นอกชุด' in refused(lambda: app.show_start(STAGE, s2), ClipError) and not running(tk)
+    app.show_tick()
+    assert show(sid)['state'] == 'live', 'nothing ended: nothing stops'
+
+    # ---- stop together: Stop on ONE member's row stops the other ----
+    app.stop_restream(STAGE, [yt])
+    app.show_tick()
+    settle(yt, fb)
+    v = view(fb)
+    assert v['status'] == 'stopped' and v['by'] == 'show' and 'หยุดพร้อมกันทั้งชุด' in v['text'] and '"YouTube"' in v['text'], v
+    x = show(sid)
+    assert x['state'] == 'idle' and 'เพราะ "YouTube"' in x['text'], x
+    assert not [k for k in app.WARNINGS if k.startswith(f'rs:{STAGE}:{fb}')], 'a planned stop raises no yellow bar'
+
+    # ---- stop together: a member that FAILS for good stops the rest (a reconnect does not) ----
+    plan('key-yt', 'air0.3', 'hang')
+    app.show_start(STAGE, sid)
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
+    until(lambda: view(yt).get('retries'), what='a drop on YouTube')
+    app.show_tick()
+    assert show(sid)['state'] == 'live' and running(fb), 'a drop that reconnects is not an end'
+    plan('key-fb', 'refuse')
+    [r['proc'] for k, r in app.RESTREAM_RUN.items() if k == (STAGE, fb)][0].kill()
+    until(lambda: not running(fb), timeout=8, what='Facebook to give up')
+    app.show_tick()
+    settle(yt, fb)
+    assert view(fb)['status'] == 'failed' and view(yt)['by'] == 'show' and 'ล้มเหลว' in show(sid)['text'], (view(yt), show(sid))
+
+    # ---- the set's own Stop: all at once, said as a person's stop ----
+    plan('key-yt', 'hang'); plan('key-fb', 'hang')
+    app.show_start(STAGE, sid)
+    until(lambda: running(yt) and running(fb), what='both members')
+    assert 'ไม่ได้ส่งอยู่' in refused(lambda: app.show_stop(STAGE, s2), ClipError)
+    app.show_stop(STAGE, sid)
+    app.show_tick()
+    settle(yt, fb)
+    assert view(yt)['by'] == 'user' and view(fb)['by'] == 'user' and 'กดหยุดทั้งชุด' in view(fb)['text'], (view(yt), view(fb))
+    assert 'กดหยุดทั้งชุด' in show(sid)['text'] and 'หยุดพร้อมกัน' not in show(sid)['text'], 'its own stop is not read as "one of them ended"'
+
+    # ---- a start that cannot take every member: the ones that started are stopped again ----
+    rogue = app.save_restream_dest(STAGE, {'name': 'อีกตัวบนคีย์เดียวกัน', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-fb'})['id']
+    app.start_restream(STAGE, [rogue])
+    until(lambda: running(rogue), what='the other push on the same key')
+    got = app.show_start(STAGE, sid)
+    assert not got['ok'] and 'ไม่ได้เริ่มทั้งชุด' in got['text'] and 'Facebook' in got['text'], got
+    settle(yt)
+    assert view(yt)['by'] == 'show' and show(sid)['state'] == 'idle' and running(rogue), (view(yt), show(sid))
+    app.stop_restream(STAGE, [rogue])
+    settle(rogue)
+    app.delete_restream_dest(STAGE, rogue)
+
+    # ---- the title and caption go onto the API members before they start (a key destination keeps its own); a member
+    # that cannot start at all (here: YouTube not connected) fails, and the rest stop with it ----
+    dests = app.load_dests(STAGE)
+    api = {'id': 'a' * 32, 'name': 'YouTube API', 'kind': 'ytapi', 'privacy': 'private', 'channel': 'UCx', 'title': 'เดิม'}
+    app.save_dests(STAGE, dests + [api])
+    s3 = app.save_show(STAGE, {'name': 'สองช่อง', 'dests': [api['id'], yt], 'title': 'ไลฟ์ทดสอบ', 'caption': 'แคปชั่น\nสองบรรทัด'})['id']
+    app.show_start(STAGE, s3, ['ytapi', 'fbapi'])
+    d = next(x for x in app.load_dests(STAGE) if x['id'] == api['id'])
+    assert (d['title'], d['caption']) == ('ไลฟ์ทดสอบ', 'แคปชั่น\nสองบรรทัด'), d
+    assert 'caption' not in next(x for x in app.load_dests(STAGE) if x['id'] == yt)
+    until(lambda: not running(api['id']), what='the API member to fail')
+    app.show_tick()
+    settle(yt)
+    assert view(api['id'])['status'] == 'failed' and view(yt)['by'] == 'show' and 'YouTube API' in show(s3)['text'], (view(yt), show(s3))
+    app.delete_show(STAGE, s3)
+    app.save_dests(STAGE, [x for x in app.load_dests(STAGE) if x['id'] != api['id']])
+
+    # ---- the clock: start and end at the times set, with nobody pressing anything ----
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 120), 'end': bkk(t0 + 600)})
+    assert x['state'] == 'scheduled', x
+    start, end = x['start_at'], x['end_at']
+    app.show_tick(start - 1)
+    assert not running(yt) and show(sid)['state'] == 'scheduled'
+    ticking(start + 1, lambda: running(yt) and running(fb), 'the scheduled start')
+    x = show(sid)
+    assert x['state'] == 'live' and 'ตามเวลาที่ตั้งไว้' in x['text'], x
+    app.show_tick(start + 5)
+    assert running(yt), 'started once: a later tick does not start or stop it'
+    app.show_tick(end + 1)
+    settle(yt, fb)
+    assert view(yt)['by'] == 'show' and 'ถึงเวลาจบ' in view(yt)['text'] and show(sid)['state'] == 'idle', view(yt)
+    app.show_tick(end + 30)
+    assert not running(yt), 'fired once: it does not start again'
+    app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า (แก้ชื่อ)', 'dests': [yt, fb], 'start': bkk(start), 'end': bkk(end)})
+    app.show_tick(end - 10)
+    assert not running(yt) and show(sid)['state'] == 'idle', 'saved again with the same start: not a new round'
+
+    # ---- a start time that comes while the stage has no signal: waits, said once; starts when the signal comes ----
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 240), 'end': bkk(t0 + 900)})
+    start = x['start_at']
+    READY.discard(STAGE); DELIVERING.discard(STAGE)
+    n = events().count('ยังเริ่มไม่ได้')
+    app.show_tick(start + 1)
+    app.show_tick(start + 2)
+    x = show(sid)
+    raw = next(y for y in app.load_shows() if y['id'] == sid)
+    assert app.show_state(raw, start + 2) == 'waiting' and 'ไม่มีสัญญาณ' in x['text'], x       # (the page's state uses the real clock)
+    assert events().count('ยังเริ่มไม่ได้') == n + 1, ('said once, not on every try', events()[-300:])
+    assert f'show:{sid}' in app.WARNINGS, 'said in the yellow bar too: nobody may be watching'
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    ticking(start + 30, lambda: running(yt) and running(fb), 'the start once the signal came')
+    assert show(sid)['state'] == 'live' and f'show:{sid}' not in app.WARNINGS
+    app.show_stop(STAGE, sid)
+    settle(yt, fb)
+    # ... and one whose stage never comes before its end: not started, said
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 360), 'end': bkk(t0 + 600)})
+    READY.discard(STAGE); DELIVERING.discard(STAGE)
+    app.show_tick(x['start_at'] + 1)
+    app.show_tick(x['end_at'] + 1)
+    x = show(sid)
+    assert x['state'] == 'idle' and 'ไม่ได้เริ่มตามเวลา' in x['text'] and 'ไม่มีสัญญาณ' in x['text'] and not running(yt), x
+    assert 'ไม่ได้เริ่มตามเวลา' in app.WARNINGS.get(f'show:{sid}', '')
+    # ... and a start time with no end time gives up after SHOW_WAIT
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 480)})
+    app.show_tick(x['start_at'] + app.SHOW_WAIT + 1)
+    assert show(sid)['state'] == 'idle' and 'ช่วงรอ' in show(sid)['text'], show(sid)
+    READY.add(STAGE); DELIVERING.add(STAGE)
+
+    # ---- a set on air whose members are not sending (an app restart they did not come back from): ended, said ----
+    app.set_show(sid, live=True, started_at=time.time())
+    app.show_tick()
+    x = show(sid)
+    assert x['state'] == 'idle' and 'ไม่ได้ส่งอยู่' in x['text'], x
+    # ... and one whose member was deleted
+    app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, tk]})
+    app.delete_restream_dest(STAGE, tk)
+    x = show(sid)
+    assert x['missing'] == [tk] and 'ถูกลบไปแล้ว' in refused(lambda: app.show_start(STAGE, sid), BadRequest), x
+
+    # ---- the file cannot be read: said, never "no sets" ----
+    good = app.SHOWS.read_text()
+    app.SHOWS.write_text('{broken')
+    app.show_tick()
+    st = app.restream_state([STAGE])
+    assert 'shows' in app.WARNINGS and st['show_error'] and st['stages'][STAGE]['dests'], st['show_error']
+    app.SHOWS.write_text(good)
+    app.show_tick()
+    assert 'shows' not in app.WARNINGS and app.restream_state([STAGE])['show_error'] is None
+
+    # ---- over HTTP: the PIN, like every Restream action ----
+    app.WEB_USER, app.WEB_PASSWORD = 'editor', 'x' * 16
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(path, body):
+        h = http.client.HTTPConnection('127.0.0.1', srv.server_port, timeout=15)
+        h.request('POST', path, json.dumps(body), {'Content-Type': 'application/json',
+                  'Authorization': 'Basic ' + base64.b64encode(b'editor:' + b'x' * 16).decode()})
+        r = h.getresponse()
+        got = r.status, json.loads(r.read() or b'{}')
+        h.close()
+        return got
+
+    assert post(f'/api/restream/{STAGE}/show', {'name': 'x', 'dests': [yt]})[0] == 403, 'no PIN, no set'
+    code, v = post(f'/api/restream/{STAGE}/show', {'name': 'ทาง HTTP', 'dests': [yt, fb], 'pin': app.RESTREAM_PIN})
+    assert code == 200 and v['dests'] == [yt, fb], (code, v)
+    code, got = post(f'/api/restream/{STAGE}/show/{v["id"]}/start', {'kinds': ['ytapi', 'fbapi'], 'pin': app.RESTREAM_PIN})
+    assert code == 200 and got['ok'], (code, got)
+    until(lambda: running(yt) and running(fb), what='the start over HTTP')
+    assert post(f'/api/restream/{STAGE}/show/{v["id"]}/delete', {'pin': app.RESTREAM_PIN})[0] == 409, 'not while on air'
+    assert post(f'/api/restream/{STAGE}/show/{v["id"]}/stop', {'pin': app.RESTREAM_PIN})[0] == 200
+    settle(yt, fb)
+    assert post(f'/api/restream/{STAGE}/show/{v["id"]}/delete', {'pin': app.RESTREAM_PIN})[0] == 200
+    assert v['id'] not in [x['id'] for x in app.restream_state([STAGE])['stages'][STAGE]['shows']]
+    srv.shutdown()
+    print('test_shows: all checks passed')
+
+
+if __name__ == '__main__':
+    main()

@@ -176,8 +176,8 @@ class Google(BaseHTTPRequestHandler):
             G['n'] += 1
             bid = f'B{G["n"]}'
             privacy = G['force_privacy'] or data['status']['privacyStatus']
-            assert 'description' not in data['snippet'], 'nothing extra shows on the watch page'
             BROADCASTS[bid] = {'life': 'created', 'privacy': privacy, 'title': data['snippet']['title'], 'stream': None,
+                               'description': data['snippet'].get('description'),
                                'auto': data['contentDetails'], 'start': data['snippet']['scheduledStartTime'].replace('Z', '.000Z')}
             if G['made_504']:             # made, but the gateway gave up on the backend: a 5xx is not a "no"
                 G['made_504'] = False
@@ -323,6 +323,7 @@ def main():
     assert res == [{'id': did, 'ok': True, 'note': None}], res
     until(lambda: view(did)['status'] == 'streaming', what='the push')
     b1 = rec(did)['yt_broadcast']['id']
+    assert BROADCASTS[b1]['description'] is None, 'no caption: nothing extra shows on the watch page'
     assert BROADCASTS[b1]['privacy'] == 'private' and BROADCASTS[b1]['stream'] == 'S1' and rec(did)['yt_stream'] == 'S1'
     assert BROADCASTS[b1]['title'] == 'ทดสอบ bสด/b'
     assert BROADCASTS[b1]['auto']['enableAutoStart'] is True and BROADCASTS[b1]['auto']['enableAutoStop'] is False, \
@@ -485,6 +486,16 @@ def main():
     assert '(สถานะ complete) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/B52' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'said by the Start that found it'
     app.stop_restream(STAGE, [did])
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+
+    # ---- a caption (a live set sets one on its YouTube API members) goes up as the broadcast's description ----
+    app.set_dest(STAGE, did, caption='แคปชั่นทดสอบ\nบรรทัดสอง', yt_broadcast=None)
+    plan('yt-key-S1', 'hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    assert BROADCASTS[rec(did)['yt_broadcast']['id']]['description'] == 'แคปชั่นทดสอบ\nบรรทัดสอง'
+    app.stop_restream(STAGE, [did])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    app.set_dest(STAGE, did, caption='')
 
     # ---- a leftover whose end failed: reused if it is what was asked (and the "end it" bar goes), ended if not ----
     BROADCASTS['B50'] = {'life': 'live', 'privacy': 'unlisted', 'stream': 'S1'}

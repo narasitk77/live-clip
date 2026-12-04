@@ -181,7 +181,7 @@ class Facebook(BaseHTTPRequestHandler):
             asked = q['status']
             status = G['force_status'] or ('UNPUBLISHED' if asked == 'UNPUBLISHED' else 'LIVE')
             LIVES[lid] = {'status': status, 'title': q.get('title'), 'made': time.time(), 'aired': False, 'asked': asked,
-                          'stop_on_delete': q.get('stop_on_delete_stream')}
+                          'stop_on_delete': q.get('stop_on_delete_stream'), 'description': q.get('description')}
             if G['made_500']:           # made, but the answer is an error that says "retry"
                 G['made_500'] = False
                 return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
@@ -345,6 +345,7 @@ def main():
     assert app.start_restream(STAGE, [did]) == [{'id': did, 'ok': True, 'note': None}]
     until(lambda: view(did)['status'] == 'streaming', what='the push')
     l1 = rec(did)['fb_live']['id']
+    assert LIVES[l1]['description'] is None, 'no caption: nothing extra on the post'
     assert LIVES[l1]['asked'] == 'UNPUBLISHED' and LIVES[l1]['stop_on_delete'] == 'false' and LIVES[l1]['title'] == 'ทดสอบ bสด/b', LIVES[l1]
     cmd = pushes(l1)[0]
     assert cmd[cmd.index('-rtmp_playpath') + 1] == key_of(l1) and cmd[-1].startswith('rtmps://live-api-s.facebook.com'), cmd
@@ -694,6 +695,16 @@ def main():
     assert '(L86) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ VOD)' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'said by the Start that found it'
     app.stop_restream(STAGE, [did])
     until(lambda: not running(did), what='the stop')
+
+    # ---- a caption (a live set sets one on its Facebook API members) goes up as the live video's description ----
+    app.set_dest(STAGE, did, caption='แคปชั่นทดสอบ\nบรรทัดสอง', fb_live=None)
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    assert LIVES[rec(did)['fb_live']['id']]['description'] == 'แคปชั่นทดสอบ\nบรรทัดสอง'
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+    app.set_dest(STAGE, did, caption='')
 
     # ---- a missed end is found and ended; one that fails stays yellow until it works ----
     LIVES['L90'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}

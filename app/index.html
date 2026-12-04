@@ -30,7 +30,7 @@
   .live-badge { color:#fff; background:var(--live); border-radius:4px; padding:0 5px; font-size:11px; font-weight:600 }
   video { width:100%; max-height:60vh; background:#000; border-radius:6px; display:block }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0 }
-  button, input, select { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 10px }
+  button, input, select, textarea { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 10px }
   button { cursor:pointer } button:hover { border-color:var(--accent) } button:disabled { opacity:.45; cursor:default }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600 }
   input[type=number] { width:80px } input.name { flex:1; min-width:180px }
@@ -216,6 +216,23 @@
           <button id="rsStopAll">หยุดทุกช่อง</button>
         </div>
         <div id="rsNotes" class="err"></div>
+        <div id="shBox" class="card" style="background:var(--bg)">
+          <div class="row"><b>ชุดไลฟ์</b> <span class="dim">กดทีเดียวส่งออกหลายช่อง ชื่อไลฟ์กับแคปชั่นเดียวกัน ตั้งเวลาเริ่ม-จบได้ · ช่องไหนจบ ช่องที่เหลือในชุดหยุดตามทันที</span></div>
+          <div id="shList"></div>
+          <div id="shMsg" class="err"></div>
+          <div class="row"><button id="shAdd">+ สร้างชุดไลฟ์</button></div>
+          <div id="shForm" hidden class="card">
+            <div class="row"><b id="shFormTitle"></b></div>
+            <div class="row"><span>ชื่อชุด</span> <input id="shName" class="name" maxlength="60" placeholder="เช่น ไลฟ์ข่าวเช้า YouTube + Facebook"></div>
+            <div class="row" style="align-items:flex-start"><span>ส่งออกไปที่</span> <span id="shDests" style="display:flex;flex-wrap:wrap;gap:6px"></span></div>
+            <div class="row"><span>ชื่อไลฟ์</span> <input id="shTitle" class="name" maxlength="100" placeholder="เว้นว่าง = ชื่อที่ระบบตั้งให้"></div>
+            <div class="row" style="align-items:flex-start"><span>แคปชั่น</span> <textarea id="shCaption" rows="4" style="flex:1;min-width:180px" placeholder="ข้อความใต้ไลฟ์บน YouTube และ Facebook (เว้นว่างได้)"></textarea></div>
+            <div class="row"><span>เริ่มเอง</span> <input type="datetime-local" id="shStart"> <span>จบเอง</span> <input type="datetime-local" id="shEnd">
+              <button id="shClear" title="ล้างเวลาทั้งสองช่อง">ไม่ตั้งเวลา</button></div>
+            <div id="shNote" class="dim"></div>
+            <div class="row"><button class="primary" id="shSave">บันทึกชุด</button> <button id="shCancel">ยกเลิก</button> <span id="shFormMsg" class="err"></span></div>
+          </div>
+        </div>
         <div style="overflow-x:auto"><table style="min-width:620px">
           <thead><tr><th>ช่อง</th><th>ปลายทาง</th><th>สถานะ</th><th></th></tr></thead>
           <tbody id="rsRows"></tbody>
@@ -350,7 +367,7 @@ function load(stream, session, live, keepMs) {
   }
   const moved = !cur || cur.stream !== stream;   // the 4 s poll reloads the same stage: that must not move the card
   cur = { stream, session, live };
-  if (moved && [...$('rsStage').options].some((o) => o.value === stream) && $('rsStage').value !== stream && $('rsForm').hidden) {
+  if (moved && [...$('rsStage').options].some((o) => o.value === stream) && $('rsStage').value !== stream && $('rsForm').hidden && $('shForm').hidden) {
     $('rsStage').value = stream; $('rsMsg').textContent = ''; renderRestream();
   }
   $('playerMsg').textContent = '';
@@ -770,6 +787,7 @@ function renderRestream() {
         ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
           ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
+        ${shOf(st, d.id) ? `<div class="dim">อยู่ในชุด "${esc(shOf(st, d.id).name)}" ที่กำลังส่ง: หยุดช่องนี้ = หยุดทั้งชุด</div>` : ''}
         ${d.text ? `<div class="${cls === 'st-failed' || d.status === 'retrying' ? 'err' : 'dim'}">${esc(d.text)}</div>` : ''}</td>
       <td style="white-space:nowrap">${run ? `<button data-rs="stop" data-id="${esc(d.id)}" ${d.status === 'stopping' ? 'disabled' : ''}>หยุด</button>`
         : `<button data-rs="start" data-id="${esc(d.id)}" ${live && d.has_key ? '' : 'disabled'}>เริ่มส่ง</button>
@@ -777,6 +795,7 @@ function renderRestream() {
   }).join('') || (st.error ? '<tr><td colspan="4" class="err">อ่านรายการปลายทางของเวทีนี้ไม่ได้</td></tr>'
     : '<tr><td colspan="4" class="dim">เวทีนี้ยังไม่มีปลายทาง กด "+ เพิ่มปลายทาง"</td></tr>');
   $('rsRows').querySelectorAll('[data-rs]').forEach((b) => b.onclick = () => rsAction(b.dataset.rs, b.dataset.id));
+  renderShows(stage, st, live);
   $('rsLog').textContent = st.log.slice().reverse().map((e) => `${rsDay(e.at * 1000)}  ${e.dest}: ${e.text}`).join('\n') || 'ยังไม่มีเหตุการณ์';
 }
 // The PIN is kept in this page's memory only, and only after the server accepted it. Not in
@@ -804,14 +823,14 @@ function rsShowResults(res, verb) {
   $('rsMsg').textContent = (res.results || []).filter((r) => !r.ok || r.error)
     .map((r) => `${verb} "${name(r.id)}"${r.ok ? '' : ' ไม่ได้'}: ${r.error}`).join('\n');
 }
-function rsConfirmStart(list) {
+function rsConfirmStart(list, extra = []) {
   const stage = rsStage(), src = state.streams.find((x) => x.name === stage) || {};
   const notes = [...new Set(list.map((d) => !RS_API[d.kind] ? rsPlatform(d.server)
     : d.privacy === 'unpublished' ? `"${d.name}": จะสร้างไลฟ์แบบไม่เผยแพร่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} (ไม่ขึ้นบน${RS_API[d.kind].where} ดูได้จากปุ่มพรีวิวในแถว)`
     : `"${d.name}": จะสร้างไลฟ์ใหม่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} แบบ ${(d.privacy || RS_API[d.kind].first).toUpperCase()} และขึ้นอากาศทันทีที่ภาพเข้า`).filter(Boolean))];
   const stale = list.filter((d) => d.key_expires && d.key_expires < state.now).map((d) => `ระวัง: key ของ "${d.name}" ระบุหมดอายุไปแล้ว`);
   return confirm([`ส่งเวที ${stage.toUpperCase()}${src.kbps ? ` (รับอยู่ ${(src.kbps / 1000).toFixed(1)} Mbps)` : ''} ออกไปยัง:`,
-    ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), ...stale, '', ...notes, '', 'เริ่มส่งจริงเดี๋ยวนี้?'].join('\n'));
+    ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), ...stale, '', ...notes, ...(extra.length ? ['', ...extra] : []), '', 'เริ่มส่งจริงเดี๋ยวนี้?'].join('\n'));
 }
 async function rsAction(what, id) {
   const d = rsDests().find((x) => x.id === id), msg = $('rsMsg');
@@ -823,7 +842,8 @@ async function rsAction(what, id) {
       if (!rsConfirmStart([d])) return;
       rsShowResults(await rsApi('start', { ids: [id], kinds: Object.keys(RS_API) }), 'เริ่มส่ง');
     } else if (what === 'stop') {
-      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\n` + (RS_API[d.kind]
+      const set = shOf(null, d.id);
+      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\n` + (set ? `ช่องนี้อยู่ในชุด "${set.name}" ที่กำลังส่ง: ทุกช่องในชุดจะหยุดตาม\n` : '') + (RS_API[d.kind]
         ? `ไลฟ์บน ${RS_API[d.kind].site} ที่ระบบสร้างไว้จะถูกจบให้ด้วย` : 'แพลตฟอร์มจะเห็นว่าสัญญาณจบ แต่ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น'))) { msg.textContent = NO_CONFIRM; return; }
       rsShowResults(await rsApi('stop', { ids: [id] }), 'หยุด');
     } else if (what === 'del') {
@@ -908,6 +928,118 @@ function pvCheck() {
   if (stateStale || (st && st.error)) return;    // the list could not be read (the notes say so): that is not an ending
   if (!d || d.broadcast !== pv.live) pvClose('ไลฟ์ที่กำลังดูพรีวิวจบแล้ว จึงปิดพรีวิว');
 }
+// ---- live sets ("ชุดไลฟ์"): several destinations of a stage under one title and caption, started and stopped as one ----
+// The server runs them (start and end times, "stop together"): this only draws them and sends what a person asks.
+const SH_STATE = { live: 'กำลังส่ง', waiting: 'ถึงเวลาแล้ว รอเริ่ม', scheduled: 'ตั้งเวลาไว้', idle: 'พร้อม' };
+let shEdit = null;    // id of the set being edited, '' for a new one, null = form closed
+const shList = (st) => ((st || (state && state.restream && state.restream.stages[rsStage()])) || {}).shows || [];
+const shOf = (st, id) => shList(st).find((x) => x.state === 'live' && x.dests.includes(id));
+// a datetime-local value in Thai time whatever the browser's own zone (Thailand has no DST): the server reads it so
+const bkkInput = (t) => t ? new Date(t * 1000 + 7 * 3600 * 1000).toISOString().slice(0, 16) : '';
+function shWhen(x) {
+  const a = x.start_at ? `เริ่ม ${rsDay(x.start_at * 1000)}` : '', b = x.end_at ? `จบ ${rsDay(x.end_at * 1000)}` : '';
+  return a && b ? `${a} → ${b}` : a ? `${a} · หยุดเอง` : b ? `กดเริ่มเอง · ${b}` : 'กดเริ่ม-หยุดเอง';
+}
+function renderShows(stage, st, live) {
+  const shows = shList(st), dests = st.dests || [], rs = state.restream || {};
+  $('shBox').hidden = !stage;
+  $('shAdd').disabled = !stage || !!st.error || !dests.length || shows.length >= (rs.show_max || 8);
+  if (shEdit && !shows.some((x) => x.id === shEdit)) shCloseForm();   // deleted meanwhile (another page)
+  const err = rs.show_error ? `<div class="err">${esc(rs.show_error)} · แจ้งผู้ดูแล</div>` : '';
+  $('shList').innerHTML = err + (shows.map((x) => {
+    const on = x.state === 'live', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
+    const chips = members.map((d) => {
+      const c = d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
+      return `<span class="chip ${c}">${esc(d.name)} · ${RS[d.status] || esc(d.status)}</span>`;
+    }).join(' ') + (x.missing.length ? ` <span class="chip st-failed">ปลายทางถูกลบไปแล้ว ${x.missing.length} ช่อง: แก้ชุด</span>` : '');
+    const cap = [x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 100 ? x.caption.slice(0, 100) + '…' : x.caption}` : ''].filter(Boolean).join(' · ');
+    const can = live && !x.missing.length && !stateStale;
+    return `<div class="card">
+      <div class="row"><b>${esc(x.name)}</b>
+        <span class="chip ${on ? 'st-done' : x.state === 'waiting' ? 'st-run' : ''}">${SH_STATE[x.state] || esc(x.state)}</span>
+        <span class="dim">${esc(shWhen(x))}</span>
+        <span style="margin-left:auto;white-space:nowrap">${on ? `<button data-sh="stop" data-id="${esc(x.id)}">หยุดทั้งชุด</button>`
+          : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${can ? '' : 'เวทียังไม่มีสัญญาณ (ตั้งเวลาเริ่มไว้ได้ ระบบรอสัญญาณเอง)'}">เริ่มทั้งชุด</button>`}
+          <button data-sh="edit" data-id="${esc(x.id)}">แก้</button>${on ? '' : ` <button data-sh="del" data-id="${esc(x.id)}">ลบ</button>`}</span></div>
+      <div class="row" style="gap:6px">${chips}</div>
+      ${cap ? `<div class="dim" style="white-space:pre-line">${esc(cap)}</div>` : ''}
+      ${x.text ? `<div class="${!on && /ไม่ได้|ล้มเหลว|เพราะ|ยังเริ่มไม่ได้/.test(x.text) ? 'err' : 'dim'}">${x.at ? esc(rsDay(x.at * 1000)) + ' ' : ''}${esc(x.text)}</div>` : ''}
+    </div>`;
+  }).join('') || '<div class="dim">ยังไม่มีชุดไลฟ์ของเวทีนี้ กด "+ สร้างชุดไลฟ์" แล้วเลือกปลายทาง เช่น YouTube API กับ Facebook API</div>');
+  $('shList').querySelectorAll('[data-sh]').forEach((b) => b.onclick = () => shAction(b.dataset.sh, b.dataset.id));
+}
+async function shAction(what, id) {
+  const x = shList().find((y) => y.id === id), msg = $('shMsg');
+  if (!x) return;
+  msg.textContent = '';
+  const list = x.dests.map((i) => rsDests().find((d) => d.id === i)).filter(Boolean);
+  try {
+    if (what === 'start') {
+      const extra = [`ชุด "${x.name}": ทุกช่องเริ่มพร้อมกัน ช่องไหนจบ ช่องที่เหลือหยุดตาม`,
+        x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 200 ? x.caption.slice(0, 200) + '…' : x.caption}` : '',
+        list.some((d) => !RS_API[d.kind]) && (x.title || x.caption) ? 'ปลายทางแบบใส่ Stream key ใช้ชื่อและแคปชั่นที่ตั้งไว้บนแพลตฟอร์มเอง' : '',
+        x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : ''].filter(Boolean);
+      if (!rsConfirmStart(list, extra)) return;
+      const r = await rsApi(`show/${id}/start`, { kinds: Object.keys(RS_API) });
+      msg.textContent = r.ok ? '' : r.text;
+    } else if (what === 'stop') {
+      if (!confirm(`หยุดทั้งชุด "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nทุกช่องในชุดหยุดพร้อมกัน\n${rsEndLine(list)}`)) { msg.textContent = NO_CONFIRM; return; }
+      await rsApi(`show/${id}/stop`, {});
+    } else if (what === 'del') {
+      if (!confirm(`ลบชุดไลฟ์ "${x.name}"?\nปลายทางในชุดไม่ถูกลบ${x.start_at && x.state !== 'idle' ? ' และเวลาเริ่มที่ตั้งไว้จะถูกยกเลิก' : ''}`)) return;
+      await rsApi(`show/${id}/delete`, {});
+      if (shEdit === id) shCloseForm();
+    } else if (what === 'edit') {
+      shOpenForm(x);
+      return;
+    }
+    await loadState();
+  } catch (e) { msg.textContent = e.message; }
+}
+function shCloseForm() { shEdit = null; $('shForm').hidden = true; $('shFormMsg').textContent = ''; }
+function shOpenForm(x) {
+  const on = !!x && x.state === 'live';
+  shEdit = x ? x.id : '';
+  $('shFormTitle').textContent = x ? `แก้ชุดไลฟ์ "${x.name}" ของเวที ${rsStage()}${on ? ' (กำลังส่ง: แก้ได้แค่ชื่อชุดกับเวลาจบ)' : ''}` : `ชุดไลฟ์ใหม่ของเวที ${rsStage()}`;
+  $('shName').value = x ? x.name : '';
+  $('shDests').innerHTML = rsDests().map((d) => `<label class="chip" style="color:var(--text)"><input type="checkbox" value="${esc(d.id)}"
+      ${x && x.dests.includes(d.id) ? 'checked' : ''} ${on ? 'disabled' : ''}> ${esc(d.name)} <span class="dim">${esc(rsKeyInfo(d))}</span></label>`).join('')
+    || '<span class="dim">เวทีนี้ยังไม่มีปลายทาง เพิ่มปลายทางด้านล่างก่อน</span>';
+  $('shTitle').value = x ? x.title : ''; $('shCaption').value = x ? x.caption : '';
+  $('shStart').value = bkkInput(x && x.start_at); $('shEnd').value = bkkInput(x && x.end_at);
+  for (const k of ['shTitle', 'shCaption', 'shStart']) $(k).disabled = on;
+  $('shFormMsg').textContent = '';
+  $('shForm').hidden = false;
+  shNote();
+  $('shName').focus();
+}
+function shNote() {
+  const picked = [...$('shDests').querySelectorAll('input:checked')].map((i) => rsDests().find((d) => d.id === i.value)).filter(Boolean);
+  const plain = picked.filter((d) => !RS_API[d.kind]).length, fb = picked.some((d) => d.kind === 'fbapi' || /facebook\.com/.test(d.server || ''));
+  const bytes = new TextEncoder().encode($('shCaption').value).length;
+  $('shNote').textContent = [
+    'ชื่อไลฟ์และแคปชั่นใช้ตอนระบบสร้างไลฟ์บน YouTube API / Facebook API ทุกครั้งที่เริ่มชุด',
+    plain ? `ปลายทางแบบใส่ Stream key ${plain} ช่อง: ใช้ชื่อและแคปชั่นที่ตั้งไว้บนแพลตฟอร์มเอง (ระบบตั้งให้ไม่ได้)` : '',
+    `เวลาเป็นเวลาไทย · ถึงเวลาเริ่มแล้วเวทียังไม่มีสัญญาณ ระบบรอและลองใหม่เองจนถึงเวลาจบ (ไม่ตั้งเวลาจบ = รอไม่เกิน ${(state.restream || {}).show_wait_min || 120} นาที) · ไม่ต้องเปิดหน้านี้ค้างไว้`,
+    fb ? 'Facebook ตัดไลฟ์ที่ยาวเกิน 8 ชั่วโมง' : '',
+    bytes > 4000 ? `แคปชั่น ${bytes} ไบต์ (YouTube รับไม่เกิน 5000 ไบต์)` : '',
+  ].filter(Boolean).join(' · ');
+}
+$('shAdd').onclick = () => shOpenForm(null);
+$('shCancel').onclick = shCloseForm;
+$('shClear').onclick = () => { if (!$('shStart').disabled) $('shStart').value = ''; $('shEnd').value = ''; };
+$('shDests').onchange = shNote;
+$('shCaption').oninput = shNote;
+$('shSave').onclick = async () => {
+  const msg = $('shFormMsg');
+  msg.textContent = '';
+  try {
+    await rsApi('show', { id: shEdit || undefined, name: $('shName').value, dests: [...$('shDests').querySelectorAll('input:checked')].map((i) => i.value),
+      title: $('shTitle').value, caption: $('shCaption').value, start: $('shStart').value, end: $('shEnd').value });
+    shCloseForm();
+    await loadState();
+  } catch (e) { msg.textContent = e.message; }
+};
 function rsEndLine(dests) {
   // a key destination's live stays open on the platform; an API one is ended by the server
   const api = dests.filter((d) => RS_API[d.kind]), plain = dests.length - api.length;
@@ -970,7 +1102,7 @@ function rsPresetChanged() {
 }
 $('rsPreset').onchange = rsPresetChanged;
 $('rsServer').oninput = () => { $('rsPresetNote').textContent = rsPlatform($('rsServer').value); };
-$('rsStage').onchange = () => { rsChosen = true; $('rsForm').hidden = true; rsEdit = null; $('rsMsg').textContent = ''; renderRestream(); };
+$('rsStage').onchange = () => { rsChosen = true; $('rsForm').hidden = true; rsEdit = null; $('rsMsg').textContent = ''; shCloseForm(); $('shMsg').textContent = ''; renderRestream(); };
 $('rsAdd').onclick = () => rsOpenForm(null);
 $('pvX').onclick = () => { pvClose(); renderRestream(); };
 $('rsNewStage').onclick = () => {
