@@ -78,6 +78,7 @@ services:
       RESTREAM_SOURCE: ${RESTREAM_SOURCE:-}
       REPLAY_ALLOW_HOSTS: ${REPLAY_ALLOW_HOSTS:-}
       NOTIFY_WEBHOOK: ${NOTIFY_WEBHOOK:-}   # a Discord webhook: yellow-bar warnings and Relay events also go there
+      YOUTUBE_API_PUBLIC: ${YOUTUBE_API_PUBLIC:-}   # 1 = a YouTube API destination may make a PUBLIC live; unset = private/unlisted only
     ports:
       # Nginx Proxy Manager reaches this container by name over npm-network, so no host port is
       # needed. 127.0.0.1 here = only the NAS itself. Set WEB_BIND to the NAS LAN IP ONLY for a

@@ -8,6 +8,7 @@ Stdlib HTTP server on purpose: a handful of editors, one process. See README.md.
 import base64
 import gzip
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -21,6 +22,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
@@ -306,7 +308,7 @@ def build_state():
         'replays': [r for r in replays if r.get('status') not in REPLAY_FINAL]
                    + [r for r in replays if r.get('status') in REPLAY_FINAL][:20],
         'replay_max': REPLAY_MAX, 'replay_max_hours': REPLAY_MAX_HOURS,
-        'restream': restream_state(names),
+        'restream': {**restream_state(names), 'youtube_api': yt_state()},
         'relay': relay_state(now),
     }
 
@@ -1279,7 +1281,14 @@ def dest_view(stage, d, now=None):
     now = now or time.time()
     key = d.get('key') or ''
     expire = re.search(r'[?&]expire=(\d{10})(?:&|$)', key)
-    v = {'id': d['id'], 'name': d.get('name'), 'server': d.get('server'), 'has_key': bool(key),
+    api = d.get('kind') == 'ytapi'
+    other = api and YT_CHANNEL.get('id') and YT_CHANNEL['id'] != d.get('channel')
+    server = (f'YouTube API ({d.get("channel_title") or d.get("channel")})' + (' · ไม่ใช่ช่องที่เชื่อมอยู่ตอนนี้' if other else '')
+              if api else d.get('server'))
+    v = {'id': d['id'], 'name': d.get('name'), 'server': server, 'has_key': bool(key) or api,
+         'kind': d.get('kind') or 'rtmp', 'privacy': d.get('privacy') if api else None, 'title': d.get('title') if api else None,
+         'broadcast': (d.get('yt_broadcast') or {}).get('id') if api else None,
+         'channel': d.get('channel_title') if api else None,
          'key_tail': key[-4:] if len(key) >= 12 else '', 'key_saved_at': d.get('key_saved_at'),
          'key_expires': int(expire[1]) if expire else None, 'armed': bool(d.get('armed')),
          'status': 'off', 'text': None, 'note': None, 'since': None, 'kbps': None, 'retries': 0,
@@ -1362,12 +1371,16 @@ def save_restream_dest(stage, body):
     if not name:
         raise BadRequest('ตั้งชื่อปลายทาง เช่น YouTube public')
     did = body.get('id') or None
+    if body.get('kind') == 'ytapi':
+        return save_ytapi_dest(stage, did, name, body)
     server = str(body.get('server') or '').strip()
     new_key = str(body.get('key') or '').strip()
     with RESTREAM_LOCK:
         cur = next((d for d in load_dests(stage) if d['id'] == did), None) if did else None
     if did and not cur:
         raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
+    if cur and cur.get('kind') == 'ytapi':
+        raise BadRequest('ปลายทางนี้เป็นแบบสร้างไลฟ์ผ่าน YouTube API เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
     if cur and not new_key and server.rstrip('/') != str(cur.get('server') or '').rstrip('/'):
         # ffmpeg sends the key in the clear to whatever host "server" names: keeping the saved key
         # while pointing the destination elsewhere would hand the key to that host
@@ -1394,6 +1407,47 @@ def save_restream_dest(stage, body):
         return dest_view(stage, rec)
 
 
+def save_ytapi_dest(stage, did, name, body):
+    """A destination that makes its own broadcast on the connected channel: no server, no key here."""
+    try:
+        connected = bool(yt_files())
+    except (OSError, ValueError) as e:
+        raise ClipError(f'อ่านไฟล์ youtube-api ไม่ได้ ({type(e).__name__})')
+    if not connected:
+        raise BadRequest('ยังไม่ได้เชื่อมช่อง YouTube กับเซิร์ฟเวอร์ ใช้ปลายทางแบบใส่ Stream key แทน')
+    privacy = str(body.get('privacy') or 'private')
+    if privacy not in yt_privacies():
+        raise BadRequest('การมองเห็นต้องเป็น ' + ' หรือ '.join(yt_privacies())
+                         + ('' if YT_PUBLIC else ' (Public เปิดได้เฉพาะเมื่อผู้ดูแลตั้ง YOUTUBE_API_PUBLIC=1 บนเซิร์ฟเวอร์)'))
+    title = re.sub(r'[<>\x00-\x1f\x7f]', '', str(body.get('title') or '')).strip()[:100]
+    channel = None
+    if not did:
+        try:
+            channel = (yt_channel(), YT_CHANNEL.get('title'))   # outside the lock: a network call
+        except YTError as e:
+            raise ClipError(f'ถามช่อง YouTube ที่เชื่อมไว้ไม่ได้ จึงยังไม่บันทึก: {e}')
+    with RESTREAM_LOCK:
+        dests = load_dests(stage)
+        rec = next((d for d in dests if d['id'] == did), None) if did else None
+        if did and not rec:
+            raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
+        if rec and rec.get('kind') != 'ytapi':
+            raise BadRequest('ปลายทางนี้เป็นแบบใส่ Stream key เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
+        if rec and (stage, did) in RESTREAM_RUN:
+            raise ClipError('ปลายทางนี้กำลังส่งอยู่ หยุดก่อนแล้วค่อยแก้')
+        if not rec:
+            if len(dests) >= RESTREAM_PER_STAGE:
+                raise ClipError(f'เวทีหนึ่งมีปลายทางได้ไม่เกิน {RESTREAM_PER_STAGE} ช่อง ลบอันที่ไม่ใช้ก่อน')
+            # its channel is fixed for good: every later call checks the token is still for it
+            rec = {'id': uuid.uuid4().hex, 'kind': 'ytapi', 'armed': False, 'armed_at': None, 'proven': False, 'last': None,
+                   'channel': channel[0], 'channel_title': channel[1]}
+            dests.append(rec)
+        rec.update(name=name, privacy=privacy, title=title)
+        save_dests(stage, dests)
+        rs_event(stage, name, f'บันทึกปลายทางแบบสร้างไลฟ์เอง ({privacy})')
+        return dest_view(stage, rec)
+
+
 def delete_restream_dest(stage, did):
     with RESTREAM_LOCK:
         if (stage, did) in RESTREAM_RUN:
@@ -1402,8 +1456,18 @@ def delete_restream_dest(stage, did):
         gone = [d for d in dests if d['id'] == did]
         if not gone:
             raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
-        save_dests(stage, [d for d in dests if d['id'] != did])
-        rs_event(stage, gone[0].get('name'), 'ลบปลายทาง')
+        d = gone[0]
+        left = d.get('kind') == 'ytapi' and (d.get('yt_broadcast') or d.get('yt_pending') or d.get('yt_stream'))
+        if left:
+            # its broadcast still to end, a lost insert, its stream key: the repair settles them from the orphan
+            # list. Written before the destination goes, so a crash in between keeps both, never neither.
+            keep = {k: d.get(k) for k in ('id', 'name', 'channel', 'channel_title', 'yt_broadcast', 'yt_pending', 'yt_stream')}
+            yt_save_orphans([x for x in yt_load_orphans() if x['id'] != did]
+                            + [{**keep, 'stage': stage, 'orphan': True, 'at': time.time()}])
+        save_dests(stage, [x for x in dests if x['id'] != did])
+        rs_event(stage, d.get('name'), 'ลบปลายทาง')
+    if left:
+        threading.Thread(target=repair_ytapi, daemon=True, name='ytapi-repair').start()
 
 
 def sample_stages():
@@ -1461,12 +1525,18 @@ def restream_input(stage, via='srt'):
     return [*opts, '-i', src]
 
 
+def yt_placeholder(d):
+    """A ytapi destination's server and key exist only once its broadcast does (in run_push)."""
+    return {'url': '', 'app': '', 'key': '', 'shown': 'YouTube API', 'server': '', 'ident': f'ytapi:{d["id"]}', 'expires': None}
+
+
 def new_run(stage, d, dest):
     return {'stage': stage, 'id': d['id'], 'name': d.get('name'), 'dest': dest, 'proven': bool(d.get('proven')),
             'stop': threading.Event(), 'reason': None, 'proc': None,
             'status': 'connecting', 'text': None, 'note': None, 'since': time.time(), 'kbps': None,
             'retries': 0, 'air': 0.0, 'sent': 0.0, 'bytes': 0, 'spawned': None, 'advance_at': None,
-            'rate': None, 'lag': None, 'killed': None, 'via': 'srt', 'ts_warn': 0, 'down_since': None, 'by': None}
+            'rate': None, 'lag': None, 'killed': None, 'via': 'srt', 'ts_warn': 0, 'down_since': None, 'by': None,
+            'yt': None, 'kind': d.get('kind')}
 
 
 def rs_status(run, status, text=None):
@@ -1486,7 +1556,7 @@ def run_push(stage, did):
     proven, fails, fail_since, away_since = run['proven'], 0, None, None
     read_ends = deque(maxlen=RESTREAM_READ_ENDS)   # when the READ of the stage ended although the stage was fine
     final = ('failed', 'ตัวส่งหยุดโดยไม่ทราบสาเหตุ ดู log ของ web', 'system')
-    secrets = (run['dest']['key'], run['dest']['key'].split('?')[0], MEDIAMTX_API_PASS)
+    secrets = [run['dest']['key'], run['dest']['key'].split('?')[0], MEDIAMTX_API_PASS]
     try:
         while not run['stop'].is_set():
             flow, now = stage_flow(stage), time.time()
@@ -1517,15 +1587,26 @@ def run_push(stage, did):
                        kbps=None, ts_warn=0)
             rs_status(run, 'connecting', run['text'] if run['status'] == 'retrying' else None)
             tail = deque(maxlen=8)    # the cause is several lines up: the last ones only say "I/O error"
-            rc = None
+            rc, api_err = None, False
             try:
                 # checked before every connection, not only when saved: the name must still be public
                 d = next((x for x in load_dests(stage) if x['id'] == did), None)
                 if not d:
                     final = ('stopped', 'ปลายทางนี้ถูกลบไปแล้ว', 'system')
                     return
-                dest = run['dest'] = rtmp_dest(d.get('server'), d.get('key'))
-            except BadRequest as e:
+                if d.get('kind') == 'ytapi':
+                    dest = run['dest'] = yt_dest(stage, d, run)
+                    secrets.append(dest['key'])
+                else:
+                    dest = run['dest'] = rtmp_dest(d.get('server'), d.get('key'))
+            except YTEnded as e:
+                final = ('stopped', str(e), 'system')
+                return
+            except YTRefused as e:
+                final = ('failed', str(e), 'system')
+                return
+            except (BadRequest, YTError) as e:
+                api_err = isinstance(e, YTError)
                 tail.append(str(e))
             else:
                 # one video and one audio track: a second one would go out as multitrack FLV, which the
@@ -1533,6 +1614,7 @@ def run_push(stage, did):
                 cmd = REPLAY_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2',
                                        *restream_input(stage, run['via']),
                                        '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', *rtmp_out_args(dest)]
+                run['spawned'] = time.time()   # (again: preparing a YouTube API broadcast may have taken a while)
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.PIPE, text=True, errors='replace')
                 run['proc'] = proc
@@ -1622,7 +1704,8 @@ def run_push(stage, did):
                     run['via'] = 'rtsp'   # dest_view shows RTSP_NOTE for as long as this holds
                     rs_event(stage, name, RTSP_NOTE)
             if not proven and fails >= 2 and (not input_side or cant_open):
-                hint = '' if input_side else 'ส่งไม่ขึ้นตั้งแต่แรก: ตรวจ Server กับ Stream key และว่าปลายทางเปิดรับไลฟ์แล้ว '
+                hint = ('' if input_side else 'เตรียมไลฟ์บน YouTube ไม่สำเร็จ ' if api_err
+                        else 'ส่งไม่ขึ้นตั้งแต่แรก: ตรวจ Server กับ Stream key และว่าปลายทางเปิดรับไลฟ์แล้ว ')
                 final = ('failed', f'{hint}({err})' if hint else err, 'system')
                 return
             if time.time() - fail_since > RESTREAM_GIVEUP:
@@ -1640,7 +1723,18 @@ def run_push(stage, did):
         proc = run.get('proc')
         if proc and proc.poll() is None:
             proc.kill()
-        text = final[1] + (' · ไลฟ์ที่แพลตฟอร์มยังไม่จบจนกว่าจะกดจบที่นั่น' if final[0] == 'stopped' and final[2] == 'user' else '')
+        if run.get('kind') == 'ytapi':
+            ended = None
+            try:
+                d = next((x for x in load_dests(stage) if x['id'] == did), None)
+                if d:
+                    ended = yt_end(stage, d)     # this server made the broadcast: it ends it too
+            except Exception as e:  # noqa: BLE001 - the run must still be cleared and its end written
+                log.exception('restream %s/%s: ending the YouTube broadcast failed', stage, did[:8])
+                ended = f'ยังไม่ได้จบไลฟ์บน YouTube ({type(e).__name__}) ระบบจะลองจบให้อีกทุกนาที'
+            text = final[1] + (f' · {ended}' if ended else '')
+        else:
+            text = final[1] + (' · ไลฟ์ที่แพลตฟอร์มยังไม่จบจนกว่าจะกดจบที่นั่น' if final[0] == 'stopped' and final[2] == 'user' else '')
         with RESTREAM_LOCK:
             RESTREAM_RUN.pop((stage, did), None)
             rs_event(stage, name, {'stopped': 'หยุดส่งแล้ว: ', 'failed': 'ล้มเหลว: '}[final[0]] + final[1])
@@ -1699,7 +1793,7 @@ def start_one(stage, did):
             return 'ส่งอยู่แล้ว'
     if not d:
         raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
-    dest = rtmp_dest(d.get('server'), d.get('key'))
+    dest = yt_placeholder(d) if d.get('kind') == 'ytapi' else rtmp_dest(d.get('server'), d.get('key'))
     # REPLAY_LOCK inside RESTREAM_LOCK, held to the end: create_replay takes only REPLAY_LOCK for its
     # own admission, so a restream and a replay can never both pass the "key in use" and uplink checks
     with RESTREAM_LOCK, REPLAY_LOCK:
@@ -1713,6 +1807,8 @@ def start_one(stage, did):
                 held[st] = held.get(st, 0) + 1
             who = ' ตอนนี้: ' + ', '.join(f'{st} {n} ช่อง' for st, n in sorted(held.items())) if held else ''
             raise ClipError(f'ส่งพร้อมกันได้ไม่เกิน {RESTREAM_MAX} ช่องรวมทุกเวที เพราะใช้เน็ตขาออกเส้นเดียวกัน{also}{who}')
+        if (stage, did) in YT_ENDING:
+            raise ClipError('กำลังจบไลฟ์ YouTube ครั้งก่อนของช่องนี้ที่ค้างอยู่ รอสักครู่แล้วกดเริ่มส่งใหม่')
         if dest_in_use(dest):
             raise ClipError('Server + Stream key นี้กำลังถูกใช้ส่งอยู่ (อีกช่องหนึ่ง หรือ Replay) สองตัวบนคีย์เดียวกันจะเตะกันเอง')
         d = set_dest(stage, did, armed=True, armed_at=time.time(), proven=False, last=None)
@@ -1857,7 +1953,8 @@ def resume_restreams():
                     try:
                         # no lookup here: the network may not be up yet in the first second after a
                         # restart, and run_push checks the name before every connection anyway
-                        dest = rtmp_dest(d.get('server'), d.get('key'), resolve=False)
+                        dest = (yt_placeholder(d) if d.get('kind') == 'ytapi'
+                                else rtmp_dest(d.get('server'), d.get('key'), resolve=False))
                     except BadRequest as e:
                         text = f'ส่งต่อหลังแอปเริ่มใหม่ไม่ได้: {e}'
                 if text:
@@ -1866,7 +1963,8 @@ def resume_restreams():
                     rs_event(stage, d.get('name'), text)
                     continue
                 with RESTREAM_LOCK:
-                    RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest)
+                    run = RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest)
+                    run['yt_resumed'] = d.get('kind') == 'ytapi'   # carries on its broadcast, never makes a new one
                 rs_event(stage, d.get('name'), f'แอปเริ่มใหม่ (หยุดไป {away:.0f} วินาที) ส่งต่อให้เอง')
                 threading.Thread(target=run_push, args=(stage, did), daemon=True,
                                  name=f'restream-{stage}-{did[:8]}').start()
@@ -1874,6 +1972,567 @@ def resume_restreams():
             # a bad or unwritable file is a warning on the page; it must not stop the app from starting
             log.exception('restream: could not resume %s', stage)
             set_warning(f'restream:{stage}', f'อ่านหรือเขียนรายการปลายทาง Restream ของ {stage} ไม่ได้: {type(e).__name__}: {e}')
+
+
+# ---------- youtube api: a destination that makes its own YouTube live, on a connected channel ----------
+# For a channel connected once with OAuth (cloud: /root/live-clip-youtube/yt-oauth.py, files copied to
+# DATA/youtube-api). A destination of kind "ytapi" has no server or key: when it starts, the server
+# makes a new broadcast on the channel, Private unless told otherwise, binds it to a stream of its own,
+# pushes there, and ends the broadcast when the push ends. Nothing else on the channel is touched:
+# every broadcast and stream acted on is one this server made and wrote down first (the channel this
+# was built for has 4.5 million subscribers and its own encoders live on the same account), and only
+# while the token is still for the channel the destination was made on.
+
+YTAPI = DATA / 'youtube-api'       # client.json {id, secret}, token.json {refresh_token}, orphans.json
+YT_PUBLIC = os.environ.get('YOUTUBE_API_PUBLIC') == '1'   # without it a broadcast can only be private or unlisted
+YT_OAUTH = 'https://oauth2.googleapis.com/token'          # test_youtube_api.py points both at a fake
+YT_BASE = 'https://www.googleapis.com/youtube/v3'
+YT_TIMEOUT = 20
+YT_PENDING_WAIT = 120              # a lost insert is looked for by the repair only after this (s), and
+YT_PENDING_GIVEUP = 1800           # given up as "never made" when still not there after this (s)
+YT_LOCK = threading.Lock()         # the cached access token
+YT_ACCESS = {}                     # {'token', 'until', 'mtime'}: good only for the token.json it was made from
+YT_CHANNEL = {}                    # {'id', 'title', 'checked', 'error', 'refused', 'mtime'}: the channel of that token.json
+YT_LIVE = ('created', 'ready', 'testStarting', 'testing', 'liveStarting', 'live')   # not over yet
+YT_AIRED = ('testStarting', 'testing', 'liveStarting', 'live')
+YT_REPAIR = threading.Lock()       # one repair pass at a time (the janitor starts one a minute)
+YT_ENDING = set()                  # (stage, id) a repair is settling right now (RESTREAM_LOCK): no start meanwhile
+YT_STARTS = [0]                    # the last start time handed to an insert (s, YT_LOCK): each one gets its own second
+YT_INFLIGHT = set()                # start times of inserts a push is still resolving (RESTREAM_LOCK): the repair keeps off
+
+
+class YTError(Exception):
+    code = None                    # the HTTP status, when Google answered with one
+
+
+class YTEnded(YTError):
+    """The broadcast this push was carrying is over on YouTube's side (someone pressed End there):
+    the push stops. A new broadcast in its place would put the stage back on air against that choice."""
+
+
+class YTNoAnswer(YTError):
+    """The request left and no usable answer came back (read timeout, cut connection): a POST may have
+    happened. Errors before the request left (no DNS, refused, TLS, connect timeout) are plain YTError."""
+
+
+def yt_unsure(e):
+    """May the request have been carried out? No answer, or a 5xx (a gateway that gave up on a backend
+    that then finished). A 4xx, or a request that never left, is a definite no."""
+    return isinstance(e, YTNoAnswer) or (e.code or 0) >= 500
+
+
+class YTRefused(YTError):
+    """Trying again cannot help (the permission was taken back, the privacy is not allowed, another
+    channel, YouTube made something other than asked): the push fails now."""
+
+
+def yt_files():
+    try:
+        c = json.loads((YTAPI / 'client.json').read_text())
+        t = json.loads((YTAPI / 'token.json').read_text())
+    except FileNotFoundError:
+        return None
+    return c, t     # a corrupt file raises: loud, never "not connected"
+
+
+def yt_privacies():
+    return ('private', 'unlisted', 'public') if YT_PUBLIC else ('private', 'unlisted')
+
+
+def yt_stamp():
+    """The token file's modification time: what an access token and a known channel are good for.
+    A file written again (the channel connected again, maybe another one) makes both stale."""
+    try:
+        return (YTAPI / 'token.json').stat().st_mtime
+    except OSError:
+        return None
+
+
+def yt_token():
+    """An access token, refreshed a minute before it runs out. The refresh token never leaves here."""
+    mtime = yt_stamp()
+    with YT_LOCK:
+        if YT_ACCESS.get('token') and YT_ACCESS.get('mtime') == mtime and time.time() < YT_ACCESS['until']:
+            return YT_ACCESS['token']
+    try:
+        files = yt_files()
+        if files:
+            c, t = files
+            body = urllib.parse.urlencode({'client_id': c['id'], 'client_secret': c['secret'],
+                                           'refresh_token': t['refresh_token'], 'grant_type': 'refresh_token'}).encode()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise YTRefused(f'อ่านไฟล์ใน youtube-api ไม่ได้ ({type(e).__name__}) ต้องเชื่อมช่องใหม่หรือก็อปไฟล์ใหม่')
+    if not files:
+        raise YTRefused('ยังไม่ได้เชื่อมช่อง YouTube กับเซิร์ฟเวอร์ (ไม่มีไฟล์ใน youtube-api)')
+    req = urllib.request.Request(YT_OAUTH, data=body, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+    try:
+        with urllib.request.urlopen(req, timeout=YT_TIMEOUT) as r:
+            got = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.load(e)
+        except (OSError, ValueError, http.client.HTTPException):
+            err = {}
+        if err.get('error') == 'invalid_grant':
+            raise YTRefused('สิทธิ์เข้าช่อง YouTube ถูกยกเลิกหรือหมดอายุ ต้องเชื่อมช่องใหม่ (yt-oauth.py start / wait บน VM)')
+        raise YTError(f'ขอ token จาก Google ไม่ได้ (HTTP {e.code} {err.get("error") or ""})')
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise YTError(f'ติดต่อ Google ไม่ได้ ({type(e).__name__})')
+    with YT_LOCK:
+        YT_ACCESS.update(token=got['access_token'], until=time.time() + int(got.get('expires_in', 3600)) - 60, mtime=mtime)
+        return YT_ACCESS['token']
+
+
+def yt_call(method, path, params=None, body=None):
+    """One YouTube Data API call -> its JSON. Every failure raises YTError with Google's own reason."""
+    url = f'{YT_BASE}/{path}' + ('?' + urllib.parse.urlencode(params) if params else '')
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        'Authorization': 'Bearer ' + yt_token(), 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=YT_TIMEOUT) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.load(e).get('error') or {}
+        except (OSError, ValueError, http.client.HTTPException):
+            err = {}
+        if e.code == 401:
+            with YT_LOCK:
+                YT_ACCESS.clear()     # the next call asks for a fresh token
+        why = ', '.join(x.get('reason', '') for x in err.get('errors') or []) or err.get('status') or ''
+        out = YTError(f'YouTube ตอบ {e.code} ({why}): {str(err.get("message") or "")[:160]}')
+        out.code = e.code
+        raise out
+    except urllib.error.URLError as e:
+        # urllib wraps only what fails while connecting and sending: the request was not taken
+        raise YTError(f'ติดต่อ YouTube ไม่ได้ ({type(e.reason).__name__})')
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise YTNoAnswer(f'ไม่ได้คำตอบจาก YouTube ({type(e).__name__})')
+
+
+def yt_check():
+    """Which channel the token is for: at start, and whenever it is unknown, was failing, or the token
+    file has changed since. Stamped with the file it was asked under (read before the call)."""
+    mtime = yt_stamp()
+    try:
+        items = yt_call('GET', 'channels', {'part': 'snippet', 'mine': 'true'}).get('items') or []
+        if not items:
+            raise YTRefused('token นี้ไม่ได้ผูกกับช่อง YouTube ใดเลย')
+        YT_CHANNEL.update(id=items[0]['id'], title=items[0]['snippet']['title'], checked=time.time(), error=None,
+                          refused=False, mtime=mtime)
+        set_warning('ytapi', None)
+    except (YTError, OSError, ValueError, KeyError, TypeError) as e:
+        why = str(e) if isinstance(e, YTError) else f'อ่านคำตอบหรือไฟล์ของ youtube-api ไม่ได้ ({type(e).__name__})'
+        YT_CHANNEL.update(id=None, checked=time.time(), error=why, refused=isinstance(e, YTRefused), mtime=mtime)
+        if yt_files_safe():
+            set_warning('ytapi', f'YouTube API: {why}')
+
+
+def yt_channel():
+    """The id of the channel the token is for now: asked again whenever unknown, failing, or known
+    only for an earlier token file."""
+    if not YT_CHANNEL.get('id') or YT_CHANNEL.get('error') or YT_CHANNEL.get('mtime') != yt_stamp():
+        yt_check()
+    if not YT_CHANNEL.get('id'):
+        raise (YTRefused if YT_CHANNEL.get('refused') else YTError)(f'ยังไม่รู้ว่า token เป็นของช่องไหน: {YT_CHANNEL.get("error")}')
+    return YT_CHANNEL['id']
+
+
+def yt_guard(d):
+    """Every call for a destination goes to the channel it was made on, or not at all: another
+    channel's token sees none of its broadcasts, and would read "not found" as "over"."""
+    if yt_channel() != d.get('channel'):
+        raise YTRefused(f'"{d.get("name")}" ผูกกับช่อง {d.get("channel_title") or d.get("channel")} แต่ตอนนี้ token เป็นของช่อง '
+                        f'{YT_CHANNEL.get("title")} ต้องเชื่อมช่องเดิมกลับมา (จะส่งเข้าช่องใหม่ ให้เพิ่มปลายทางใหม่)')
+
+
+def yt_files_safe():
+    try:
+        return bool(yt_files())
+    except (OSError, ValueError):
+        return True     # the file is there but unreadable: that is a problem to show
+
+
+def yt_startup():
+    if yt_files_safe():
+        yt_check()
+
+
+def yt_state():
+    try:
+        connected = bool(yt_files())
+        error = YT_CHANNEL.get('error')
+    except (OSError, ValueError) as e:
+        connected, error = False, f'อ่านไฟล์ youtube-api ไม่ได้: {type(e).__name__}'
+    return {'connected': connected, 'channel': YT_CHANNEL.get('title'), 'channel_id': YT_CHANNEL.get('id'),
+            'error': error, 'privacies': list(yt_privacies())}
+
+
+def yt_title(stage, d):
+    """The broadcast's title: the destination's own, or the relayed live's, or the stage and the time."""
+    title = d.get('title') or ''
+    if not title and stage == RELAY_STAGE:
+        with RESTREAM_LOCK:
+            run = next(iter(RELAY_RUN.values()), None)
+        title = ((run or {}).get('video') or {}).get('title') or ''
+    title = title or f'live-clip {stage} {fmt_time(time.time())[:5]}'
+    return re.sub(r'[<>\x00-\x1f]', '', title).strip()[:100] or 'live-clip'
+
+
+# What is left of a deleted destination (a broadcast to end, a lost insert to look for, a stream to delete)
+# moves here, so deleting never forgets something on the channel. The repair settles and drops each entry.
+
+def yt_orphans_file():
+    return YTAPI / 'orphans.json'
+
+
+def yt_load_orphans():
+    try:
+        return json.loads(yt_orphans_file().read_text())
+    except FileNotFoundError:
+        return []
+
+
+def yt_save_orphans(items):
+    YTAPI.mkdir(parents=True, exist_ok=True)
+    p = yt_orphans_file()
+    tmp = p.with_suffix('.tmp')
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write(json.dumps(items, ensure_ascii=False))
+    tmp.replace(p)
+
+
+def yt_update(stage, d, fn):
+    """Change a destination's record - or, for a deleted one, its orphan entry - under the lock, from
+    what is on disk now. fn(record) edits it in place. -> the record, or None if it is gone."""
+    with RESTREAM_LOCK:
+        orphan = d.get('orphan')
+        items = yt_load_orphans() if orphan else load_dests(stage)
+        rec = next((x for x in items if x['id'] == d['id']), None)
+        if rec:
+            fn(rec)
+            yt_save_orphans(items) if orphan else save_dests(stage, items)
+        return rec
+
+
+def yt_stream(stage, d):
+    """The stream this destination pushes to: one of its own, made once and reused (its key does not
+    change). -> {'id', 'server', 'key'}."""
+    sid = d.get('yt_stream')
+    if sid:
+        items = yt_call('GET', 'liveStreams', {'part': 'id,cdn', 'id': sid}).get('items') or []
+        if items:   # (none: deleted in Studio - yt_guard already made sure this is still its channel)
+            info = items[0]['cdn']['ingestionInfo']
+            return {'id': sid, 'server': info.get('rtmpsIngestionAddress') or info['ingestionAddress'], 'key': info['streamName']}
+    label = f'live-clip {stage} → {d.get("name")}'[:128]
+    try:
+        made = yt_call('POST', 'liveStreams', {'part': 'id,snippet,cdn,contentDetails'}, {
+            'snippet': {'title': label},
+            'cdn': {'ingestionType': 'rtmp', 'resolution': 'variable', 'frameRate': 'variable'},
+            'contentDetails': {'isReusable': True}})
+    except YTError as e:
+        if yt_unsure(e):
+            # an extra stream key is all it can be (nothing airs without a broadcast): said, not hunted
+            log.warning('ytapi %s/%s: liveStreams insert got no clear answer (%s): a spare stream key may be left', stage, d['id'][:8], e)
+            rs_event(stage, d.get('name'), f'สร้าง stream key "{label}" ในช่อง YouTube แล้วไม่ได้คำตอบที่ชัดเจน อาจมีอันซ้ำค้างอยู่ ลบเองได้ใน YouTube Studio')
+        raise
+    log.info('ytapi %s/%s: made stream %s', stage, d['id'][:8], made['id'])
+    set_dest(stage, d['id'], yt_stream=made['id'])
+    info = made['cdn']['ingestionInfo']
+    return {'id': made['id'], 'server': info.get('rtmpsIngestionAddress') or info['ingestionAddress'], 'key': info['streamName']}
+
+
+def yt_start_time():
+    """The scheduled start of a new broadcast: now, but never a second already given to another insert
+    from this server, so a title and a start time name one insert only."""
+    with YT_LOCK:
+        t = YT_STARTS[0] = max(int(time.time()), YT_STARTS[0] + 1)
+    return datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def yt_records():
+    """Everything that may hold something of ours on the channel: every stage's API destinations, and
+    what deleted ones left (orphans.json)."""
+    recs = list(yt_load_orphans())
+    for f in sorted(RESTREAM.glob('*.json')) if RESTREAM.exists() else []:
+        if NAME_RE.match(f.stem):
+            with RESTREAM_LOCK:
+                recs += [d for d in load_dests(f.stem) if d.get('kind') == 'ytapi']
+    return recs
+
+
+def yt_recorded():
+    """Every broadcast id written down on a destination or an orphan entry: never one a lost insert is."""
+    return {(r.get('yt_broadcast') or {}).get('id') for r in yt_records()} - {None}
+
+
+def yt_find(pending):
+    """The upcoming broadcast an insert made, by the title and the start time it was asked with (a pair
+    nothing else on the channel has), or None when every upcoming one was seen and it is not there."""
+    want, taken = (pending['title'], pending['start']), yt_recorded()
+    token = None
+    for _ in range(10):
+        got = yt_call('GET', 'liveBroadcasts', {'part': 'id,snippet,status', 'broadcastStatus': 'upcoming', 'maxResults': 50,
+                                                **({'pageToken': token} if token else {})})
+        for x in got.get('items') or []:
+            sn = x.get('snippet') or {}
+            if (sn.get('title'), yt_second(sn.get('scheduledStartTime'))) == want and x.get('id') not in taken:
+                return x
+        token = got.get('nextPageToken')
+        if not token:
+            return None
+    raise YTError('ไลฟ์ที่ยังไม่เริ่มในช่องมีมากเกิน 500 รายการ หาไม่ครบ')
+
+
+def yt_second(stamp):
+    """'2026-12-03T16:19:11Z' (or with .000, or +00:00) -> the same string to the second, or None."""
+    try:
+        return datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    except ValueError:
+        return None
+
+
+def yt_broadcast(stage, d, must_exist=False):
+    """A broadcast for this push: the one already made for it while it is not over, else a new one -
+    unless must_exist (a reconnect, or a resume after a restart): then an ended one ends the push.
+    Written to the destination BEFORE anything is pushed, so an end that is missed can still be found."""
+    privacy = d.get('privacy') or 'private'
+    if privacy not in yt_privacies():
+        raise YTRefused(f'ปลายทางนี้ตั้งเป็น {privacy} แต่เซิร์ฟเวอร์ยอมให้สร้างไลฟ์ได้แค่ ' + ' หรือ '.join(yt_privacies()))
+    yt_guard(d)
+    stream = yt_stream(stage, d)
+    old = (d.get('yt_broadcast') or {}).get('id')
+    if old:
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status,contentDetails', 'id': old}).get('items') or []
+        st = items[0]['status'] if items else {}
+        if st.get('lifeCycleStatus') in YT_LIVE and (must_exist or st.get('privacyStatus') == privacy):
+            # (a reconnect keeps a privacy someone changed in Studio mid-show: that was their call)
+            if (items[0].get('contentDetails') or {}).get('boundStreamId') != stream['id']:
+                # a bind that failed before, or a stream remade since: never push into a broadcast not fed by it
+                yt_call('POST', 'liveBroadcasts/bind', {'id': old, 'streamId': stream['id'], 'part': 'id,contentDetails'})
+            set_warning(f'ytend:{old}', None)    # it is carrying the show now: "end it in Studio" would cut it
+            return old, stream
+    if must_exist:
+        raise YTEnded(f'ไลฟ์บน YouTube https://youtu.be/{old} จบไปแล้วจากฝั่ง YouTube จึงหยุดส่ง (ไม่สร้างไลฟ์ใหม่แทนเอง)'
+                      if old else 'ไม่มีไลฟ์บน YouTube ที่ช่องนี้ส่งอยู่ จึงไม่ส่งต่อ')
+    if old:
+        # a fresh start finds what is left of an earlier one (its end failed, or another privacy): ended first
+        yt_end(stage, d)
+        if (yt_update(stage, d, lambda r: None) or {}).get('yt_broadcast'):
+            raise YTRefused(f'ไลฟ์ก่อนหน้า https://youtu.be/{old} ยังจบไม่สำเร็จ จึงยังไม่สร้างไลฟ์ใหม่')
+    title = yt_title(stage, d)
+    pending = {'title': title, 'start': yt_start_time(), 'at': time.time()}
+    unpend = lambda r: r.update(yt_pending=[p for p in r.get('yt_pending') or [] if p['start'] != pending['start']])  # noqa: E731
+    body = {
+        'snippet': {'title': title, 'scheduledStartTime': pending['start']},
+        'status': {'privacyStatus': privacy, 'selfDeclaredMadeForKids': False},
+        # autoStart: live as soon as the picture arrives. No autoStop: a re-pull leaves the stream silent
+        # for seconds, and YouTube would end the broadcast for good; the end is ours (yt_end).
+        'contentDetails': {'enableAutoStart': True, 'enableAutoStop': False, 'enableDvr': True,
+                           'latencyPreference': 'normal'}}
+    with RESTREAM_LOCK:
+        YT_INFLIGHT.add(pending['start'])    # until this insert is settled here, the repair does not touch its entry
+    try:
+        # written before the insert: an answer that never comes still leaves something to look for
+        yt_update(stage, d, lambda r: r.update(yt_pending=(r.get('yt_pending') or []) + [pending]))
+        try:
+            made = yt_call('POST', 'liveBroadcasts', {'part': 'id,snippet,status,contentDetails'}, body)
+        except YTError as e:
+            if not yt_unsure(e):
+                yt_update(stage, d, unpend)  # Google said no, or the request never left: nothing was made
+                raise
+            made = yt_find(pending)          # made after all: taken on. Not (yet) there: the repair looks again later
+            if not made:
+                raise YTError(f'สร้างไลฟ์บน YouTube แล้วไม่ได้คำตอบที่ชัดเจน ({e}) และยังไม่เห็นในช่อง จะลองใหม่ '
+                              '(ระบบตามหาตัวที่อาจสร้างไปแล้วให้)')
+        bid = made['id']
+        log.info('ytapi %s/%s: made broadcast %s', stage, d['id'][:8], bid)
+        # (if this write fails, the pending entry still names it for the repair)
+        yt_update(stage, d, lambda r: (r.update(yt_broadcast={'id': bid, 'at': time.time()}), unpend(r)))
+    finally:
+        with RESTREAM_LOCK:
+            YT_INFLIGHT.discard(pending['start'])
+    got = (made.get('status') or {}).get('privacyStatus')
+    if got != privacy:
+        # never push into a broadcast that is not what was asked for: on this channel that is the news
+        yt_end(stage, {**d, 'yt_broadcast': {'id': bid}})
+        raise YTRefused(f'YouTube สร้างไลฟ์เป็น {got} ทั้งที่ขอ {privacy} จึงลบทิ้งและไม่ส่ง')
+    yt_call('POST', 'liveBroadcasts/bind', {'id': bid, 'streamId': stream['id'], 'part': 'id,contentDetails'})
+    rs_event(stage, d.get('name'), f'สร้างไลฟ์บน YouTube ({privacy}) https://youtu.be/{bid}')
+    return bid, stream
+
+
+def yt_end(stage, d):
+    """End the broadcast this destination made: completed if it went on air, deleted if it never did
+    (an empty "upcoming" entry is all it is). Only ever the id this server wrote down, and only on the
+    channel the destination was made on. -> text or None."""
+    bid = (d.get('yt_broadcast') or {}).get('id')
+    if not bid:
+        return None
+    try:
+        yt_guard(d)
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status', 'id': bid}).get('items') or []
+        cycle = items[0]['status']['lifeCycleStatus'] if items else None   # none: deleted in Studio
+        if cycle in YT_AIRED:
+            yt_call('POST', 'liveBroadcasts/transition', {'broadcastStatus': 'complete', 'id': bid, 'part': 'id,status'})
+            text = f'จบไลฟ์บน YouTube แล้ว https://youtu.be/{bid}'
+        elif cycle in ('created', 'ready'):
+            yt_call('DELETE', 'liveBroadcasts', {'id': bid})
+            text = 'ไลฟ์บน YouTube ที่สร้างไว้ยังไม่ได้ออกอากาศ ลบรายการทิ้งแล้ว'
+        else:
+            text = None     # already over, or gone
+        yt_update(stage, d, lambda r: r.update(yt_broadcast=None) if (r.get('yt_broadcast') or {}).get('id') == bid else None)
+        set_warning(f'ytend:{bid}', None)
+        if text:
+            rs_event(stage, d.get('name'), text)
+        return text
+    except YTError as e:
+        log.warning('ytapi %s/%s: could not end broadcast %s: %s', stage, d['id'][:8], bid, e)
+        where = ' (ปลายทางนี้ถูกลบแล้ว ถ้าจบเองแล้ว ผู้ดูแลลบรายการใน youtube-api/orphans.json ได้)' if d.get('orphan') else ''
+        set_warning(f'ytend:{bid}', f'จบไลฟ์ YouTube https://youtu.be/{bid} ของ "{d.get("name")}" ไม่ได้: {e} · กดจบเองใน YouTube Studio'
+                                     f' ระบบจะลองอีกทุกนาที{where}')
+        return f'จบไลฟ์บน YouTube ไม่ได้ ({e}) กดจบเองใน YouTube Studio'
+
+
+def yt_settle_pending(stage, d, now):
+    """Inserts that got no answer, old enough that the push is done with them: one that exists after all
+    is taken back (it never aired: nothing bound it); none after YT_PENDING_GIVEUP means none was made."""
+    for p in d.get('yt_pending') or []:
+        if now - p['at'] < YT_PENDING_WAIT:
+            continue
+        with RESTREAM_LOCK:
+            # as it is NOW, not as this pass first read it: a push still deciding it, or done with it, owns it
+            cur = yt_update(stage, d, lambda r: None) or {}
+            if p['start'] in YT_INFLIGHT or not any(x['start'] == p['start'] for x in cur.get('yt_pending') or []):
+                continue
+        try:
+            yt_guard(d)
+            made = yt_find(p)       # (only ever one that has not started: the list asked for is "upcoming")
+            set_warning(f'ytpending:{p["start"]}', None)     # the look-up works (again)
+            if made:
+                yt_call('DELETE', 'liveBroadcasts', {'id': made['id']})
+                rs_event(stage, d.get('name'), f'ลบไลฟ์ที่สร้างค้างไว้ตอนไม่ได้คำตอบ ({p["title"]}) แล้ว')
+            elif now - p['at'] < YT_PENDING_GIVEUP:
+                continue
+        except YTError as e:
+            set_warning(f'ytpending:{p["start"]}', f'ตามหาไลฟ์ "{p["title"]}" ที่สร้างให้ "{d.get("name")}" แล้วไม่ได้คำตอบไม่ได้: {e} '
+                                                  'อาจค้างใน Upcoming ของช่อง ระบบจะลองอีกทุกนาที')
+            continue
+        yt_update(stage, d, lambda r: r.update(yt_pending=[x for x in r.get('yt_pending') or [] if x['start'] != p['start']]))
+
+
+def yt_settle_orphan(o, now):
+    """A deleted destination's leftovers: its broadcast ended, its lost inserts looked for, its stream
+    deleted. The entry goes once nothing is left."""
+    stage = o.get('stage')
+    with RESTREAM_LOCK:
+        if any(x['id'] == o['id'] for x in load_dests(stage)):
+            # the delete did not go through (its write failed after this entry was made): the destination still
+            # owns these ids, and may be pushing into them - the entry goes, nothing on YouTube is touched
+            yt_save_orphans([x for x in yt_load_orphans() if x['id'] != o['id']])
+            return
+    try:
+        yt_guard(o)
+    except YTRefused as e:
+        # another channel's token, or none: nothing here can be settled, and ending things in Studio cannot be seen
+        bid = (o.get('yt_broadcast') or {}).get('id')
+        left = ', '.join(filter(None, [f'ไลฟ์ https://youtu.be/{bid}' if bid else '',
+                                       f'ไลฟ์ที่อาจสร้างค้าง {len(o["yt_pending"])} รายการ' if o.get('yt_pending') else '',
+                                       f'stream key "live-clip {stage} → {o.get("name")}"' if o.get('yt_stream') else '']))
+        set_warning(f'ytorphan:{o["id"]}', f'ปลายทาง "{o.get("name")}" ที่ลบไปแล้วยังมีของค้างในช่อง {o.get("channel_title") or o.get("channel")}: '
+                                           f'{left} · เก็บกวาดให้ไม่ได้ ({e}) · ทางออก: เชื่อมช่องนั้นกลับมา หรือเก็บกวาดเองใน YouTube Studio '
+                                           'ของช่องนั้นแล้วให้ผู้ดูแลลบรายการนี้ออกจาก youtube-api/orphans.json')
+        return
+    except YTError:
+        return      # the channel cannot be asked right now: the "YouTube API" bar says so; next pass
+    set_warning(f'ytorphan:{o["id"]}', None)
+    if (o.get('yt_broadcast') or {}).get('id'):
+        yt_end(stage, o)
+    yt_settle_pending(stage, o, now)
+    sid = o.get('yt_stream')
+    if sid:
+        try:
+            yt_guard(o)
+            try:
+                yt_call('DELETE', 'liveStreams', {'id': sid})
+            except YTError as e:
+                if e.code != 404:       # 404: already gone
+                    raise
+            yt_update(stage, o, lambda r: r.update(yt_stream=None))
+            set_warning(f'ytstream:{sid}', None)
+        except YTError as e:
+            set_warning(f'ytstream:{sid}', f'ลบ stream key "live-clip {stage} → {o.get("name")}" ในช่อง YouTube ไม่ได้: {e} · '
+                                           'ระบบจะลองอีกทุกนาที หรือลบเองใน YouTube Studio')
+    with RESTREAM_LOCK:
+        items = yt_load_orphans()
+        rec = next((x for x in items if x['id'] == o['id']), None)
+        if rec and not (rec.get('yt_broadcast') or rec.get('yt_pending') or rec.get('yt_stream')):
+            yt_save_orphans([x for x in items if x['id'] != o['id']])
+
+
+def yt_dest(stage, d, run):
+    """What run_push pushes to for a ytapi destination: the same broadcast across reconnects."""
+    bid, stream = yt_broadcast(stage, d, must_exist=bool(run['yt'] or run.get('yt_resumed')))
+    run['yt'] = bid
+    return rtmp_dest(stream['server'], stream['key'])
+
+
+def repair_ytapi():
+    """Settle what the pushes left: a broadcast written down on a destination that is not pushing (its
+    end was missed), inserts that got no answer, and deleted destinations' leftovers - and only those."""
+    if not YT_REPAIR.acquire(blocking=False):
+        return
+    try:
+        now = time.time()
+        orphans = yt_load_orphans()
+        work = []
+        for f in sorted(RESTREAM.glob('*.json')) if RESTREAM.exists() else []:
+            if NAME_RE.match(f.stem):
+                with RESTREAM_LOCK:
+                    work += [(f.stem, d) for d in load_dests(f.stem) if d.get('kind') == 'ytapi'
+                             and (d.get('yt_broadcast') or d.get('yt_pending'))]
+        if yt_files_safe() and (YT_CHANNEL.get('error') or not YT_CHANNEL.get('checked') or YT_CHANNEL.get('mtime') != yt_stamp()):
+            yt_check()      # a check that failed at start (no network yet) must not stay yellow for good
+        for stage, d in work:
+            with RESTREAM_LOCK:
+                idle = not d.get('armed') and (stage, d['id']) not in RESTREAM_RUN
+                if idle:
+                    YT_ENDING.add((stage, d['id']))
+            try:
+                if idle and (d.get('yt_broadcast') or {}).get('id'):
+                    yt_end(stage, d)
+                yt_settle_pending(stage, d, now)   # also while pushing: a push is done with a lost insert by then
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                log.exception('ytapi: could not repair %s/%s', stage, d['id'][:8])
+            finally:
+                with RESTREAM_LOCK:
+                    YT_ENDING.discard((stage, d['id']))
+        for o in orphans:
+            try:
+                yt_settle_orphan(o, now)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                log.exception('ytapi: could not settle what deleted destination %s left', o.get('id', '?')[:8])
+        # a bar about something no longer written down anywhere goes (e.g. an orphan entry an admin removed by hand)
+        with LOCK:
+            keys = [k for k in WARNINGS if k.startswith(('ytorphan:', 'ytend:', 'ytpending:', 'ytstream:'))]
+        if keys:
+            recs = yt_records()
+            known = ({'ytend:' + r['yt_broadcast']['id'] for r in recs if (r.get('yt_broadcast') or {}).get('id')}
+                     | {'ytpending:' + p['start'] for r in recs for p in r.get('yt_pending') or []}
+                     | {'ytorphan:' + r['id'] for r in recs if r.get('orphan')}
+                     | {'ytstream:' + r['yt_stream'] for r in recs if r.get('orphan') and r.get('yt_stream')})
+            for k in keys:
+                if k not in known:
+                    set_warning(k, None)
+    except (OSError, ValueError):
+        log.exception('ytapi: repair pass failed')
+        set_warning('ytrepair', 'งานเก็บกวาดไลฟ์ YouTube ที่ค้างอ่านไฟล์ไม่ได้ ดู log ของ web')
+    else:
+        set_warning('ytrepair', None)
+    finally:
+        YT_REPAIR.release()
 
 
 # ---------- relay: pull someone else's YouTube live into a stage, by hand or on a schedule ----------
@@ -2323,7 +2982,7 @@ def save_relay_source(body, now=None):
     with RESTREAM_LOCK:
         dests = {d['id']: d for d in load_dests(RELAY_STAGE)}
     for i in out:
-        if i not in dests or not dests[i].get('key'):
+        if i not in dests or not (dests[i].get('key') or dests[i].get('kind') == 'ytapi'):
             raise BadRequest(f'ปลายทางที่เลือกให้ส่งออกเองไม่มีแล้ว หรือยังไม่มี Stream key (เวที {RELAY_STAGE}) เลือกใหม่')
     if out and at:
         # a round that starts by itself and goes out by itself, with nobody watching: the narrow case
@@ -2831,7 +3490,14 @@ def relay_finish(run, final, cut):
                 mine = {d['id']: d.get('last') or {} for d in load_dests(RELAY_STAGE)}
             repeat_out = still if started else [i for i in run['out'] if not (
                 mine.get(i, {}).get('by') == 'user' and (mine[i].get('at') or 0) >= run['fired_at'])]
-        tail = ' · ไลฟ์ที่ YouTube/Facebook ยังเปิดอยู่จนกว่าจะกดจบที่นั่น' if started else ''
+        try:
+            with RESTREAM_LOCK:
+                api = {d['id'] for d in load_dests(RELAY_STAGE) if d.get('kind') == 'ytapi'}
+        except (OSError, ValueError):
+            api = set()     # the old wording; the end itself must not depend on this read
+        # a YouTube API destination's live was ended by its own push; only key destinations stay open
+        tail = (' · ไลฟ์ที่ YouTube/Facebook ยังเปิดอยู่จนกว่าจะกดจบที่นั่น'
+                if any(i not in api for i in src.get('out_started') or []) else '')
         with RESTREAM_LOCK:
             # the record, the event and the word, and only then is the run gone: whoever sees it gone sees its end
             try:
@@ -3139,6 +3805,8 @@ def janitor_once(now=None):
     janitor_replays(now)
     repair_restreams(now)
     repair_relays()
+    # network calls: in a thread of their own, never inside the janitor's pass
+    threading.Thread(target=repair_ytapi, daemon=True, name='ytapi-repair').start()
 
     # disk guard: the volume shares a host with other services; never let it fill up
     free_gb = shutil.disk_usage(DATA).free / 1e9
@@ -3433,6 +4101,7 @@ def main():
     threading.Thread(target=restream_watch_loop, daemon=True).start()
     threading.Thread(target=relay_loop, daemon=True).start()
     threading.Thread(target=relay_tools, daemon=True).start()
+    threading.Thread(target=yt_startup, daemon=True, name='ytapi-check').start()
     port = int(os.environ.get('PORT', '8080'))
     log.info('live-clip on :%d, storage=%s', port, 'wasabi' if S3_ON else 'local only')
     ThreadingHTTPServer(('0.0.0.0', port), Handler).serve_forever()
