@@ -1,0 +1,559 @@
+"""Self-check for the Facebook API destination (a destination that makes its own live video on a connected
+Facebook Page). Runs a fake Graph API, a fake ffmpeg and a fake MediaMTX: no network.
+Run: python test_facebook_api.py"""
+import json, os, sys, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+tmp = Path(tempfile.mkdtemp())
+os.environ['DATA_DIR'] = str(tmp / 'data')
+os.environ['MEDIAMTX_API_PASS'] = 'mtx-secret-pass'
+import app  # noqa: E402  (reads DATA_DIR at import)
+from app import BadRequest, ClipError  # noqa: E402
+
+FAKE = tmp / 'fake_ffmpeg.py'
+FAKE.write_text(r'''
+import json, os, signal, sys, time
+key = sys.argv[sys.argv.index('-rtmp_playpath') + 1]
+d = os.environ['FAKE_DIR']
+plan = json.load(open(d + '/plan.json'))[key]
+cnt = d + '/count-' + key
+n = int(open(cnt).read()) if os.path.exists(cnt) else 0
+open(cnt, 'w').write(str(n + 1))
+step = plan[min(n, len(plan) - 1)]
+with open(d + '/calls-' + key, 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\n')
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(255))
+src, url = sys.argv[sys.argv.index('-i') + 1], sys.argv[-1]
+def block(t):
+    print('bitrate= 512.3kbits/s', file=sys.stderr)          # real ffmpeg pads some values
+    print('speed=   1x', file=sys.stderr)
+    print(f'total_size={int(t * 700000)}', file=sys.stderr)
+    print(f'out_time_us={int(t * 1e6)}', file=sys.stderr)
+    print('progress=continue', file=sys.stderr, flush=True)
+def on_air(seconds, frozen_after=None):
+    t0 = time.time()
+    while seconds is None or time.time() - t0 < seconds:
+        t = max(0.05, time.time() - t0)
+        block(min(t, frozen_after) if frozen_after else t)   # frozen: same numbers, lines keep coming
+        time.sleep(0.05)
+if step == 'refuse':                    # the platform refuses the key: output never opens
+    print('[tls @ 0x1] IO error: End of file', file=sys.stderr)
+    print(f'[out#0/flv @ 0x2] Error opening output {url}/{key} I/O error', file=sys.stderr)
+    print(f'Error opening output file {url}/{key}.', file=sys.stderr)
+    print('Error opening output files: I/O error', file=sys.stderr)
+    sys.exit(1)
+if step == 'nosrc':                     # ffmpeg cannot open the stage (RTSP off, no read permission)
+    print('[in#0 @ 0x3] Error opening input: Server returned 401 Unauthorized', file=sys.stderr)
+    print(f'Error opening input file {src}.', file=sys.stderr)
+    sys.exit(8)
+if step.startswith('air'):              # sending, then the platform drops the connection
+    on_air(float(step[3:]))
+    print(f'[out#0/flv @ 0x2] Error writing trailer of {url}/{key}: Broken pipe', file=sys.stderr)
+    sys.exit(1)
+if step.startswith('end'):              # sending, then the input ends: ffmpeg finishes with 0
+    on_air(float(step[3:]))
+    sys.exit(0)
+if step == 'freeze':                    # sending, then nothing moves but the process stays and reports
+    on_air(None, frozen_after=0.15)
+if step == 'lag':                       # bytes keep leaving, but only half a second of picture per second
+    t0 = time.time()
+    while True:
+        t = time.time() - t0
+        print(f'total_size={int(t * 700000) + 500}', file=sys.stderr)
+        print(f'out_time_us={int((0.05 + t * 0.5) * 1e6)}', file=sys.stderr)
+        print('progress=continue', file=sys.stderr, flush=True)
+        time.sleep(0.05)
+if step == 'deaf':                      # sending, and slow to close when told to stop
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    on_air(None)
+if step == 'slow':                      # never gets through to the platform, never says so
+    while True:
+        time.sleep(0.05)
+on_air(None)                            # 'hang': sending until told to stop
+''')
+app.REPLAY_FFMPEG = [sys.executable, str(FAKE)]
+app.REPLAY_STEADY = 0.4
+app.RESTREAM_PIN = 'test-pin-abc123'
+app.RESTREAM_TICK = 0.05
+app.RESTREAM_SAMPLE_GAP = 0.05
+app.RESTREAM_MIN_GAP = 0.01
+app.RESTREAM_FRESH = 0.2
+app.RESTREAM_STALL = 0.5
+app.RESTREAM_CONNECT = 0.6
+app.RESTREAM_GIVEUP = 1.2
+app.RESTREAM_WARN_AFTER = 0.3
+app.RESTREAM_BACKOFF = (0.05, 0.05)
+app.RECONNECT_MIN = 0.02
+app.host_addrs = lambda host: {'142.250.66.108'}
+for d in (app.DVR, app.CLIPS, app.SETTINGS, app.REPLAYS, app.RESTREAM, app.YOUTUBE):
+    d.mkdir(parents=True, exist_ok=True)
+os.environ['FAKE_DIR'] = str(tmp)
+READY, DELIVERING, BYTES = set(), set(), {}
+
+
+def fake_paths():
+    for name in DELIVERING:
+        BYTES[name] = BYTES.get(name, 0) + 1000
+    return {name: {'ready': True, 'bytesReceived': BYTES.get(name, 0), 'tracks': ['H264', 'MPEG-4 Audio']} for name in READY}
+
+
+app.mediamtx_paths = fake_paths
+threading.Thread(target=app.restream_watch_loop, daemon=True).start()
+
+# ---- fake Facebook: the parts of the Graph API the app uses ----
+PAGE, TOKEN = '1683658098593742', 'EAAG-page-token-secret'
+G = {'n': 0, 'page': PAGE, 'bad_token': False, 'fail_create': 0, 'made_500': False, 'slow_create': False, 'force_status': None,
+     'fail_end': False}
+LIVES, CALLS = {'OTHER': {'status': 'LIVE', 'title': 'ของทีมอื่น', 'made': time.time() - 500, 'aired': True}}, []
+
+
+def stamp(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%S+0000', time.gmtime(t))
+
+
+class Facebook(BaseHTTPRequestHandler):
+    def reply(self, code, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass        # a late answer the app had already given up on
+
+    def fail(self, http, code, msg, sub=None, transient=False):
+        return self.reply(http, {'error': {'message': msg, 'type': 'OAuthException', 'code': code, 'error_subcode': sub,
+                                           'is_transient': transient, 'fbtrace_id': 'x'}})
+
+    def handle_any(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get('Content-Length') or 0)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        q.update({k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()} if n else {})
+        assert 'access_token' not in q and TOKEN not in self.path, 'the token travels in a header, never in a URL'
+        if G['bad_token'] or self.headers.get('Authorization') != 'Bearer ' + TOKEN:
+            return self.fail(400, 190, 'Error validating access token: The session has been invalidated', 460)
+        path, method = u.path.replace('/v27.0/', ''), self.command
+        CALLS.append((method, path, q))
+        if path == 'me':
+            return self.reply(200, {'id': G['page'], 'name': 'THE STANDARD' if G['page'] == PAGE else 'อีกเพจ'})
+        if path.endswith('/live_videos') and method == 'POST':
+            if path.split('/')[0] != G['page']:
+                return self.fail(400, 100, 'Unsupported post request', 33)
+            if G['fail_create']:
+                G['fail_create'] -= 1
+                return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
+            G['n'] += 1
+            lid = f'L{G["n"]}'
+            asked = q['status']
+            status = G['force_status'] or ('UNPUBLISHED' if asked == 'UNPUBLISHED' else 'LIVE')
+            LIVES[lid] = {'status': status, 'title': q.get('title'), 'made': time.time(), 'aired': False, 'asked': asked,
+                          'stop_on_delete': q.get('stop_on_delete_stream')}
+            if G['made_500']:           # made, but the answer is an error that says "retry"
+                G['made_500'] = False
+                return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
+            if G['slow_create']:        # made, the answer comes too late
+                G['slow_create'] = False
+                time.sleep(1.0)
+            return self.reply(200, {'id': lid, 'stream_url': f'rtmp://x/rtmp/fb-{lid}', 'secure_stream_url': url_of(lid)})
+        if path.endswith('/live_videos') and method == 'GET':
+            want = json.loads(q.get('broadcast_status') or '[]')
+            return self.reply(200, {'data': [{'id': k, 'title': v['title'], 'status': v['status'], 'creation_time': stamp(v['made']),
+                                              'secure_stream_url': url_of(k)} for k, v in LIVES.items() if not want or v['status'] in want]})
+        live = LIVES.get(path)
+        if live is None or G['page'] != PAGE:       # another Page's token sees none of this Page's live videos
+            return self.fail(400, 100, f"Unsupported {method.lower()} request. Object with ID '{path}' does not exist, cannot be loaded "
+                                       'due to missing permissions, or does not support this operation.', 33)
+        if method == 'GET':
+            out = {'id': path, 'status': live['status'], 'permalink_url': f'/{PAGE}/videos/9{path[1:]}/'}
+            if live['status'] in ('UNPUBLISHED', 'LIVE'):
+                out['secure_stream_url'] = url_of(path) + '&again=1'    # asking again may give another address
+            if live['aired']:
+                out['broadcast_start_time'] = stamp(live['made'] + 3)
+            return self.reply(200, out)
+        if G['fail_end']:
+            return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
+        if method == 'POST' and q.get('end_live_video') == 'true':
+            if live['status'] != 'LIVE':
+                return self.fail(400, 100, 'Invalid parameter')
+            live['status'] = 'VOD'
+            return self.reply(200, {'id': path})
+        if method == 'DELETE':
+            LIVES.pop(path)
+            return self.reply(200, {'success': True})
+        return self.fail(400, 100, 'Invalid parameter')
+
+    do_GET = do_POST = do_DELETE = handle_any
+
+    def log_message(self, *a):
+        pass
+
+
+def url_of(lid):
+    return f'rtmps://live-api-s.facebook.com:443/rtmp/fb-{lid}?s_bl=1&a=tok{lid}'
+
+
+def key_of(lid):
+    return url_of(lid).split('/rtmp/')[1]
+
+
+facebook = ThreadingHTTPServer(('127.0.0.1', 0), Facebook)
+threading.Thread(target=facebook.serve_forever, daemon=True).start()
+app.FB_BASE = f'http://127.0.0.1:{facebook.server_port}/v27.0'
+STAGE = 'relay1'
+
+
+def until(cond, timeout=6, what=''):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if cond():
+            return True
+        time.sleep(0.03)
+    raise AssertionError(f'timed out waiting for: {what} (rows: {[(d["name"], d["status"], d.get("text")) for d in app.restream_state([STAGE])["stages"][STAGE]["dests"]]})')
+
+
+def plan(*steps):
+    """The same steps for whichever live videos come next (each has a key of its own)."""
+    (tmp / 'plan.json').write_text(json.dumps({key_of(f'L{i}'): list(steps) for i in range(1, G['n'] + 8)}))
+    for f in list(tmp.glob('count-*')) + list(tmp.glob('calls-*')):
+        f.unlink()
+
+
+def pushes(lid):
+    f = tmp / f'calls-{key_of(lid)}'
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def view(did):
+    return next(d for d in app.restream_state([STAGE])['stages'][STAGE]['dests'] if d['id'] == did)
+
+
+def rec(did):
+    return next(d for d in app.load_dests(STAGE) if d['id'] == did)
+
+
+def running(did):
+    return (STAGE, did) in app.RESTREAM_RUN
+
+
+def created():
+    return sum(1 for c in CALLS if c[0] == 'POST' and c[1].endswith('/live_videos'))
+
+
+def settle():
+    for th in threading.enumerate():
+        if th.name == 'fbapi-repair':
+            th.join()
+
+
+def refused(fn, kind):
+    try:
+        fn()
+    except kind as e:
+        return str(e) or True
+    return False
+
+
+def new_page_file(page=PAGE):
+    """What connecting again does: a new page.json (its mtime is how the app notices)."""
+    G['page'] = page
+    f = app.FBAPI / 'page.json'
+    f.write_text(json.dumps({'id': page, 'name': 'x', 'access_token': TOKEN}))
+    new_page_file.t = getattr(new_page_file, 't', time.time()) + 5
+    os.utime(f, (new_page_file.t, new_page_file.t))
+
+
+def main():
+    # ---- not connected: the kind cannot be saved, the page is told ----
+    assert app.fb_state()['connected'] is False
+    assert 'ยังไม่ได้เชื่อม' in refused(lambda: app.save_restream_dest(STAGE, {'kind': 'fbapi', 'name': 'FB'}), BadRequest)
+    app.FBAPI.mkdir(parents=True, exist_ok=True)
+    new_page_file()
+    app.fb_check()
+    st = app.fb_state()
+    assert st['connected'] and st['channel'] == 'THE STANDARD' and st['privacies'] == ['unpublished'], st
+
+    # ---- saving: only an unpublished preview, unless the server allows public ----
+    assert 'FACEBOOK_API_PUBLIC' in refused(lambda: app.save_restream_dest(STAGE, {'kind': 'fbapi', 'name': 'FB', 'privacy': 'public'}), BadRequest)
+    v = app.save_restream_dest(STAGE, {'kind': 'fbapi', 'name': 'Facebook เพจหลัก (API)', 'title': 'ทดสอบ <b>สด</b>'})
+    did = v['id']
+    assert v['kind'] == 'fbapi' and v['privacy'] == 'unpublished' and v['has_key'] and v['broadcast'] is None and v['channel'] == 'THE STANDARD', v
+    assert v['server'] == 'Facebook API (THE STANDARD)' and 'key' not in rec(did) and rec(did)['channel'] == PAGE
+    assert 'เปลี่ยนชนิด' in refused(lambda: app.save_restream_dest(STAGE, {'id': did, 'name': 'x', 'server': 'rtmps://live-api-s.facebook.com:443/rtmp', 'key': 'k'}), BadRequest)
+    rd = app.save_restream_dest(STAGE, {'name': 'RTMP เดิม', 'server': 'rtmps://live-api-s.facebook.com:443/rtmp', 'key': 'plain-key'})['id']
+    assert 'เปลี่ยนชนิด' in refused(lambda: app.save_restream_dest(STAGE, {'kind': 'fbapi', 'id': rd, 'name': 'x'}), BadRequest)
+    app.delete_restream_dest(STAGE, rd)
+    # a Relay source may send out to it by itself (it has no key, and needs none)
+    app.RELAY.mkdir(parents=True, exist_ok=True)
+    src = app.save_relay_source({'name': 'ทดสอบ', 'url': 'https://www.youtube.com/watch?v=abcdefghijk', 'out': [did]})
+    assert src['out'] == [did], src
+    app.delete_relay_source(src['id'])
+
+    # ---- start: a new UNPUBLISHED live video on the Page, then the push to the address it gave ----
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    plan('hang')
+    assert app.start_restream(STAGE, [did]) == [{'id': did, 'ok': True, 'note': None}]
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    l1 = rec(did)['fb_live']['id']
+    assert LIVES[l1]['asked'] == 'UNPUBLISHED' and LIVES[l1]['stop_on_delete'] == 'false' and LIVES[l1]['title'] == 'ทดสอบ bสด/b', LIVES[l1]
+    cmd = pushes(l1)[0]
+    assert cmd[cmd.index('-rtmp_playpath') + 1] == key_of(l1) and cmd[-1].startswith('rtmps://live-api-s.facebook.com'), cmd
+    v = view(did)
+    assert v['broadcast'] == l1 and v['link'] == f'https://www.facebook.com/{PAGE}/videos/9{l1[1:]}/', v
+    whole = json.dumps(app.restream_state([STAGE]), ensure_ascii=False) + json.dumps(app.fb_state())
+    assert 'fb-L' not in whole and TOKEN not in whole and 'tokL' not in whole, 'the page sees the live, never its key or the token'
+    until(lambda: rec(did)['proven'], what='a steady push')
+    # a drop: the same live video, no second one
+    (tmp / 'plan.json').write_text(json.dumps({key_of(l1): ['air0.5', 'hang']}))
+    for f in tmp.glob('count-*'):
+        f.unlink()
+    [r['proc'] for r in app.RESTREAM_RUN.values()][0].kill()
+    until(lambda: len(pushes(l1)) >= 2 and view(did)['status'] == 'streaming', what='the reconnect')
+    assert created() == 1, 'a reconnect carries on the same live video'
+    # stop: a preview that was never published is deleted, and only it
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+    assert l1 not in LIVES and rec(did).get('fb_live') is None and 'ลบทิ้งแล้ว' in view(did)['text'], view(did)
+
+    # ---- Facebook makes it live although a preview was asked: deleted, nothing pushed, not tried again ----
+    G['force_status'] = 'LIVE'
+    plan('hang')
+    made = created()
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the refusal to push into a published live')
+    assert created() == made + 1 and f'L{G["n"]}' not in LIVES and not pushes(f'L{G["n"]}') and 'ทั้งที่ขอแบบไม่เผยแพร่' in view(did)['text'], view(did)
+    G['force_status'] = None
+
+    # ---- ended on Facebook's side: the push stops, no new live video in its place ----
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    l3 = rec(did)['fb_live']['id']
+    LIVES[l3]['status'] = 'VOD'                 # someone ended it in Live Producer
+    made = created()
+    [r['proc'] for r in app.RESTREAM_RUN.values()][0].kill()
+    until(lambda: not running(did), what='the push to stop')
+    v = view(did)
+    assert created() == made and v['status'] == 'stopped' and v['by'] == 'system' and 'จบไปแล้วจากฝั่ง Facebook' in v['text'], v
+    app.restream_state([STAGE])
+    app.sync_warnings('rs:', {})
+
+    # ---- the token was taken back: loud, at once, and not blamed on a key ----
+    G['bad_token'] = True
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the failure')
+    assert 'ต้องเชื่อมเพจใหม่' in view(did)['text'] and 'Stream key' not in view(did)['text'], view(did)
+    G['bad_token'] = False
+    app.fb_check()
+
+    # ---- Facebook itself fails: said as that ----
+    G['fail_create'] = 5
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the failure')
+    v = view(did)
+    assert 'เตรียมไลฟ์บน Facebook ไม่สำเร็จ' in v['text'] and 'Stream key' not in v['text'], v
+    G['fail_create'] = 0
+
+    # ---- made, but the answer was an error or never came: made again and said; the first, never fed, is left to Facebook ----
+    for knob in ('made_500', 'slow_create'):
+        G[knob] = True
+        app.FB_TIMEOUT = 0.4 if knob == 'slow_create' else 20
+        plan('hang')
+        made = created()
+        app.start_restream(STAGE, [did])
+        until(lambda: view(did)['status'] == 'streaming', what=f'the push after {knob}')
+        lx, lost = rec(did)['fb_live']['id'], f'L{G["n"] - 1}'
+        assert created() == made + 2 and lx == f'L{G["n"]}' and pushes(lx) and not pushes(lost), (knob, created() - made, lx)
+        assert 'ไม่ได้คำตอบที่ชัดเจน' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'said in the stage\'s events'
+        app.stop_restream(STAGE, [did])
+        until(lambda: not running(did), what='the stop')
+        assert lx not in LIVES and lost in LIVES, 'only the one this server wrote down is ended'
+        LIVES.pop(lost)
+    app.FB_TIMEOUT = 20
+    # a request that never left (refused connection) is not "maybe made"
+    base, app.FB_BASE = app.FB_BASE, 'http://127.0.0.1:9/v27.0'
+    try:
+        app.fb_call('GET', 'me')
+    except app.YTError as e:
+        assert not isinstance(e, app.YTNoAnswer), e
+    app.FB_BASE = base
+
+    # ---- after a restart: carries on its live video; one ended meanwhile is not replaced ----
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    l6 = rec(did)['fb_live']['id']
+    run = app.RESTREAM_RUN[(STAGE, did)]
+    run['stop'].set(); run['proc'].kill()            # the app "dies"
+    until(lambda: not running(did), what='the thread to end')
+    LIVES[l6] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False, 'asked': 'UNPUBLISHED'}   # as a crash would have left it
+    app.set_dest(STAGE, did, armed=True, fb_live={'id': l6, 'at': time.time(), 'url': url_of(l6)}, last=None)
+    (app.RESTREAM / '.alive').touch()
+    made = created()
+    plan('hang')
+    app.resume_restreams()
+    until(lambda: view(did)['status'] == 'streaming', what='the resumed push')
+    assert created() == made and rec(did)['fb_live']['id'] == l6 and pushes(l6), 'the same live video after a restart'
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+    LIVES[l6] = {'status': 'VOD', 'title': 't', 'made': time.time(), 'aired': True}
+    app.set_dest(STAGE, did, armed=True, fb_live={'id': l6, 'at': time.time(), 'url': url_of(l6)}, last=None)
+    (app.RESTREAM / '.alive').touch()
+    app.resume_restreams()
+    until(lambda: not running(did) and view(did)['status'] == 'stopped', what='the resumed push to give up')
+    assert created() == made and 'จบไปแล้วจากฝั่ง Facebook' in view(did)['text'], view(did)
+    app.set_dest(STAGE, did, fb_live=None)
+    app.sync_warnings('rs:', {})
+
+    # ---- a status this code does not know: nothing is done to that live video, and it is said ----
+    LIVES['L80'] = {'status': 'SOMETHING_NEW', 'title': 't', 'made': time.time(), 'aired': True}
+    app.set_dest(STAGE, did, armed=False, fb_live={'id': 'L80', 'at': time.time(), 'url': url_of('L80')})
+    app.repair_fbapi()
+    assert 'L80' in LIVES and rec(did)['fb_live']['id'] == 'L80' and 'ไม่รู้จัก' in app.WARNINGS.get('fbend:L80', ''), app.WARNINGS
+    LIVES['L80']['status'] = 'VOD'
+    app.repair_fbapi()
+    assert rec(did).get('fb_live') is None and 'fbend:L80' not in app.WARNINGS and LIVES['L80']['status'] == 'VOD', 'over: only forgotten'
+
+    # ---- a preview that the Page's team published by hand, its end failed, then Start again: that live is ENDED with its
+    # recording kept (it aired), and the new push gets a preview of its own ----
+    LIVES['L85'] = {'status': 'LIVE', 'title': 't', 'made': time.time(), 'aired': True}
+    app.set_dest(STAGE, did, armed=False, fb_live={'id': 'L85', 'at': time.time(), 'url': url_of('L85')})
+    plan('hang')
+    made = created()
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    assert LIVES['L85']['status'] == 'VOD' and created() == made + 1 and rec(did)['fb_live']['id'] == f'L{G["n"]}', (LIVES['L85'], rec(did))
+    assert LIVES[f'L{G["n"]}']['asked'] == 'UNPUBLISHED'
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+
+    # ---- a missed end is found and ended; one that fails stays yellow until it works ----
+    LIVES['L90'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
+    app.set_dest(STAGE, did, armed=False, fb_live={'id': 'L90', 'at': time.time()})
+    G['fail_end'] = True
+    app.repair_fbapi()
+    assert 'L90' in LIVES and rec(did)['fb_live']['id'] == 'L90' and 'Meta Business Suite' in (app.WARNINGS.get('fbend:L90') or ''), app.WARNINGS
+    app.FB_ENDING.add((STAGE, did))
+    assert 'กำลังจบไลฟ์ครั้งก่อน' in app.start_restream(STAGE, [did])[0]['error']
+    app.FB_ENDING.discard((STAGE, did))
+    G['fail_end'] = False
+    app.repair_fbapi()
+    assert 'L90' not in LIVES and rec(did).get('fb_live') is None and 'fbend:L90' not in app.WARNINGS
+
+    # ---- a destination belongs to its Page: with a token for another one, nothing is done for it ----
+    LIVES['L91'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
+    app.set_dest(STAGE, did, fb_live={'id': 'L91', 'at': time.time()})
+    new_page_file('999')
+    app.repair_fbapi()
+    assert rec(did)['fb_live']['id'] == 'L91' and 'L91' in LIVES and 'fbend:L91' in app.WARNINGS, 'not read as "over" by another Page'
+    assert 'ไม่ใช่เพจที่เชื่อมอยู่ตอนนี้' in view(did)['server'] and app.fb_state()['channel'] == 'อีกเพจ'
+    made = created()
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the refusal')
+    assert 'ผูกกับเพจ' in view(did)['text'] and created() == made, view(did)
+    new_page_file()
+    app.repair_fbapi()
+    assert 'L91' not in LIVES and rec(did).get('fb_live') is None and 'fbend:L91' not in app.WARNINGS
+
+    # ---- public only when the server allows it; a live that went out is ended, its recording stays ----
+    app.FB_PUBLIC = True
+    assert app.fb_state()['privacies'] == ['unpublished', 'public']
+    assert app.save_restream_dest(STAGE, {'id': did, 'kind': 'fbapi', 'name': 'FB', 'privacy': 'public'})['privacy'] == 'public'
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the public push')
+    lp = rec(did)['fb_live']['id']
+    assert LIVES[lp]['asked'] == 'LIVE_NOW'
+    until(lambda: app.RESTREAM_RUN[(STAGE, did)]['sent'] > 0, what='a picture going out')
+    app.stop_restream(STAGE, [did])        # (stopped before it was "proven": a picture went out, so it is a recording to keep)
+    until(lambda: not running(did), what='the stop')
+    assert LIVES[lp]['status'] == 'VOD' and 'จบไลฟ์บน Facebook แล้ว' in view(did)['text'], (LIVES[lp], view(did))
+    # one that never got a single picture is deleted, not left as an empty post
+    plan('refuse')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the refusal')
+    assert f'L{G["n"]}' not in LIVES and 'ยังไม่มีภาพออก' in view(did)['text'], ('not a frame went out: deleted', view(did))
+    # a live that aired and whose end failed, then Start again: carried on, and whatever the second push does, it is
+    # ENDED with its recording kept - never deleted (this run did not make it, so "no picture this time" proves nothing)
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the public push')
+    la = rec(did)['fb_live']['id']
+    until(lambda: app.RESTREAM_RUN[(STAGE, did)]['sent'] > 0, what='a picture going out')
+    G['fail_end'] = True
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop whose end fails')
+    assert LIVES[la]['status'] == 'LIVE' and rec(did)['fb_live']['id'] == la
+    G['fail_end'] = False
+    plan('refuse')
+    made = created()
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'failed', what='the second push to fail')
+    assert created() == made and LIVES[la]['status'] == 'VOD', ('reused, then ended with its recording kept', LIVES.get(la))
+    # the same from the repair pass: a LIVE leftover is ended, never deleted
+    LIVES['L70'] = {'status': 'LIVE', 'title': 't', 'made': time.time(), 'aired': True}
+    app.set_dest(STAGE, did, armed=False, proven=False, fb_live={'id': 'L70', 'at': time.time(), 'url': url_of('L70')})
+    app.repair_fbapi()
+    assert LIVES['L70']['status'] == 'VOD' and rec(did).get('fb_live') is None
+    # a tab left open from before this kind existed cannot start it (it would not say what the start does)
+    assert 'รีเฟรช' in app.start_restream(STAGE, [did], [])[0]['error'] and 'รีเฟรช' in app.start_restream(STAGE, [did], ['ytapi'])[0]['error']
+    assert created() == made
+    app.FB_PUBLIC = False
+    assert 'แต่เซิร์ฟเวอร์ยอมให้' in refused(lambda: app.fb_live(STAGE, rec(did)), app.YTError), \
+        'a destination saved as public cannot make a public live once the server stops allowing it'
+    app.save_restream_dest(STAGE, {'id': did, 'kind': 'fbapi', 'name': 'FB', 'privacy': 'unpublished'})
+
+    # ---- deleting never forgets a live video that is still to end ----
+    LIVES['L95'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
+    app.set_dest(STAGE, did, fb_live={'id': 'L95', 'at': time.time()})
+    G['fail_end'] = True
+    app.delete_restream_dest(STAGE, did)
+    settle()
+    assert not [d for d in app.load_dests(STAGE) if d['id'] == did] and app.fb_load_orphans()[0]['fb_live']['id'] == 'L95'
+    assert 'L95' in LIVES and 'orphans.json' in app.WARNINGS.get('fbend:L95', ''), app.WARNINGS
+    G['fail_end'] = False
+    app.repair_fbapi()
+    assert 'L95' not in LIVES and app.fb_load_orphans() == [] and 'fbend:L95' not in app.WARNINGS
+    # left on a Page that is not the connected one: said once, with the real way out; removing the entry by hand clears it
+    d2 = app.save_restream_dest(STAGE, {'kind': 'fbapi', 'name': 'FB2'})['id']
+    LIVES['L96'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
+    app.set_dest(STAGE, d2, fb_live={'id': 'L96', 'at': time.time()})
+    new_page_file('999')
+    app.delete_restream_dest(STAGE, d2)
+    settle()
+    app.repair_fbapi()
+    w = app.WARNINGS.get(f'fborphan:{d2}', '')
+    assert 'L96' in LIVES and app.fb_load_orphans() and 'orphans.json' in w and 'THE STANDARD' in w, (w, app.WARNINGS)
+    kept = app.fb_load_orphans()
+    app.fb_save_orphans([])
+    app.repair_fbapi()
+    assert f'fborphan:{d2}' not in app.WARNINGS and not any(k.startswith('fbend:') for k in app.WARNINGS), app.WARNINGS
+    app.fb_save_orphans(kept)
+    new_page_file()
+    app.repair_fbapi()
+    assert 'L96' not in LIVES and app.fb_load_orphans() == []
+    # a delete whose write failed half way leaves an orphan entry AND the destination: the destination keeps its live
+    d3 = app.save_restream_dest(STAGE, {'kind': 'fbapi', 'name': 'FB3'})['id']
+    LIVES['L97'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
+    app.set_dest(STAGE, d3, armed=True, fb_live={'id': 'L97', 'at': time.time()})
+    app.fb_save_orphans([{'id': d3, 'stage': STAGE, 'name': 'FB3', 'orphan': True, 'channel': PAGE, 'fb_live': {'id': 'L97'}}])
+    app.repair_fbapi()
+    assert 'L97' in LIVES and app.fb_load_orphans() == [] and rec(d3)['fb_live']['id'] == 'L97'
+
+    # ---- the Page's own live video is never touched, and the token is never in a log or a bar ----
+    touched = [(c[0], c[1]) for c in CALLS if c[0] in ('POST', 'DELETE') and not c[1].endswith('/live_videos')]
+    assert ('DELETE', 'OTHER') not in touched and ('POST', 'OTHER') not in touched and LIVES['OTHER']['status'] == 'LIVE', touched
+    assert TOKEN not in json.dumps(app.WARNINGS, ensure_ascii=False)
+    for f in app.RESTREAM.glob('*.log'):
+        assert TOKEN not in f.read_text() and 'tokL' not in f.read_text(), f
+    print('test_facebook_api: all checks passed')
+
+
+if __name__ == '__main__':
+    main()

@@ -227,6 +227,7 @@
           <div class="row">
             <select id="rsPreset">
               <option value="API|" id="rsApiOpt" hidden>YouTube ช่องที่เชื่อมไว้ (สร้างไลฟ์ให้เอง)</option>
+              <option value="FBAPI|" id="rsFbOpt" hidden>Facebook เพจที่เชื่อมไว้ (สร้างไลฟ์ให้เอง)</option>
               <option value="YouTube|rtmps://a.rtmps.youtube.com:443/live2">YouTube</option>
               <option value="Facebook|rtmps://live-api-s.facebook.com:443/rtmp">Facebook</option>
               <option value="TikTok|">TikTok (วาง Server URL ใหม่ทุกไลฟ์)</option>
@@ -238,7 +239,7 @@
           <div class="row" id="rsKeyRow"><input class="name" id="rsKey" type="password" placeholder="Stream key" autocomplete="off" data-1p-ignore data-lpignore="true"></div>
           <div class="row" id="rsApiRow" hidden>
             <span>การมองเห็น</span> <select id="rsPrivacy"></select>
-            <input class="name" id="rsTitle" placeholder="ชื่อไลฟ์บน YouTube (เว้นว่าง = ใช้ชื่อไลฟ์ที่ดึงมา หรือชื่อเวที + เวลา)" maxlength="100">
+            <input class="name" id="rsTitle" placeholder="ชื่อไลฟ์ (เว้นว่าง = ใช้ชื่อไลฟ์ที่ดึงมา หรือชื่อเวที + เวลา)" maxlength="100">
           </div>
           <div class="row"><button class="primary" id="rsSave">บันทึก</button> <button id="rsCancel">ยกเลิก</button>
             <span id="rsFormMsg" class="err"></span></div>
@@ -669,9 +670,21 @@ const RS_PLATFORM = [
   [/tiktok/, 'TikTok: Server URL กับ key ใหม่ทุกไลฟ์ ต้องเริ่มส่งภายในไม่กี่นาทีหลังกดสร้าง · ปิด "End LIVE if stream stops" · เลือก Screen adaptation = Original ถ้าไม่อยากโดนครอป · ห้ามมี QR หรือโลโก้แพลตฟอร์มอื่นบนภาพ'],
 ];
 const rsPlatform = (server) => (RS_PLATFORM.find(([re]) => re.test(server || '')) || [])[1] || '';
-const RS_PRIVACY = { private: 'Private (เฉพาะคนที่ได้รับเชิญ)', unlisted: 'Unlisted (คนมีลิงก์ดูได้)', public: 'Public (ทุกคนเห็น แจ้งผู้ติดตาม)' };
-const RS_API_NOTE = 'เซิร์ฟเวอร์สร้างไลฟ์ใหม่บนช่องให้ทุกครั้งที่กดเริ่มส่ง ตั้งการมองเห็นตามที่เลือก ขึ้นอากาศเองทันทีที่ภาพเข้า และจบไลฟ์ให้เองเมื่อหยุดส่ง '
-  + '(ถ้ามีคนกดจบใน YouTube Studio ระบบจะหยุดส่ง ไม่สร้างไลฟ์ใหม่แทน) · ไม่ต้องใช้ Stream key และไม่แตะไลฟ์อื่นของช่อง';
+const RS_PRIVACY = { private: 'Private (เฉพาะคนที่ได้รับเชิญ)', unlisted: 'Unlisted (คนมีลิงก์ดูได้)', public: 'Public (ทุกคนเห็น แจ้งผู้ติดตาม)',
+  unpublished: 'ไม่เผยแพร่ (พรีวิว เห็นเฉพาะคนดูแลเพจ)' };
+// the two kinds of destination that make their own live through an API: what each is called, and what it says
+const RS_API = {
+  ytapi: { site: 'YouTube', where: 'ช่อง', state: 'youtube_api', preset: 'API|', opt: 'rsApiOpt', first: 'private', name: 'YouTube ช่องหลัก (API)',
+    note: 'เซิร์ฟเวอร์สร้างไลฟ์ใหม่บนช่องให้ทุกครั้งที่กดเริ่มส่ง ตั้งการมองเห็นตามที่เลือก ขึ้นอากาศเองทันทีที่ภาพเข้า และจบไลฟ์ให้เองเมื่อหยุดส่ง '
+      + '(ถ้ามีคนกดจบใน YouTube Studio ระบบจะหยุดส่ง ไม่สร้างไลฟ์ใหม่แทน) · ไม่ต้องใช้ Stream key และไม่แตะไลฟ์อื่นของช่อง',
+    del: 'stream key ที่ระบบสร้างไว้ในช่อง YouTube จะถูกลบด้วย (ไลฟ์ที่จบแล้วยังอยู่ในช่อง)' },
+  fbapi: { site: 'Facebook', where: 'เพจ', state: 'facebook_api', preset: 'FBAPI|', opt: 'rsFbOpt', first: 'unpublished', name: 'Facebook เพจหลัก (API)',
+    note: 'เซิร์ฟเวอร์สร้างไลฟ์ใหม่บนเพจให้ทุกครั้งที่กดเริ่มส่ง และจบให้เองเมื่อหยุดส่ง · "ไม่เผยแพร่" = พรีวิวที่เห็นเฉพาะคนดูแลเพจ หยุดส่งแล้วถูกลบทิ้ง '
+      + '· "Public" = ออกสาธารณะทันทีที่ภาพเข้า หยุดส่งแล้ววิดีโอย้อนหลังอยู่บนเพจ (เปิดได้เมื่อผู้ดูแลตั้ง FACEBOOK_API_PUBLIC=1) '
+      + '· ถ้ามีคนกดจบจากฝั่ง Facebook ระบบจะหยุดส่ง ไม่สร้างไลฟ์ใหม่แทน · ไม่ต้องใช้ Stream key และไม่แตะไลฟ์อื่นของเพจ',
+    del: 'ไลฟ์ที่จบแล้วยังอยู่บนเพจ' },
+};
+const rsApiState = (kind) => (state && state.restream && state.restream[RS_API[kind].state]) || {};
 const rsDay = (ms) => `${fmtD.format(ms)} ${hm(ms)}`;
 let rsEdit = null;    // id being edited, '' for a new one, null = form closed
 let rsPinMem = null;  // the PIN lives in this page only: a closed or restored tab asks again
@@ -681,7 +694,7 @@ let stateAt = null, stateStale = false;   // when /api/state last answered; true
 function rsStage() { return $('rsStage').value; }
 function rsDests() { const st = state && state.restream && state.restream.stages[rsStage()]; return (st && st.dests) || []; }
 function rsKeyInfo(d) {
-  if (d.kind === 'ytapi') return `สร้างไลฟ์เอง · ${(d.privacy || 'private').replace(/^./, (c) => c.toUpperCase())}`;
+  if (RS_API[d.kind]) return `สร้างไลฟ์เอง · ${d.privacy === 'unpublished' ? 'ไม่เผยแพร่' : (d.privacy || RS_API[d.kind].first).replace(/^./, (c) => c.toUpperCase())}`;
   return [d.key_tail ? `key …${d.key_tail}` : d.has_key ? 'มี key' : 'ยังไม่มี key', d.key_saved_at ? `บันทึก ${rsDay(d.key_saved_at * 1000)}` : ''].filter(Boolean).join(' · ');
 }
 function renderRestream() {
@@ -739,8 +752,9 @@ function renderRestream() {
       d.air ? 'ส่งออกไปแล้วรวม ' + dur(d.air) : '', d.retries ? `หลุด ${d.retries} ครั้ง` : '',
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
     return `<tr><td>${esc(d.name)}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
-      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${d.broadcast
-        ? `<br><a href="https://youtu.be/${esc(d.broadcast)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน YouTube ↗</a>` : ''}</td>
+      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${d.broadcast && /^https:\/\//.test(d.link || '')
+        ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
+        : d.broadcast ? '<br><span class="dim">มีไลฟ์ที่ระบบสร้างไว้</span>' : ''}</td>
       <td class="${cls}">${system ? 'ระบบหยุดส่งเอง' : RS[d.status] || esc(d.status)}${info ? `<br><small class="dim">${info}</small>` : ''}
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
@@ -780,9 +794,9 @@ function rsShowResults(res, verb) {
 }
 function rsConfirmStart(list) {
   const stage = rsStage(), src = state.streams.find((x) => x.name === stage) || {};
-  const notes = [...new Set(list.map((d) => d.kind === 'ytapi'
-    ? `"${d.name}": จะสร้างไลฟ์ใหม่บนช่อง ${d.channel || 'ที่เชื่อมไว้'} แบบ ${(d.privacy || 'private').toUpperCase()} และขึ้นอากาศทันทีที่ภาพเข้า`
-    : rsPlatform(d.server)).filter(Boolean))];
+  const notes = [...new Set(list.map((d) => !RS_API[d.kind] ? rsPlatform(d.server)
+    : d.privacy === 'unpublished' ? `"${d.name}": จะสร้างไลฟ์แบบไม่เผยแพร่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} (พรีวิว เห็นเฉพาะคนดูแล${RS_API[d.kind].where})`
+    : `"${d.name}": จะสร้างไลฟ์ใหม่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} แบบ ${(d.privacy || RS_API[d.kind].first).toUpperCase()} และขึ้นอากาศทันทีที่ภาพเข้า`).filter(Boolean))];
   const stale = list.filter((d) => d.key_expires && d.key_expires < state.now).map((d) => `ระวัง: key ของ "${d.name}" ระบุหมดอายุไปแล้ว`);
   return confirm([`ส่งเวที ${stage.toUpperCase()}${src.kbps ? ` (รับอยู่ ${(src.kbps / 1000).toFixed(1)} Mbps)` : ''} ออกไปยัง:`,
     ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), ...stale, '', ...notes, '', 'เริ่มส่งจริงเดี๋ยวนี้?'].join('\n'));
@@ -794,13 +808,13 @@ async function rsAction(what, id) {
   try {
     if (what === 'start') {
       if (!rsConfirmStart([d])) return;
-      rsShowResults(await rsApi('start', { ids: [id] }), 'เริ่มส่ง');
+      rsShowResults(await rsApi('start', { ids: [id], kinds: Object.keys(RS_API) }), 'เริ่มส่ง');
     } else if (what === 'stop') {
-      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\n` + (d.kind === 'ytapi'
-        ? 'ไลฟ์บน YouTube ที่ระบบสร้างไว้จะถูกจบให้ด้วย' : 'แพลตฟอร์มจะเห็นว่าสัญญาณจบ แต่ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น'))) { msg.textContent = NO_CONFIRM; return; }
+      if (!confirm(`หยุดส่งเวที ${rsStage().toUpperCase()} ไปยัง "${d.name}"?\n` + (RS_API[d.kind]
+        ? `ไลฟ์บน ${RS_API[d.kind].site} ที่ระบบสร้างไว้จะถูกจบให้ด้วย` : 'แพลตฟอร์มจะเห็นว่าสัญญาณจบ แต่ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น'))) { msg.textContent = NO_CONFIRM; return; }
       rsShowResults(await rsApi('stop', { ids: [id] }), 'หยุด');
     } else if (what === 'del') {
-      if (!confirm(d.kind === 'ytapi' ? `ลบปลายทาง "${d.name}"?\nstream key ที่ระบบสร้างไว้ในช่อง YouTube จะถูกลบด้วย (ไลฟ์ที่จบแล้วยังอยู่ในช่อง)` : `ลบปลายทาง "${d.name}" และ key ที่เก็บไว้?`)) return;
+      if (!confirm(RS_API[d.kind] ? `ลบปลายทาง "${d.name}"?\n${RS_API[d.kind].del}` : `ลบปลายทาง "${d.name}" และ key ที่เก็บไว้?`)) return;
       await rsApi(`dest/${id}/delete`, {});
     } else if (what === 'edit') {
       rsOpenForm(d);
@@ -810,40 +824,41 @@ async function rsAction(what, id) {
   } catch (e) { msg.textContent = e.message; }
 }
 function rsEndLine(dests) {
-  // a key destination's live stays open on the platform; a YouTube API one is ended by the server
-  const api = dests.filter((d) => d.kind === 'ytapi'), plain = dests.length - api.length;
-  return [api.length ? `ไลฟ์บน YouTube ที่ระบบสร้างไว้ของ ${api.map((d) => d.name).join(', ')} จะถูกจบให้ด้วย` : '',
+  // a key destination's live stays open on the platform; an API one is ended by the server
+  const api = dests.filter((d) => RS_API[d.kind]), plain = dests.length - api.length;
+  return [api.length ? `ไลฟ์ที่ระบบสร้างไว้ของ ${api.map((d) => d.name).join(', ')} จะถูกจบให้ด้วย` : '',
     plain || !dests.length ? (api.length ? 'ช่องอื่น: ' : '') + 'ไลฟ์ที่แพลตฟอร์มจะยังเปิดอยู่จนกว่าจะกดจบที่นั่น' : ''].filter(Boolean).join('\n');
 }
-const RS_API_NAME = 'YouTube ช่องหลัก (API)', RS_AUTONAME = ['YouTube', 'Facebook', 'TikTok', RS_API_NAME];
-function rsApiMode() { return $('rsPreset').value === 'API|'; }
+const RS_AUTONAME = ['YouTube', 'Facebook', 'TikTok', ...Object.values(RS_API).map((a) => a.name)];
+function rsApiMode() { return Object.keys(RS_API).find((k) => RS_API[k].preset === $('rsPreset').value) || ''; }
 function rsShowMode() {
   const api = rsApiMode();
-  $('rsServerRow').hidden = $('rsKeyRow').hidden = api;
+  $('rsServerRow').hidden = $('rsKeyRow').hidden = !!api;
   $('rsApiRow').hidden = !api;
-  if (api) $('rsPresetNote').textContent = RS_API_NOTE;
-  // the connection's own trouble is said where it matters: in the API form only
-  const yt = (state && state.restream && state.restream.youtube_api) || {}, msg = $('rsFormMsg');
-  if (api && yt.error) msg.textContent = `YouTube API: ${yt.error}`;
-  else if (!api && msg.textContent.startsWith('YouTube API:')) msg.textContent = '';
+  if (api) $('rsPresetNote').textContent = RS_API[api].note;
+  // the connection's own trouble is said where it matters: in that API's form only
+  const msg = $('rsFormMsg'), err = api && rsApiState(api).error;
+  if (err) msg.textContent = `${RS_API[api].site} API: ${err}`;
+  else if (/^(YouTube|Facebook) API:/.test(msg.textContent)) msg.textContent = '';
 }
-function rsFillPrivacy(value) {
-  const yt = (state && state.restream && state.restream.youtube_api) || {};
-  $('rsPrivacy').innerHTML = (yt.privacies || ['private']).map((p) => `<option value="${esc(p)}">${esc(RS_PRIVACY[p] || p)}</option>`).join('');
-  $('rsPrivacy').value = value && (yt.privacies || []).includes(value) ? value : 'private';
+function rsFillPrivacy(kind, value) {
+  const list = rsApiState(kind).privacies || [RS_API[kind].first];
+  $('rsPrivacy').innerHTML = list.map((p) => `<option value="${esc(p)}">${esc(RS_PRIVACY[p] || p)}</option>`).join('');
+  $('rsPrivacy').value = value && list.includes(value) ? value : RS_API[kind].first;
 }
 function rsOpenForm(d) {
   rsEdit = d ? d.id : '';
   $('rsForm').hidden = false;
-  const yt = (state && state.restream && state.restream.youtube_api) || {};
-  $('rsApiOpt').hidden = !(d ? d.kind === 'ytapi' : yt.connected);
-  $('rsApiOpt').textContent = `YouTube ${yt.channel || 'ช่องที่เชื่อมไว้'} (สร้างไลฟ์ให้เอง)`;
-  rsFillPrivacy(d && d.privacy);
+  const kind = d && RS_API[d.kind] ? d.kind : '';
+  for (const [k, a] of Object.entries(RS_API)) {
+    $(a.opt).hidden = !(d ? d.kind === k : rsApiState(k).connected);
+    $(a.opt).textContent = `${a.site} ${rsApiState(k).channel || a.where + 'ที่เชื่อมไว้'} (สร้างไลฟ์ให้เอง)`;
+  }
   $('rsTitle').value = (d && d.title) || '';
-  $('rsPreset').disabled = !!(d && d.kind === 'ytapi');   // a destination does not change kind: delete it and add another
-  if (d && d.kind === 'ytapi') { $('rsPreset').value = 'API|'; $('rsName').value = d.name; $('rsFormMsg').textContent = ''; rsShowMode();
+  $('rsPreset').disabled = !!kind;   // a destination does not change kind: delete it and add another
+  if (kind) { $('rsPreset').value = RS_API[kind].preset; rsFillPrivacy(kind, d.privacy); $('rsName').value = d.name; $('rsFormMsg').textContent = ''; rsShowMode();
     $('rsFormTitle').textContent = `แก้ปลายทาง "${d.name}" ของเวที ${rsStage()}`; return; }
-  if (!d && rsApiMode() && !yt.connected) $('rsPreset').value = 'YouTube|rtmps://a.rtmps.youtube.com:443/live2';
+  if (!d && rsApiMode() && !rsApiState(rsApiMode()).connected) $('rsPreset').value = 'YouTube|rtmps://a.rtmps.youtube.com:443/live2';
   if (d && rsApiMode()) $('rsPreset').value = '|';
   $('rsFormTitle').textContent = d ? `แก้ปลายทาง "${d.name}" ของเวที ${rsStage()}` : `เพิ่มปลายทางของเวที ${rsStage()}`;
   $('rsName').value = d ? d.name : '';
@@ -854,8 +869,10 @@ function rsOpenForm(d) {
   rsShowMode();
 }
 function rsPresetChanged() {
-  if (rsApiMode()) {
-    if (!$('rsName').value || RS_AUTONAME.includes($('rsName').value)) $('rsName').value = RS_API_NAME;
+  const api = rsApiMode();
+  if (api) {
+    if (!$('rsName').value || RS_AUTONAME.includes($('rsName').value)) $('rsName').value = RS_API[api].name;
+    rsFillPrivacy(api, '');
     rsShowMode();
     return;
   }
@@ -882,7 +899,7 @@ $('rsSave').onclick = async () => {
   $('rsSave').disabled = true;
   try {
     await rsApi('dest', rsApiMode()
-      ? { id: rsEdit || undefined, kind: 'ytapi', name: $('rsName').value.trim(), privacy: $('rsPrivacy').value, title: $('rsTitle').value.trim() }
+      ? { id: rsEdit || undefined, kind: rsApiMode(), name: $('rsName').value.trim(), privacy: $('rsPrivacy').value, title: $('rsTitle').value.trim() }
       : { id: rsEdit || undefined, name: $('rsName').value.trim(), server: $('rsServer').value.trim(), key: $('rsKey').value.trim() });
     $('rsKey').value = ''; $('rsForm').hidden = true; rsEdit = null;
     await loadState();
@@ -893,7 +910,7 @@ $('rsStartAll').onclick = async () => {
   const list = rsDests().filter((d) => d.has_key && !RS_ON.includes(d.status));
   if (!list.length || !rsConfirmStart(list)) return;
   $('rsMsg').textContent = '';
-  try { rsShowResults(await rsApi('start', { ids: list.map((d) => d.id) }), 'เริ่มส่ง'); await loadState(); }
+  try { rsShowResults(await rsApi('start', { ids: list.map((d) => d.id), kinds: Object.keys(RS_API) }), 'เริ่มส่ง'); await loadState(); }
   catch (e) { $('rsMsg').textContent = e.message; }
 };
 $('rsStopAll').onclick = async () => {

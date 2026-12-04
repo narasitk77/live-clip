@@ -621,7 +621,7 @@ def main():
     assert BROADCASTS['B99']['life'] == 'live' and rec(did)['yt_broadcast']['id'] == 'B99', 'kept to try again'
     assert 'กดจบเองใน YouTube Studio' in (app.WARNINGS.get('ytend:B99') or ''), app.WARNINGS
     app.YT_ENDING.add((STAGE, did))
-    assert 'กำลังจบไลฟ์ YouTube' in app.start_restream(STAGE, [did])[0]['error'], 'no start while its old broadcast is being ended'
+    assert 'กำลังจบไลฟ์ครั้งก่อน' in app.start_restream(STAGE, [did])[0]['error'], 'no start while its old broadcast is being ended'
     app.YT_ENDING.discard((STAGE, did))
     G['fail_transition'] = False
     app.repair_ytapi()
