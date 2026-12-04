@@ -34,7 +34,7 @@ setenv() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else prin
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 setenv PUBLIC_HOST "$HOST"
 setenv SRT_PUBLIC_HOST "$HOST"
-setenv IMAGE_TAG sha-a7fc33e   # + Facebook API destination: the server makes its own live video on the connected Page, unpublished by default (4 Dec 2026); mediamtx/ unchanged since sha-17b28b5
+setenv IMAGE_TAG sha-5437645   # + API destinations say when the live was already over at the end, instead of forgetting it silently (4 Dec 2026); mediamtx/ unchanged since sha-17b28b5
 setenv COMPOSE_FILE docker-compose.cloud.yml:docker-compose.rtmp.yml
 for v in MAIN_PUBLISH_PASS XSTAGE_PUBLISH_PASS RELAY_PUBLISH_PASS; do
   [ -n "$(val "$v")" ] || setenv "$v" "$(gen 32)"
