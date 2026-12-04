@@ -1467,7 +1467,6 @@ def delete_restream_dest(stage, did):
         save_dests(stage, [x for x in dests if x['id'] != did])
         rs_event(stage, d.get('name'), 'ลบปลายทาง')
     if left:
-        set_warning(f'ytlost:{did}', None)
         threading.Thread(target=repair_ytapi, daemon=True, name='ytapi-repair').start()
 
 
@@ -2236,7 +2235,8 @@ def yt_stream(stage, d):
     except YTError as e:
         if yt_unsure(e):
             # an extra stream key is all it can be (nothing airs without a broadcast): said, not hunted
-            set_warning(f'ytlost:{d["id"]}', f'สร้าง stream key "{label}" ในช่อง YouTube แล้วไม่ได้คำตอบที่ชัดเจน อาจมีอันซ้ำค้างอยู่ ลบเองได้ใน YouTube Studio')
+            log.warning('ytapi %s/%s: liveStreams insert got no clear answer (%s): a spare stream key may be left', stage, d['id'][:8], e)
+            rs_event(stage, d.get('name'), f'สร้าง stream key "{label}" ในช่อง YouTube แล้วไม่ได้คำตอบที่ชัดเจน อาจมีอันซ้ำค้างอยู่ ลบเองได้ใน YouTube Studio')
         raise
     log.info('ytapi %s/%s: made stream %s', stage, d['id'][:8], made['id'])
     set_dest(stage, d['id'], yt_stream=made['id'])
@@ -2510,6 +2510,14 @@ def repair_ytapi():
                 yt_settle_orphan(o, now)
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 log.exception('ytapi: could not settle what deleted destination %s left', o.get('id', '?')[:8])
+        # a bar about something no longer written down anywhere goes (e.g. an orphan entry an admin removed by hand)
+        with LOCK:
+            keys = [k for k in WARNINGS if k.startswith(('ytorphan:', 'ytend:'))]
+        if keys:
+            known = {'ytorphan:' + o['id'] for o in yt_load_orphans()} | {'ytend:' + b for b in yt_recorded()}
+            for k in keys:
+                if k not in known:
+                    set_warning(k, None)
     except (OSError, ValueError):
         log.exception('ytapi: repair pass failed')
         set_warning('ytrepair', 'งานเก็บกวาดไลฟ์ YouTube ที่ค้างอ่านไฟล์ไม่ได้ ดู log ของ web')
@@ -2966,7 +2974,7 @@ def save_relay_source(body, now=None):
     with RESTREAM_LOCK:
         dests = {d['id']: d for d in load_dests(RELAY_STAGE)}
     for i in out:
-        if i not in dests or not dests[i].get('key'):
+        if i not in dests or not (dests[i].get('key') or dests[i].get('kind') == 'ytapi'):
             raise BadRequest(f'ปลายทางที่เลือกให้ส่งออกเองไม่มีแล้ว หรือยังไม่มี Stream key (เวที {RELAY_STAGE}) เลือกใหม่')
     if out and at:
         # a round that starts by itself and goes out by itself, with nobody watching: the narrow case

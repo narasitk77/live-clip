@@ -309,6 +309,13 @@ def main():
     assert 'เปลี่ยนชนิด' in refused(lambda: app.save_restream_dest(STAGE, {'kind': 'ytapi', 'id': rd, 'name': 'x'}), BadRequest)
     app.delete_restream_dest(STAGE, rd)
 
+    # ---- a Relay source may send out to it by itself (it has no key, and needs none) ----
+    assert app.RELAY_STAGE == STAGE
+    app.RELAY.mkdir(parents=True, exist_ok=True)
+    src = app.save_relay_source({'name': 'ทดสอบ', 'url': 'https://www.youtube.com/watch?v=abcdefghijk', 'out': [did]})
+    assert src['out'] == [did], src
+    app.delete_relay_source(src['id'])
+
     # ---- start: a stream of its own, a new PRIVATE broadcast bound to it, then the push ----
     READY.add(STAGE); DELIVERING.add(STAGE)
     plan('yt-key-S1', 'hang')
@@ -674,6 +681,14 @@ def main():
     w = app.WARNINGS.get(f'ytorphan:{d2}', '')
     assert 'S9' in STREAMS and app.yt_load_orphans() and 'orphans.json' in w and 'THE STANDARD' in w, (w, app.WARNINGS)
     assert not any(k.startswith('ytstream') for k in app.WARNINGS), 'no promise of retries that cannot work'
+    # the way out the bar names: cleaned up in that channel's Studio, the entry removed by hand - the bar goes
+    kept = app.yt_load_orphans()
+    app.yt_save_orphans([])
+    app.repair_ytapi()
+    assert f'ytorphan:{d2}' not in app.WARNINGS, app.WARNINGS
+    app.yt_save_orphans(kept)
+    app.repair_ytapi()
+    assert f'ytorphan:{d2}' in app.WARNINGS
     G['channel'] = 'UCk1v3FzlMu3r34LYgoHpH2w'
     new_token_file()
     app.repair_ytapi()
