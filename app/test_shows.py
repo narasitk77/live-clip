@@ -160,6 +160,19 @@ def ticking(now, cond, what):
     until(lambda: (app.show_tick(now), cond())[1], what=what)
 
 
+def go(sid, known=None):
+    """show_start by hand, as a person retries: the fake MediaMTX can answer "cannot tell" for a moment after the stage
+    comes back (as the real one can); that refusal starts nothing and is said - a person presses again."""
+    t0 = time.time()
+    while True:
+        try:
+            return app.show_start(STAGE, sid, known)
+        except ClipError as e:
+            if 'MediaMTX' not in str(e) or time.time() - t0 > 4:
+                raise
+            time.sleep(0.05)
+
+
 def settle(*ids):
     until(lambda: not any(running(i) for i in ids), what='every push to end')
 
@@ -191,7 +204,7 @@ def main():
     assert 'ไม่มีสัญญาณ' in refused(lambda: app.show_start(STAGE, sid), ClipError)
     assert not running(yt) and not running(fb) and show(sid)['state'] == 'idle'
     READY.add(STAGE); DELIVERING.add(STAGE)
-    got = app.show_start(STAGE, sid, ['ytapi', 'fbapi'])
+    got = go(sid, ['ytapi', 'fbapi'])
     assert got['ok'] and [r['ok'] for r in got['results']] == [True, True], got
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
     assert show(sid)['state'] == 'live' and 'เริ่มทั้งชุด 2 ช่อง' in show(sid)['text']
@@ -220,7 +233,7 @@ def main():
 
     # ---- stop together: a member that FAILS for good stops the rest (a reconnect does not) ----
     plan('key-yt', 'air0.3', 'hang')
-    app.show_start(STAGE, sid)
+    go(sid)
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
     until(lambda: view(yt).get('retries'), what='a drop on YouTube')
     app.show_tick()
@@ -234,7 +247,7 @@ def main():
 
     # ---- the set's own Stop: all at once, said as a person's stop ----
     plan('key-yt', 'hang'); plan('key-fb', 'hang')
-    app.show_start(STAGE, sid)
+    go(sid)
     until(lambda: running(yt) and running(fb), what='both members')
     assert 'ไม่ได้ส่งอยู่' in refused(lambda: app.show_stop(STAGE, s2), ClipError)
     app.show_stop(STAGE, sid)
@@ -242,12 +255,47 @@ def main():
     settle(yt, fb)
     assert view(yt)['by'] == 'user' and view(fb)['by'] == 'user' and 'กดหยุดทั้งชุด' in view(fb)['text'], (view(yt), view(fb))
     assert 'กดหยุดทั้งชุด' in show(sid)['text'] and 'หยุดพร้อมกัน' not in show(sid)['text'], 'its own stop is not read as "one of them ended"'
+    # a set mid-start holds its destinations before any of them sends: another set sharing one is refused, not merged;
+    # and it cannot be edited meanwhile (a member taken out would go on outside any set)
+    app.SHOW_STARTING.add(sid)
+    try:
+        assert 'อีกชุด' in (refused(lambda: app.show_start(STAGE, s2), ClipError) or '') and not running(fb) and not running(tk)
+        assert 'กำลังเริ่ม' in (refused(lambda: app.save_show(STAGE, {'id': sid, 'name': 'x', 'dests': [yt]}), ClipError) or '')
+    finally:
+        app.SHOW_STARTING.discard(sid)
+    # ... and when shows.json cannot be written (disk full): every member still stops (the set is written on a later turn)
+    go(sid)
+    until(lambda: running(yt) and running(fb), what='both members')
+    real_save = app.save_shows
+
+    def full(items):
+        raise OSError(28, 'No space left on device')
+    app.save_shows = full
+    try:
+        refused(lambda: app.show_stop(STAGE, sid), OSError)
+        settle(yt, fb)
+    finally:
+        app.save_shows = real_save
+    app.show_tick()
+    assert show(sid)['state'] == 'idle', show(sid)
+    # Restream switched off (no RESTREAM_PIN): a set starts nothing - nothing on the page could stop it
+    real_pin, app.RESTREAM_PIN = app.RESTREAM_PIN, ''
+    try:
+        assert 'RESTREAM_PIN' in (refused(lambda: app.show_start(STAGE, sid), ClipError) or '') and not running(yt)
+    finally:
+        app.RESTREAM_PIN = real_pin
+    # the uplink cannot take the whole set: refused whole, before anything goes up
+    keep_max, app.RESTREAM_MAX = app.RESTREAM_MAX, 1
+    try:
+        assert 'ว่างอีก 1 ช่อง' in (refused(lambda: app.show_start(STAGE, sid), ClipError) or '') and not running(yt)
+    finally:
+        app.RESTREAM_MAX = keep_max
 
     # ---- a start that cannot take every member: the ones that started are stopped again ----
     rogue = app.save_restream_dest(STAGE, {'name': 'อีกตัวบนคีย์เดียวกัน', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'key-fb'})['id']
     app.start_restream(STAGE, [rogue])
     until(lambda: running(rogue), what='the other push on the same key')
-    got = app.show_start(STAGE, sid)
+    got = go(sid)
     assert not got['ok'] and 'ไม่ได้เริ่มทั้งชุด' in got['text'] and 'Facebook' in got['text'], got
     settle(yt)
     assert view(yt)['by'] == 'show' and show(sid)['state'] == 'idle' and running(rogue), (view(yt), show(sid))
@@ -261,16 +309,36 @@ def main():
     api = {'id': 'a' * 32, 'name': 'YouTube API', 'kind': 'ytapi', 'privacy': 'private', 'channel': 'UCx', 'title': 'เดิม'}
     app.save_dests(STAGE, dests + [api])
     s3 = app.save_show(STAGE, {'name': 'สองช่อง', 'dests': [api['id'], yt], 'title': 'ไลฟ์ทดสอบ', 'caption': 'แคปชั่น\nสองบรรทัด'})['id']
+    seen, real_yt = [], app.yt_dest
+    app.yt_dest = lambda stage, d, run: (seen.append((d.get('title'), d.get('caption'))), real_yt(stage, d, run))[1]
     app.show_start(STAGE, s3, ['ytapi', 'fbapi'])
+    until(lambda: seen, what='the API member to make its live')
+    app.yt_dest = real_yt
+    assert seen[0] == ('ไลฟ์ทดสอบ', 'แคปชั่น\nสองบรรทัด'), seen
     d = next(x for x in app.load_dests(STAGE) if x['id'] == api['id'])
-    assert (d['title'], d['caption']) == ('ไลฟ์ทดสอบ', 'แคปชั่น\nสองบรรทัด'), d
-    assert 'caption' not in next(x for x in app.load_dests(STAGE) if x['id'] == yt)
+    assert d['title'] == 'เดิม' and 'caption' not in d, ('the destination keeps its own title, and takes no caption', d)
     until(lambda: not running(api['id']), what='the API member to fail')
     app.show_tick()
     settle(yt)
     assert view(api['id'])['status'] == 'failed' and view(yt)['by'] == 'show' and 'YouTube API' in show(s3)['text'], (view(yt), show(s3))
     app.delete_show(STAGE, s3)
     app.save_dests(STAGE, [x for x in app.load_dests(STAGE) if x['id'] != api['id']])
+
+    # ---- something unforeseen after the members started (here: the set's own write fails): none of them goes on
+    # outside the set, with no end time and no "stop together" ----
+    real_set = app.set_show
+
+    def broken(sid_, **f):
+        if f.get('live'):
+            raise OSError(5, 'Input/output error')
+        return real_set(sid_, **f)
+    app.set_show = broken
+    try:
+        assert refused(lambda: go(sid), OSError)
+    finally:
+        app.set_show = real_set
+    settle(yt, fb)
+    assert view(yt)['by'] == 'show' and 'เริ่มชุด' in view(yt)['text'] and show(sid)['state'] == 'idle', (view(yt), show(sid))
 
     # ---- the clock: start and end at the times set, with nobody pressing anything ----
     t0 = time.time()
@@ -293,6 +361,24 @@ def main():
     app.show_tick(end - 10)
     assert not running(yt) and show(sid)['state'] == 'idle', 'saved again with the same start: not a new round'
 
+    # ---- started by hand before its start time: when the time comes it counts as that round. A Stop after it is not
+    # undone by the schedule, and an end at the end time is not reported as "did not start" ----
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 180), 'end': bkk(t0 + 1200)})
+    go(sid)
+    until(lambda: running(yt) and running(fb), what='the hand start')
+    app.show_tick(x['start_at'] + 1)
+    assert running(yt) and next(y for y in app.load_shows() if y['id'] == sid)['fired'], 'its time came while on air: this run is that round'
+    app.show_stop(STAGE, sid)
+    settle(yt, fb)
+    app.show_tick(x['start_at'] + 20)
+    assert not running(yt) and not running(fb), 'a Stop after its time is not undone by the schedule'
+    app.show_tick(x['end_at'] + 5)
+    assert 'ไม่ได้เริ่ม' not in show(sid)['text'] and f'show:{sid}' not in app.WARNINGS, show(sid)
+    # a set whose end time has passed does not start (it would be cut on the next turn, lives made for nothing)
+    app.set_show(sid, end_at=time.time() - 5)
+    assert 'ผ่านไปแล้ว' in (refused(lambda: app.show_start(STAGE, sid), BadRequest) or '') and not running(yt)
+
     # ---- a start time that comes while the stage has no signal: waits, said once; starts when the signal comes ----
     t0 = time.time()
     x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 240), 'end': bkk(t0 + 900)})
@@ -306,20 +392,59 @@ def main():
     assert app.show_state(raw, start + 2) == 'waiting' and 'ไม่มีสัญญาณ' in x['text'], x       # (the page's state uses the real clock)
     assert events().count('ยังเริ่มไม่ได้') == n + 1, ('said once, not on every try', events()[-300:])
     assert f'show:{sid}' in app.WARNINGS, 'said in the yellow bar too: nobody may be watching'
+    for i in range(6):      # the sender reconnecting: "no signal" and "no picture" by turns - the log says it once a round
+        (READY.add if i % 2 == 0 else READY.discard)(STAGE)
+        app.show_tick(start + 3 + i)
+    READY.discard(STAGE)
+    assert events().count('ยังเริ่มไม่ได้') == n + 1, events()[-400:]
+    # an edit while it waits clears the bar - and a reason that still holds puts it back on the next try
+    app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า (แก้)', 'dests': [yt, fb], 'start': bkk(start), 'end': bkk(x['end_at'])})
+    assert f'show:{sid}' not in app.WARNINGS
+    app.show_tick(start + 12)
+    assert f'show:{sid}' in app.WARNINGS, 'still cannot start: said again'
     READY.add(STAGE); DELIVERING.add(STAGE)
     ticking(start + 30, lambda: running(yt) and running(fb), 'the start once the signal came')
     assert show(sid)['state'] == 'live' and f'show:{sid}' not in app.WARNINGS
     app.show_stop(STAGE, sid)
     settle(yt, fb)
-    # ... and one whose stage never comes before its end: not started, said
+    # a hand start while it waits takes the "still cannot start" bar away and counts as the round
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 300), 'end': bkk(t0 + 1500)})
+    READY.discard(STAGE); DELIVERING.discard(STAGE)
+    app.show_tick(x['start_at'] + 1)
+    assert f'show:{sid}' in app.WARNINGS
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    app.set_show(sid, start_at=time.time() - 30)        # (its time has come for real: the hand start sees it)
+    go(sid)
+    until(lambda: running(yt) and running(fb), what='the hand start')
+    raw = next(y for y in app.load_shows() if y['id'] == sid)
+    assert f'show:{sid}' not in app.WARNINGS and raw['fired'] and not raw['waited'], raw
+    app.show_stop(STAGE, sid)
+    settle(yt, fb)
+    # ... and one whose stage never comes before its end: not started, said - as a new alert, not held back by the
+    # "still waiting" one sent moments before
     t0 = time.time()
     x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 360), 'end': bkk(t0 + 600)})
     READY.discard(STAGE); DELIVERING.discard(STAGE)
     app.show_tick(x['start_at'] + 1)
+    app.NOTIFY_SENT[f'show:{sid}'] = 'marker'      # the "still waiting" bar went out a moment ago
     app.show_tick(x['end_at'] + 1)
     x = show(sid)
     assert x['state'] == 'idle' and 'ไม่ได้เริ่มตามเวลา' in x['text'] and 'ไม่มีสัญญาณ' in x['text'] and not running(yt), x
     assert 'ไม่ได้เริ่มตามเวลา' in app.WARNINGS.get(f'show:{sid}', '')
+    assert app.NOTIFY_SENT.get(f'show:{sid}') != 'marker', 'its own alert: the waiting one does not hold it back'
+    # ... and one that comes while the uplink is full: nothing goes up and down again; it waits, and starts when a slot frees
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 420), 'end': bkk(t0 + 1800)})
+    keep_max, app.RESTREAM_MAX = app.RESTREAM_MAX, 1
+    app.show_tick(x['start_at'] + 1)
+    assert not running(yt) and not running(fb) and 'ว่างอีก' in show(sid)['text'] and not next(y for y in app.load_shows() if y['id'] == sid)['fired']
+    app.RESTREAM_MAX = keep_max
+    ticking(x['start_at'] + 20, lambda: running(yt) and running(fb), 'the start once the uplink has room')
+    app.show_stop(STAGE, sid)
+    settle(yt, fb)
+    READY.discard(STAGE); DELIVERING.discard(STAGE)
     # ... and a start time with no end time gives up after SHOW_WAIT
     t0 = time.time()
     x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 480)})
@@ -337,6 +462,27 @@ def main():
     app.delete_restream_dest(STAGE, tk)
     x = show(sid)
     assert x['missing'] == [tk] and 'ถูกลบไปแล้ว' in refused(lambda: app.show_start(STAGE, sid), BadRequest), x
+
+    # ---- the clock reads each set as it is when it gets to it: another set's start takes a moment, and a set postponed
+    # meanwhile must not start at its old time ----
+    t0 = time.time()
+    a = app.save_show('xstage', {'name': 'อีกเวที', 'dests': [other], 'start': bkk(t0 + 540)})
+    b = app.save_show(STAGE, {'name': 'เลื่อน', 'dests': [yt, fb], 'start': bkk(t0 + 540)})
+    real_start = app.show_start
+
+    def meanwhile(stage, s, known=None, by='user'):
+        if s == a['id']:
+            app.save_show(STAGE, {'id': b['id'], 'name': 'เลื่อน', 'dests': [yt, fb], 'start': bkk(t0 + 3600)})
+        return real_start(stage, s, known, by)
+    app.show_start = meanwhile
+    try:
+        app.show_tick(a['start_at'] + 1)
+    finally:
+        app.show_start = real_start
+    assert not running(yt) and not running(fb) and show(b['id'])['state'] == 'scheduled', show(b['id'])
+    app.delete_show('xstage', a['id'])
+    app.delete_show(STAGE, b['id'])
+    app.set_warning(f'show:{a["id"]}', None)
 
     # ---- the file cannot be read: said, never "no sets" ----
     good = app.SHOWS.read_text()

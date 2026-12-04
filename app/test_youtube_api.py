@@ -488,14 +488,15 @@ def main():
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
 
     # ---- a caption (a live set sets one on its YouTube API members) goes up as the broadcast's description ----
-    app.set_dest(STAGE, did, caption='แคปชั่นทดสอบ\nบรรทัดสอง', yt_broadcast=None)
+    app.set_dest(STAGE, did, yt_broadcast=None)
     plan('yt-key-S1', 'hang')
-    app.start_restream(STAGE, [did])
+    app.start_restream(STAGE, [did], None, {'caption': 'แคปชั่นทดสอบ\nบรรทัดสอง', 'title': 'ชื่อจากชุด'})
     until(lambda: view(did)['status'] == 'streaming', what='the push')
-    assert BROADCASTS[rec(did)['yt_broadcast']['id']]['description'] == 'แคปชั่นทดสอบ\nบรรทัดสอง'
+    b = BROADCASTS[rec(did)['yt_broadcast']['id']]
+    assert (b['description'], b['title']) == ('แคปชั่นทดสอบ\nบรรทัดสอง', 'ชื่อจากชุด'), b
+    assert 'caption' not in rec(did) and rec(did).get('title') != 'ชื่อจากชุด', 'the destination keeps its own'
     app.stop_restream(STAGE, [did])
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
-    app.set_dest(STAGE, did, caption='')
 
     # ---- a leftover whose end failed: reused if it is what was asked (and the "end it" bar goes), ended if not ----
     BROADCASTS['B50'] = {'life': 'live', 'privacy': 'unlisted', 'stream': 'S1'}

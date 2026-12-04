@@ -1549,8 +1549,8 @@ def yt_placeholder(d):
             'ident': f'{d.get("kind")}:{d["id"]}', 'expires': None}
 
 
-def new_run(stage, d, dest):
-    return {'stage': stage, 'id': d['id'], 'name': d.get('name'), 'dest': dest, 'proven': bool(d.get('proven')),
+def new_run(stage, d, dest, meta=None):
+    return {'meta': dict(meta or {}), 'stage': stage, 'id': d['id'], 'name': d.get('name'), 'dest': dest, 'proven': bool(d.get('proven')),
             'stop': threading.Event(), 'reason': None, 'proc': None,
             'status': 'connecting', 'text': None, 'note': None, 'since': time.time(), 'kbps': None,
             'retries': 0, 'air': 0.0, 'sent': 0.0, 'bytes': 0, 'spawned': None, 'advance_at': None,
@@ -1614,7 +1614,8 @@ def run_push(stage, did):
                     final = ('stopped', 'ปลายทางนี้ถูกลบไปแล้ว', 'system')
                     return
                 if d.get('kind') in API_KINDS:
-                    dest = run['dest'] = (fb_dest if d['kind'] == 'fbapi' else yt_dest)(stage, d, run)
+                    # (a live set's title and caption go with this run only: the destination keeps its own)
+                    dest = run['dest'] = (fb_dest if d['kind'] == 'fbapi' else yt_dest)(stage, {**d, **run['meta']}, run)
                     secrets += [dest['key'], dest['key'].split('?')[0]]
                 else:
                     dest = run['dest'] = rtmp_dest(d.get('server'), d.get('key'))
@@ -1770,10 +1771,15 @@ def run_push(stage, did):
                 log.exception('restream %s/%s: could not record that it ended (%s)', stage, did[:8], final[0])
 
 
-def start_restream(stage, ids, known=None):
+def start_restream(stage, ids, known=None, meta=None):
     """[{id, ok, error}] per destination: one bad destination never holds back the others, and a
     refusal is written on the destination so the next poll still shows it. known: the kinds the page that
-    asked knows how to describe (None = the server itself asks, e.g. Relay)."""
+    asked knows how to describe (None = the server itself asks, e.g. Relay). meta: title/caption a live set
+    gives its API members for this run."""
+    if not RESTREAM_PIN:
+        # the server's own callers (a live set's start time) are held by the same switch as the page: with it off,
+        # nothing on the page could stop what they started
+        raise ClipError('Restream ปิดอยู่ (ไม่มี RESTREAM_PIN ใน .env ของเซิร์ฟเวอร์) จึงไม่เริ่มส่ง')
     now = time.time()
     if youtube_state(YOUTUBE, stage, now) is not None:
         raise ClipError(f'เวที {stage} ยังมี key ของ YouTube push แบบเก่าค้างอยู่ (ปิดด้วย cloud/set-youtube-key.sh <IP ของ VM> {stage} --off) '
@@ -1794,7 +1800,7 @@ def start_restream(stage, ids, known=None):
     out = []
     for did in ids:
         try:
-            out.append({'id': did, 'ok': True, 'note': start_one(stage, did, known)})
+            out.append({'id': did, 'ok': True, 'note': start_one(stage, did, known, meta)})
         except (ClipError, BadRequest) as e:
             out.append({'id': did, 'ok': False, 'error': str(e)})
             with RESTREAM_LOCK:
@@ -1806,7 +1812,7 @@ def start_restream(stage, ids, known=None):
     return out
 
 
-def start_one(stage, did, known=None):
+def start_one(stage, did, known=None, meta=None):
     def running():
         run = RESTREAM_RUN.get((stage, did))
         if run and run['stop'].is_set():
@@ -1842,7 +1848,7 @@ def start_one(stage, did, known=None):
         d = set_dest(stage, did, armed=True, armed_at=time.time(), proven=False, last=None)
         if not d:
             raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
-        RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest)
+        RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest, meta)
         rs_event(stage, d.get('name'), 'กดเริ่มส่ง')
         try:
             threading.Thread(target=run_push, args=(stage, did), daemon=True,
@@ -2066,6 +2072,16 @@ def show_caption(text):
     return text
 
 
+def show_alarm(sid, msg):
+    """A set's final word (did not start, started only in part): a new alert, not held back by the "still waiting"
+    bar of the same set that went out a moment before (as relay_alarm)."""
+    key = f'show:{sid}'
+    with LOCK:
+        WARNINGS.pop(key, None)
+        NOTIFY_SENT.pop(key, None)
+    set_warning(key, msg)
+
+
 def show_state(x, now):
     """live / waiting (its time has come, the start has not happened yet) / scheduled / idle."""
     if x.get('live'):
@@ -2109,6 +2125,8 @@ def save_show(stage, body, now=None):
         old = next((x for x in items if x['id'] == sid), None) if sid else None
         if sid and (not old or old.get('stage') != stage):
             raise BadRequest('ไม่พบชุดไลฟ์นี้ อาจถูกลบไปแล้ว')
+        if sid in SHOW_STARTING:
+            raise ClipError('กำลังเริ่มชุดนี้อยู่ รอสักครู่แล้วค่อยแก้')
         if old and old.get('live'):
             # a set on air keeps its outputs and caption (both are on the platforms already): only its end can move
             if (ids, title, caption) != (old.get('dests'), old.get('title') or '', old.get('caption') or ''):
@@ -2129,7 +2147,8 @@ def save_show(stage, body, now=None):
         moved = start != rec.get('start_at')
         rec.update(name=name, dests=ids, title=title, caption=caption, start_at=start, end_at=end)
         if moved:
-            rec.update(fired=False, tried=0, waited=None)     # a new start time: it fires again
+            rec.update(fired=False, tried=0)     # a new start time: it fires again
+        rec['waited'] = None                     # (the bar is cleared below: a reason that still holds is said again)
         save_shows(items)
         set_warning(f'show:{rec["id"]}', None)
         return show_view(rec, load_dests(stage), now)
@@ -2165,29 +2184,55 @@ def show_start(stage, sid, known=None, by='user'):
         busy = [dests[i]['name'] for i in ids if (stage, i) in RESTREAM_RUN]
         if busy:
             raise ClipError(f'{", ".join(busy)} กำลังส่งอยู่นอกชุดนี้ หยุดช่องนั้นก่อน (ชุดต้องเริ่มทุกช่องพร้อมกันภายใต้แคปชั่นเดียวกัน)')
-        mine = {i for y in load_shows() if y.get('live') and y.get('stage') == stage for i in y.get('dests') or []}
+        # a set mid-start counts: it has not reached RESTREAM_RUN yet
+        mine = {i for y in load_shows() if y.get('stage') == stage and (y.get('live') or y['id'] in SHOW_STARTING)
+                for i in y.get('dests') or []}
         if mine & set(ids):
-            raise ClipError('ปลายทางบางช่องของชุดนี้อยู่ในอีกชุดที่กำลังส่ง')
+            raise ClipError('ปลายทางบางช่องของชุดนี้อยู่ในอีกชุดที่กำลังส่งหรือกำลังเริ่ม')
+        if x.get('end_at') and time.time() >= x['end_at']:
+            raise BadRequest(f'เวลาจบที่ตั้งไว้ {show_clock(x["end_at"])} ผ่านไปแล้ว แก้เวลาจบหรือเอาออกก่อน')
+        # what start_one would refuse one member at a time is refused here for the whole set, as a ClipError: the
+        # schedule tries again, and nothing goes up on the platforms only to be taken down again
+        with REPLAY_LOCK:
+            used = len(RESTREAM_RUN) + len(REPLAY_RUN)
+        if used + len(ids) > RESTREAM_MAX:
+            raise ClipError(f'ชุดนี้มี {len(ids)} ช่อง แต่เน็ตขาออกว่างอีก {max(0, RESTREAM_MAX - used)} ช่อง '
+                            f'(ส่งพร้อมกันได้ไม่เกิน {RESTREAM_MAX} ช่องรวมทุกเวทีและ Replay)')
+        if any((stage, i) in YT_ENDING or (stage, i) in FB_ENDING for i in ids):
+            raise ClipError('บางช่องของชุดนี้กำลังจบไลฟ์ครั้งก่อนที่ค้างอยู่ รอสักครู่')
         SHOW_STARTING.add(sid)
+    meta = {'caption': x.get('caption') or '', **({'title': x['title']} if x.get('title') else {})}
     try:
-        for i in ids:
-            if dests[i].get('kind') in API_KINDS:
-                set_dest(stage, i, title=x.get('title') or '', caption=x.get('caption') or '')
-        results = start_restream(stage, ids, known)     # (raises when the stage cannot be sent at all: nothing started)
-        bad = [r for r in results if not r.get('ok')]
-        now = time.time()
-        with RESTREAM_LOCK:
-            if bad:
-                names = '; '.join(f'{dests[r["id"]]["name"]}: {r.get("error")}' for r in bad)
-                text = f'ไม่ได้เริ่มทั้งชุด เพราะเริ่มไม่ได้ {len(bad)} ช่อง ({names})'
-                started = [r['id'] for r in results if r.get('ok')]
-                if started:
-                    stop_restream(stage, started, f'หยุดคืนเพราะชุด "{x.get("name")}" เริ่มไม่ครบ', 'show')
-                set_show(sid, live=False, at=now, text=text[:600], fired=True if by == 'schedule' else x.get('fired'))
-            else:
-                text = f'เริ่มทั้งชุด {len(ids)} ช่อง' + (' ตามเวลาที่ตั้งไว้' if by == 'schedule' else '')
-                set_show(sid, live=True, started_at=now, at=now, text=text, fired=True if by == 'schedule' else x.get('fired'))
-            rs_event(stage, f'ชุด {x.get("name")}', text)
+        try:
+            results = start_restream(stage, ids, known, meta)   # (raises when the stage cannot be sent at all: nothing started)
+            bad = [r for r in results if not r.get('ok')]
+            now = time.time()
+            # a hand start once its time has come IS that round: a later Stop is not undone by the schedule
+            fired = True if by == 'schedule' or (x.get('start_at') and now >= x['start_at']) else x.get('fired')
+            with RESTREAM_LOCK:
+                if bad:
+                    names = '; '.join(f'{dests[r["id"]]["name"]}: {r.get("error")}' for r in bad)
+                    text = f'ไม่ได้เริ่มทั้งชุด เพราะเริ่มไม่ได้ {len(bad)} ช่อง ({names})'
+                    started = [r['id'] for r in results if r.get('ok')]
+                    if started:
+                        stop_restream(stage, started, f'หยุดคืนเพราะชุด "{x.get("name")}" เริ่มไม่ครบ', 'show')
+                    set_show(sid, live=False, at=now, text=text[:600], fired=fired, waited=None)
+                else:
+                    text = f'เริ่มทั้งชุด {len(ids)} ช่อง' + (' ตามเวลาที่ตั้งไว้' if by == 'schedule' else '')
+                    set_show(sid, live=True, started_at=now, at=now, text=text, fired=fired, waited=None)
+                rs_event(stage, f'ชุด {x.get("name")}', text)
+        except BaseException:
+            # whatever went wrong after members started (a write that failed, anything unforeseen): none of them may
+            # go on outside the set, with no end time and no "stop together"
+            with RESTREAM_LOCK:
+                left = [i for i in ids if (stage, i) in RESTREAM_RUN and not RESTREAM_RUN[(stage, i)]['stop'].is_set()]
+                if left:
+                    stop_restream(stage, left, f'หยุดคืนเพราะเริ่มชุด "{x.get("name")}" ไม่สำเร็จ', 'show')
+            raise
+        if bad and by == 'schedule':
+            show_alarm(sid, f'ชุดไลฟ์ "{x.get("name")}" เวที {stage}: {text}')
+        elif not bad:
+            set_warning(f'show:{sid}', None)
         return {'results': results, 'ok': not bad, 'text': text}
     finally:
         with RESTREAM_LOCK:
@@ -2195,12 +2240,13 @@ def show_start(stage, sid, known=None, by='user'):
 
 
 def show_end(stage, x, reason, by, now):
-    """Mark a set over and stop whatever of it still sends - in that order, under the lock, so the watch never
-    reads the set's own stop as "one of them ended". Called with RESTREAM_LOCK held."""
+    """Stop whatever of a set still sends, then mark it over. Called with RESTREAM_LOCK held, so the watch never reads
+    the set's own stop as "one of them ended". Stop first: stop_restream stops even when its disk write fails, and a
+    set that cannot be written (disk full) must not hold its members on air - a later turn writes it."""
     left = [i for i in x.get('dests') or [] if (stage, i) in RESTREAM_RUN and not RESTREAM_RUN[(stage, i)]['stop'].is_set()]
-    set_show(x['id'], live=False, at=now, text=reason[:600])
     if left:
         stop_restream(stage, left, reason[:300], by)
+    set_show(x['id'], live=False, at=now, text=reason[:600])
     rs_event(stage, f'ชุด {x.get("name")}', reason)
 
 
@@ -2242,9 +2288,18 @@ def show_tick(now=None):
     for x in items:
         stage, sid, name = x.get('stage'), x['id'], x.get('name')
         try:
+            with RESTREAM_LOCK:
+                x = next((y for y in load_shows() if y['id'] == sid), None)    # as it is now: an earlier set's start takes seconds
+            if not x:
+                continue
+            name = x.get('name')
             if x.get('live'):
+                if x.get('start_at') and not x.get('fired') and now >= x['start_at']:
+                    # its time came while it was on air (started by hand before it): this run IS that round
+                    set_show(sid, fired=True, waited=None)
+                    set_warning(f'show:{sid}', None)
                 with RESTREAM_LOCK:
-                    x = next((y for y in load_shows() if y['id'] == sid), None)    # as it is now, not as this pass read it
+                    x = next((y for y in load_shows() if y['id'] == sid), None)    # decided and stopped under one lock
                     if not x or not x.get('live'):
                         continue
                     dests = {d['id']: d for d in load_dests(stage)}
@@ -2267,26 +2322,27 @@ def show_tick(now=None):
                        f'เลย{"เวลาจบที่ตั้งไว้" if end else f"ช่วงรอ {SHOW_WAIT // 60} นาที"}แล้วจึงไม่เริ่ม')
                 set_show(sid, fired=True, at=now, text=msg[:600])
                 rs_event(stage, f'ชุด {name}', msg)
-                set_warning(f'show:{sid}', msg)
+                show_alarm(sid, msg)
                 continue
             if now - (x.get('tried') or 0) < SHOW_RETRY:
                 continue
             set_show(sid, tried=now)
             try:
-                got = show_start(stage, sid, None, 'schedule')
-                set_warning(f'show:{sid}', None if got['ok'] else f'ชุดไลฟ์ "{name}" เวที {stage}: {got["text"]}')
+                show_start(stage, sid, None, 'schedule')
             except ClipError as e:
                 # the stage has no signal yet, the uplink is full, an output is busy: tried again until the limit
                 text = f'ถึงเวลาเริ่มแล้วแต่ยังเริ่มไม่ได้: {e} · ลองใหม่เองทุก {SHOW_RETRY} วินาที จนถึง {show_clock(limit)}'
-                if x.get('waited') != str(e):
-                    set_show(sid, waited=str(e)[:300], at=now, text=text[:600])
-                    rs_event(stage, f'ชุด {name}', text)
+                why = str(e)[:300]
+                if x.get('waited') != why:
+                    set_show(sid, waited=why, at=now, text=text[:600])
                     set_warning(f'show:{sid}', f'ชุดไลฟ์ "{name}" เวที {stage}: {text}')
+                    if not x.get('waited'):     # the log says it once a round; the row and the bar keep the latest reason
+                        rs_event(stage, f'ชุด {name}', text)
             except BadRequest as e:
                 msg = f'ชุดไลฟ์ "{name}" เวที {stage} เริ่มตามเวลาไม่ได้: {e}'
                 set_show(sid, fired=True, at=now, text=msg[:600])
                 rs_event(stage, f'ชุด {name}', msg)
-                set_warning(f'show:{sid}', msg)
+                show_alarm(sid, msg)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.exception('shows: %s', sid[:8])
             set_warning(f'show:{sid}', f'ชุดไลฟ์ "{name}" เวที {stage}: ตัวจัดการล้มเหลว ({type(e).__name__}) แจ้งผู้ดูแล')

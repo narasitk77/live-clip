@@ -58,7 +58,7 @@
   /* ?remote: the phone view. Only the remote bar, Relay and Restream; 16px inputs so iOS does not zoom on focus */
   body.remote main { display:block; min-height:0 } body.remote aside, body.remote header .chip:not(#rsChip) { display:none }
   body.remote section.main > :not(#rmBar):not(#ryCard):not(#rsCard) { display:none }
-  body.remote button, body.remote input, body.remote select { padding:11px 14px; font-size:16px }
+  body.remote button, body.remote input, body.remote select, body.remote textarea { padding:11px 14px; font-size:16px }
   body.remote input[type=checkbox] { width:20px; height:20px; padding:0 }
   /* the destination URL column goes, so status and the start/stop buttons fit a phone without scrolling sideways */
   body.remote #rsCard table { min-width:0 !important } body.remote #rsCard :is(th, td):nth-child(2):not([colspan]) { display:none }
@@ -938,34 +938,38 @@ const shOf = (st, id) => shList(st).find((x) => x.state === 'live' && x.dests.in
 const bkkInput = (t) => t ? new Date(t * 1000 + 7 * 3600 * 1000).toISOString().slice(0, 16) : '';
 function shWhen(x) {
   const a = x.start_at ? `เริ่ม ${rsDay(x.start_at * 1000)}` : '', b = x.end_at ? `จบ ${rsDay(x.end_at * 1000)}` : '';
-  return a && b ? `${a} → ${b}` : a ? `${a} · หยุดเอง` : b ? `กดเริ่มเอง · ${b}` : 'กดเริ่ม-หยุดเอง';
+  return a && b ? `${a} → ${b}` : a ? `${a} · ไม่ตั้งเวลาจบ (กดหยุดเอง)` : b ? `กดเริ่มเอง · ${b}` : 'ไม่ตั้งเวลา (กดเริ่ม-หยุดเอง)';
 }
 function renderShows(stage, st, live) {
   const shows = shList(st), dests = st.dests || [], rs = state.restream || {};
   $('shBox').hidden = !stage;
-  $('shAdd').disabled = !stage || !!st.error || !dests.length || shows.length >= (rs.show_max || 8);
-  if (shEdit && !shows.some((x) => x.id === shEdit)) shCloseForm();   // deleted meanwhile (another page)
+  $('shAdd').disabled = !stage || !!st.error || !!rs.show_error || !dests.length || shows.length >= (rs.show_max || 8);
+  if (shEdit && !rs.show_error && !shows.some((x) => x.id === shEdit)) shCloseForm();   // deleted meanwhile; an unreadable file is not a deletion
   const err = rs.show_error ? `<div class="err">${esc(rs.show_error)} · แจ้งผู้ดูแล</div>` : '';
   $('shList').innerHTML = err + (shows.map((x) => {
     const on = x.state === 'live', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
     const chips = members.map((d) => {
       const c = d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
       return `<span class="chip ${c}">${esc(d.name)} · ${RS[d.status] || esc(d.status)}</span>`;
-    }).join(' ') + (x.missing.length ? ` <span class="chip st-failed">ปลายทางถูกลบไปแล้ว ${x.missing.length} ช่อง: แก้ชุด</span>` : '');
+    }).join(' ') + (st.error ? ' <span class="chip st-failed">อ่านรายการปลายทางของเวทีนี้ไม่ได้</span>'
+      : x.missing.length ? ` <span class="chip st-failed">ปลายทางถูกลบไปแล้ว ${x.missing.length} ช่อง: แก้ชุด</span>` : '');
     const cap = [x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 100 ? x.caption.slice(0, 100) + '…' : x.caption}` : ''].filter(Boolean).join(' · ');
-    const can = live && !x.missing.length && !stateStale;
+    const off = stateStale ? 'สถานะไม่อัปเดต รอหน้าเว็บติดต่อเซิร์ฟเวอร์ได้ก่อน' : st.error ? 'อ่านรายการปลายทางของเวทีนี้ไม่ได้'
+      : x.missing.length ? 'มีปลายทางในชุดถูกลบไปแล้ว แก้ชุดก่อน' : x.end_at && x.end_at <= state.now ? 'เวลาจบที่ตั้งไว้ผ่านไปแล้ว แก้เวลาจบก่อน'
+      : !live ? 'เวทียังไม่มีสัญญาณ (ตั้งเวลาเริ่มไว้ได้ ระบบรอสัญญาณเอง)' : '';
+    const can = !off;
     return `<div class="card">
       <div class="row"><b>${esc(x.name)}</b>
         <span class="chip ${on ? 'st-done' : x.state === 'waiting' ? 'st-run' : ''}">${SH_STATE[x.state] || esc(x.state)}</span>
         <span class="dim">${esc(shWhen(x))}</span>
         <span style="margin-left:auto;white-space:nowrap">${on ? `<button data-sh="stop" data-id="${esc(x.id)}">หยุดทั้งชุด</button>`
-          : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${can ? '' : 'เวทียังไม่มีสัญญาณ (ตั้งเวลาเริ่มไว้ได้ ระบบรอสัญญาณเอง)'}">เริ่มทั้งชุด</button>`}
+          : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${esc(off)}">เริ่มทั้งชุด</button>`}
           <button data-sh="edit" data-id="${esc(x.id)}">แก้</button>${on ? '' : ` <button data-sh="del" data-id="${esc(x.id)}">ลบ</button>`}</span></div>
       <div class="row" style="gap:6px">${chips}</div>
       ${cap ? `<div class="dim" style="white-space:pre-line">${esc(cap)}</div>` : ''}
       ${x.text ? `<div class="${!on && /ไม่ได้|ล้มเหลว|เพราะ|ยังเริ่มไม่ได้/.test(x.text) ? 'err' : 'dim'}">${x.at ? esc(rsDay(x.at * 1000)) + ' ' : ''}${esc(x.text)}</div>` : ''}
     </div>`;
-  }).join('') || '<div class="dim">ยังไม่มีชุดไลฟ์ของเวทีนี้ กด "+ สร้างชุดไลฟ์" แล้วเลือกปลายทาง เช่น YouTube API กับ Facebook API</div>');
+  }).join('') || (rs.show_error ? '' : '<div class="dim">ยังไม่มีชุดไลฟ์ของเวทีนี้ กด "+ สร้างชุดไลฟ์" แล้วเลือกปลายทาง เช่น YouTube API กับ Facebook API</div>'));
   $('shList').querySelectorAll('[data-sh]').forEach((b) => b.onclick = () => shAction(b.dataset.sh, b.dataset.id));
 }
 async function shAction(what, id) {
@@ -1031,14 +1035,19 @@ $('shClear').onclick = () => { if (!$('shStart').disabled) $('shStart').value = 
 $('shDests').onchange = shNote;
 $('shCaption').oninput = shNote;
 $('shSave').onclick = async () => {
-  const msg = $('shFormMsg');
+  const msg = $('shFormMsg'), btn = $('shSave');
   msg.textContent = '';
+  // a datetime-local the browser cannot read whole gives '' - that must not be saved as "no time"
+  const half = ['shStart', 'shEnd'].find((k) => !$(k).disabled && $(k).validity && $(k).validity.badInput);
+  if (half) { msg.textContent = `กรอก${half === 'shStart' ? 'เวลาเริ่ม' : 'เวลาจบ'}ไม่ครบ (ต้องมีทั้งวันที่และเวลา) หรือกด "ไม่ตั้งเวลา"`; return; }
+  if (btn.disabled) return;
+  btn.disabled = true;
   try {
     await rsApi('show', { id: shEdit || undefined, name: $('shName').value, dests: [...$('shDests').querySelectorAll('input:checked')].map((i) => i.value),
       title: $('shTitle').value, caption: $('shCaption').value, start: $('shStart').value, end: $('shEnd').value });
     shCloseForm();
     await loadState();
-  } catch (e) { msg.textContent = e.message; }
+  } catch (e) { msg.textContent = e.message; } finally { btn.disabled = false; }
 };
 function rsEndLine(dests) {
   // a key destination's live stays open on the platform; an API one is ended by the server

@@ -697,14 +697,15 @@ def main():
     until(lambda: not running(did), what='the stop')
 
     # ---- a caption (a live set sets one on its Facebook API members) goes up as the live video's description ----
-    app.set_dest(STAGE, did, caption='แคปชั่นทดสอบ\nบรรทัดสอง', fb_live=None)
+    app.set_dest(STAGE, did, fb_live=None)
     plan('hang')
-    app.start_restream(STAGE, [did])
+    app.start_restream(STAGE, [did], ['ytapi', 'fbapi'], {'caption': 'แคปชั่นทดสอบ\nบรรทัดสอง', 'title': 'ชื่อจากชุด'})
     until(lambda: view(did)['status'] == 'streaming', what='the push')
-    assert LIVES[rec(did)['fb_live']['id']]['description'] == 'แคปชั่นทดสอบ\nบรรทัดสอง'
+    lv = LIVES[rec(did)['fb_live']['id']]
+    assert (lv['description'], lv['title']) == ('แคปชั่นทดสอบ\nบรรทัดสอง', 'ชื่อจากชุด'), lv
+    assert 'caption' not in rec(did) and rec(did).get('title') != 'ชื่อจากชุด', 'the destination keeps its own'
     app.stop_restream(STAGE, [did])
     until(lambda: not running(did), what='the stop')
-    app.set_dest(STAGE, did, caption='')
 
     # ---- a missed end is found and ended; one that fails stays yellow until it works ----
     LIVES['L90'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
