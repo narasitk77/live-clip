@@ -376,9 +376,35 @@ def main():
     until(lambda: did not in [r['id'] for r in app.RESTREAM_RUN.values()], what='the push to stop')
     v = view(did)
     assert G['n'] == made and v['status'] == 'stopped' and v['by'] == 'system' and 'จบไปแล้วจากฝั่ง YouTube' in v['text'], v
+    assert 'จบอยู่ก่อนแล้ว' not in v['text'] and BROADCASTS[b4]['life'] == 'complete', ('said once, by the push that found it', v)
+    assert 'จบอยู่ก่อนแล้ว' not in (app.RESTREAM / f'{STAGE}.log').read_text(), 'nor a second time in the stage\'s events'
     app.restream_state([STAGE])
     assert any(k.startswith('rs:') for k in app.WARNINGS), 'said in the yellow bar'
     app.sync_warnings('rs:', {})
+
+    # ---- Stop, and the broadcast is over already (ended in YouTube Studio while the push never noticed): SAID, and
+    # nothing is ended or deleted - "stopped" alone would read as "this server ended it just now" ----
+    plan('yt-key-S1', 'hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    bo = rec(did)['yt_broadcast']['id']
+    BROADCASTS[bo]['life'] = 'complete'
+    app.stop_restream(STAGE, [did])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    v = view(did)
+    assert BROADCASTS[bo]['life'] == 'complete' and rec(did).get('yt_broadcast') is None, 'left as it is, and forgotten'
+    assert v['status'] == 'stopped' and 'มีคนกดหยุด' in v['text'] and 'จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ complete)' in v['text'] and bo in v['text'], v
+    assert f'(สถานะ complete) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/{bo}' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'and in the stage\'s events'
+    # ... and one that is not there any more (deleted in YouTube Studio)
+    plan('yt-key-S1', 'hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    bg = rec(did)['yt_broadcast']['id']
+    BROADCASTS.pop(bg)
+    app.stop_restream(STAGE, [did])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    assert rec(did).get('yt_broadcast') is None and f'({bg}) ไม่อยู่ในช่องแล้วตอนที่ระบบไปจบ' in view(did)['text'], view(did)
+    assert f'({bg}) ไม่อยู่ในช่องแล้ว' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'and in the stage\'s events'
 
     # ---- the permission was taken back: loud, not "nothing happened" ----
     G['token_ok'] = False
@@ -444,6 +470,19 @@ def main():
     [r['proc'] for r in app.RESTREAM_RUN.values()][0].kill()
     until(lambda: len(pushes('yt-key-S1')) >= 2 and view(did)['status'] == 'streaming', what='the reconnect')
     assert sum(1 for c in CALLS if c[1] == 'liveBroadcasts/bind') == binds, 'already bound: a reconnect does not bind again'
+    app.stop_restream(STAGE, [did])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+
+    # ---- a Start that finds the recorded broadcast over already: said before the new one is made (the event line is the
+    # only place it is said) ----
+    BROADCASTS['B52'] = {'life': 'complete', 'privacy': 'private', 'stream': 'S1'}
+    app.set_dest(STAGE, did, yt_broadcast={'id': 'B52', 'at': time.time()})
+    made = G['n']
+    plan('yt-key-S1', 'hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    assert BROADCASTS['B52']['life'] == 'complete' and G['n'] == made + 1 and rec(did)['yt_broadcast']['id'] != 'B52', rec(did)
+    assert '(สถานะ complete) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/B52' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'said by the Start that found it'
     app.stop_restream(STAGE, [did])
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
 
@@ -627,6 +666,16 @@ def main():
     app.repair_ytapi()
     assert BROADCASTS['B99']['life'] == 'complete' and rec(did).get('yt_broadcast') is None
     assert 'ytend:B99' not in app.WARNINGS, 'the yellow bar goes once it worked'
+    # ... and one that is over already when the pass gets to it (ended in YouTube Studio, as the yellow bar asks): only
+    # forgotten, and SAID - once
+    app.set_dest(STAGE, did, yt_broadcast={'id': 'B99', 'at': time.time()})
+    app.repair_ytapi()
+    assert rec(did).get('yt_broadcast') is None and BROADCASTS['B99']['life'] == 'complete' and 'ytend:B99' not in app.WARNINGS, 'over: only forgotten'
+    said = (app.RESTREAM / f'{STAGE}.log').read_text()
+    app.repair_ytapi()
+    assert '(สถานะ complete) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/B99' in said and (app.RESTREAM / f'{STAGE}.log').read_text() == said, 'said, once'
+    # a look from a stale copy (the record holds this id no more: deleted, or started again, meanwhile) says nothing again
+    assert app.yt_end(STAGE, {**rec(did), 'yt_broadcast': {'id': 'B99'}}) is None and (app.RESTREAM / f'{STAGE}.log').read_text() == said, 'only the call that cleared it says it'
     # a channel check that failed (no network at start) is tried again, and clears
     G['fail_channels'] = True
     app.yt_check()
@@ -708,6 +757,16 @@ def main():
     app.delete_restream_dest(STAGE, d3)
     settle()
     assert 'S10' not in STREAMS and app.yt_load_orphans() == [], 'its stream is deleted with it'
+    # what a deleted destination left is over already (ended in Studio, as the bar asked), or gone: SAID once, nothing touched
+    BROADCASTS['BOVER'] = {'life': 'complete', 'privacy': 'private', 'stream': None}
+    ch = 'UCk1v3FzlMu3r34LYgoHpH2w'
+    app.yt_save_orphans([{'id': 'x' * 32, 'stage': STAGE, 'name': 'YTX', 'orphan': True, 'channel': ch, 'yt_broadcast': {'id': 'BOVER'}},
+                         {'id': 'y' * 32, 'stage': STAGE, 'name': 'YTY', 'orphan': True, 'channel': ch, 'yt_broadcast': {'id': 'BGONE'}}])
+    app.repair_ytapi()
+    said = (app.RESTREAM / f'{STAGE}.log').read_text()
+    app.repair_ytapi()
+    assert BROADCASTS['BOVER']['life'] == 'complete' and app.yt_load_orphans() == [] and (app.RESTREAM / f'{STAGE}.log').read_text() == said
+    assert said.count('(สถานะ complete) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/BOVER') == 1 and said.count('(BGONE) ไม่อยู่ในช่องแล้วตอนที่ระบบไปจบ') == 1, 'said, once'
     assert not any(c[2] in ('OTHER', 'THEIRS') for c in mutating())
     print('test_youtube_api: all checks passed')
 
