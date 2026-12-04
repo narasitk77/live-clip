@@ -53,7 +53,7 @@
   kbd { border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font-size:12px }
   #playerMsg { color:#ff9c9c }
   .ry { border-top:1px solid var(--line); padding:8px 0 } .ry .row { margin:4px 0 }
-  .row[hidden] { display:none }   /* .row is display:flex, which beats the hidden attribute */
+  .row[hidden], video[hidden] { display:none }   /* .row is display:flex and video display:block: both beat the hidden attribute */
   #rmStop { flex:1; background:var(--live); border-color:var(--live); color:#fff; font-weight:600 }
   /* ?remote: the phone view. Only the remote bar, Relay and Restream; 16px inputs so iOS does not zoom on focus */
   body.remote main { display:block; min-height:0 } body.remote aside, body.remote header .chip:not(#rsChip) { display:none }
@@ -224,7 +224,7 @@
           <div class="row"><b id="pvTitle"></b> <button id="pvX">ปิดพรีวิว</button></div>
           <video id="pvVideo" controls playsinline style="width:100%;max-width:640px;background:#000"></video>
           <div id="pvMsg" class="err"></div>
-          <div class="dim">ภาพและเสียงที่ Facebook รับได้และแปลงแล้ว (ไม่ใช่ภาพที่ส่งออกจากเวทีโดยตรง) จึงช้ากว่าจริง · เล่นผ่านเซิร์ฟเวอร์นี้ที่ความละเอียดไม่เกิน 480p · คนนอกไม่เห็น</div>
+          <div class="dim">ภาพและเสียงที่ Facebook รับได้และแปลงแล้ว (ไม่ใช่ภาพที่ส่งออกจากเวทีโดยตรง) จึงช้ากว่าจริง · เล่นผ่านเซิร์ฟเวอร์นี้ที่ความละเอียดไม่เกิน 480p</div>
         </div>
         <div id="rsMsg" class="err"></div>
         <div class="row"><button id="rsAdd">+ เพิ่มปลายทาง</button></div>
@@ -741,13 +741,14 @@ function renderRestream() {
     : src && src.receiving ? `<span style="color:var(--ok)">เวทีมีสัญญาณ${src.kbps ? ' ' + (src.kbps / 1000).toFixed(1) + ' Mbps' : ''}</span>`
     : src && src.receiving === null ? '<span style="color:var(--warn)">ติดต่อ MediaMTX ไม่ได้ ไม่รู้ว่าเวทีมีสัญญาณไหม</span>'
     : '<span style="color:var(--live)">เวทีไม่มีสัญญาณ เริ่มส่งไม่ได้</span>';
+  pvCheck();
   $('rsNotes').textContent = [
     cur && stage && cur.stream !== stage ? `ระวัง: ภาพที่เปิดดูอยู่คือเวที ${cur.stream} แต่การ์ดนี้ตั้งเป็นเวที ${stage}` : '',
+    pv && pv.stage !== stage ? `ระวัง: พรีวิวจาก Facebook ที่เปิดอยู่ด้านล่างเป็นของเวที ${pv.stage} ไม่ใช่เวที ${stage}` : '',
     st.hook ? `เวที ${stage} ยังมี YouTube push แบบเก่าเปิดค้างอยู่ (นอกการ์ดนี้) ต้องปิดก่อนจึงเริ่มส่งได้: cloud/set-youtube-key.sh <IP ของ VM> ${stage} --off` : '',
     st.error ? `${st.error} · แถวที่เห็นคือช่องที่ยังส่งอยู่เท่านั้น แจ้งผู้ดูแล` : '',
   ].filter(Boolean).join('\n');
   const dests = st.dests;
-  pvCheck();
   $('rsStartAll').disabled = !live || !dests.some((d) => d.has_key && !RS_ON.includes(d.status));
   $('rsStopAll').disabled = !dests.some((d) => RS_ON.includes(d.status));
   $('rsAdd').disabled = !stage || !!st.error || dests.length >= rs.per_stage;
@@ -760,13 +761,14 @@ function renderRestream() {
       d.air ? 'ส่งออกไปแล้วรวม ' + dur(d.air) : '', d.retries ? `หลุด ${d.retries} ครั้ง` : '',
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
     return `<tr><td>${esc(d.name)}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
-      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${d.broadcast && d.kind === 'fbapi'
-        ? `<br><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button>` : ''}${
+      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${
         d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished')
         ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
         : d.broadcast && d.kind !== 'fbapi' ? '<br><span class="dim">มีไลฟ์ที่ระบบสร้างไว้</span>' : ''}</td>
       <td class="${cls}">${system ? 'ระบบหยุดส่งเอง' : RS[d.status] || esc(d.status)}${info ? `<br><small class="dim">${info}</small>` : ''}
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
+        ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
+          ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
         ${d.text ? `<div class="${cls === 'st-failed' || d.status === 'retrying' ? 'err' : 'dim'}">${esc(d.text)}</div>` : ''}</td>
       <td style="white-space:nowrap">${run ? `<button data-rs="stop" data-id="${esc(d.id)}" ${d.status === 'stopping' ? 'disabled' : ''}>หยุด</button>`
@@ -860,7 +862,7 @@ async function pvOpen(d) {
   const mine = pv = { id: d.id, stage: rsStage(), live: d.broadcast, player: null };
   const url = `${ORIGIN}/fbpreview/${encodeURIComponent(mine.stage)}/${d.id}/live/manifest.mpd`, msg = $('pvMsg');
   $('pvBox').hidden = false; $('pvVideo').hidden = false;
-  $('pvTitle').textContent = `พรีวิวจาก Facebook: ${d.name}`;
+  $('pvTitle').textContent = `พรีวิวจาก Facebook: "${d.name}" ของเวที ${mine.stage} · ${d.privacy === 'unpublished' ? 'ตั้งเป็นไม่เผยแพร่ (ไม่ขึ้นบนเพจ)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
   msg.textContent = 'กำลังเปิดพรีวิว…';
   try {
     await dashLib();
@@ -880,9 +882,22 @@ async function pvOpen(d) {
     const p = mine.player = dashjs.MediaPlayer().create(), E = dashjs.MediaPlayer.events;
     // 480p is enough to check picture and sound, and every byte of it passes through this server (so no caption track either)
     p.updateSettings({ streaming: { abr: { maxBitrate: { video: 800 } }, text: { defaultEnabled: false } } });
-    p.on(E.ERROR, (e) => { if (pv === mine) msg.textContent = `พรีวิวเล่นไม่ได้: ${(e.error && (e.error.message || e.error.code)) || 'ไม่ทราบสาเหตุ'} · ปิดแล้วเปิดใหม่ได้`; });
-    p.on(E.PLAYBACK_NOT_ALLOWED, () => { if (pv === mine) { $('pvVideo').muted = true; p.play(); msg.textContent = 'เบราว์เซอร์ไม่ให้เปิดเสียงเอง: กดปุ่มลำโพงที่วิดีโอเพื่อฟังเสียง'; } });
-    p.on(E.PLAYBACK_PLAYING, () => { if (pv === mine && !$('pvVideo').muted) msg.textContent = ''; });
+    // (never dash.js's own text as it is: for a failed download that is the request address, Facebook's signed query included)
+    p.on(E.ERROR, (e) => {
+      if (pv !== mine) return;
+      const err = e.error || {};
+      const why = [10, 11, 25, 26, 27, 28].includes(err.code) ? 'โหลดพรีวิวผ่านเซิร์ฟเวอร์นี้ไม่ได้ (เน็ตหลุด เซิร์ฟเวอร์เพิ่งเริ่มใหม่ หรือ Facebook ไม่มีไฟล์นี้แล้ว)'
+        : String(err.message || '').replace(/https?:\/\/\S*/g, '<ที่อยู่>').replace(/\?\S*/g, '') || 'ไม่ทราบสาเหตุ';
+      msg.textContent = `พรีวิวเล่นไม่ได้: ${why}${err.code ? ` (dash.js ${err.code})` : ''} · ปิดแล้วเปิดใหม่ได้`;
+    });
+    p.on(E.PLAYBACK_NOT_ALLOWED, () => {
+      if (pv !== mine) return;
+      // refused with the sound already off (Safari set to "Never Auto-Play", an iPhone in Low Power Mode): asking again is refused again, without end
+      if ($('pvVideo').muted) { msg.textContent = 'เบราว์เซอร์ไม่ให้เล่นเอง: กดปุ่มเล่นที่วิดีโอ (เสียงปิดอยู่ กดปุ่มลำโพงเพื่อฟังเสียง)'; return; }
+      $('pvVideo').muted = true; p.play(); msg.textContent = 'เบราว์เซอร์ไม่ให้เปิดเสียงเอง: กดปุ่มลำโพงที่วิดีโอเพื่อฟังเสียง';
+    });
+    // (the opening/retry text goes once it plays; the element is shared, so it may still be muted from an earlier preview)
+    p.on(E.PLAYBACK_PLAYING, () => { if (pv === mine) msg.textContent = $('pvVideo').muted ? 'เสียงปิดอยู่: กดปุ่มลำโพงที่วิดีโอเพื่อฟังเสียง' : ''; });
     p.initialize($('pvVideo'), url, true);
   } catch (e) { if (pv === mine) msg.textContent = `เปิดพรีวิวไม่ได้: ${e.message}`; }
 }
@@ -890,6 +905,7 @@ async function pvOpen(d) {
 function pvCheck() {
   if (!pv || !state || !state.restream) return;
   const st = state.restream.stages[pv.stage], d = st && (st.dests || []).find((x) => x.id === pv.id);
+  if (stateStale || (st && st.error)) return;    // the list could not be read (the notes say so): that is not an ending
   if (!d || d.broadcast !== pv.live) pvClose('ไลฟ์ที่กำลังดูพรีวิวจบแล้ว จึงปิดพรีวิว');
 }
 function rsEndLine(dests) {
