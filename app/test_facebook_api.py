@@ -1,7 +1,7 @@
 """Self-check for the Facebook API destination (a destination that makes its own live video on a connected
 Facebook Page). Runs a fake Graph API, a fake ffmpeg and a fake MediaMTX: no network.
 Run: python test_facebook_api.py"""
-import json, os, sys, tempfile, threading, time
+import json, os, re, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -105,7 +105,7 @@ threading.Thread(target=app.restream_watch_loop, daemon=True).start()
 # ---- fake Facebook: the parts of the Graph API the app uses ----
 PAGE, TOKEN = '1683658098593742', 'EAAG-page-token-secret'
 G = {'n': 0, 'page': PAGE, 'bad_token': False, 'fail_create': 0, 'made_500': False, 'slow_create': False, 'force_status': None,
-     'fail_end': False}
+     'fail_end': False, 'cdn_fail': [], 'cdn_type': None, 'no_preview': False, 'odd_preview': None}
 LIVES, CALLS = {'OTHER': {'status': 'LIVE', 'title': 'ของทีมอื่น', 'made': time.time() - 500, 'aired': True}}, []
 
 
@@ -129,8 +129,32 @@ class Facebook(BaseHTTPRequestHandler):
         return self.reply(http, {'error': {'message': msg, 'type': 'OAuthException', 'code': code, 'error_subcode': sub,
                                            'is_transient': transient, 'fbtrace_id': 'x'}})
 
+    def cdn(self, u):
+        """Facebook's CDN, where a live video's preview is: /cdn/k<lid>/live-dash/x/<lid>.mpd and its segments beside it."""
+        assert 'Authorization' not in self.headers, 'the Page token is for the Graph API, never for the CDN'
+        CALLS.append(('CDN', u.path, u.query))
+        if G['cdn_fail']:
+            code = G['cdn_fail'].pop(0)
+            self.send_response(code)
+            if code == 302:     # on to somewhere else: must not be followed
+                self.send_header('Location', f'http://127.0.0.1:{facebook.server_port}/cdn/elsewhere/{u.path.split("/")[2]}/x.mpd')
+            self.send_header('Content-Length', '0'); self.end_headers()
+            return
+        lid = u.path.split('/')[2][1:]
+        mpd = u.path.endswith('.mpd')
+        ok = lid in LIVES and (not mpd or u.query == f'oh=sig-{lid}')
+        raw = (f'<MPD type="dynamic"><!-- {lid} --><SegmentTemplate initialization="../live-md-v/init.m4v?ms=m_C&amp;p_bd=1"/></MPD>'.encode() if mpd
+               else f'segment {u.path} ? {u.query}'.encode()) if ok else b''
+        self.send_response(200 if ok else 404)
+        self.send_header('Content-Type', G['cdn_type'] or ('application/dash+xml' if mpd else 'video/mp4'))
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def handle_any(self):
         u = urlparse(self.path)
+        if u.path.startswith('/cdn/'):
+            return self.cdn(u)
         n = int(self.headers.get('Content-Length') or 0)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         q.update({k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()} if n else {})
@@ -174,6 +198,8 @@ class Facebook(BaseHTTPRequestHandler):
                 out['secure_stream_url'] = url_of(path) + '&again=1'    # asking again may give another address
             if live['aired']:
                 out['broadcast_start_time'] = stamp(live['made'] + 3)
+            if 'dash_preview_url' in q.get('fields', '') and live['status'] in ('UNPUBLISHED', 'LIVE') and not G['no_preview']:
+                out['dash_preview_url'] = G['odd_preview'] or preview_of(path)
             return self.reply(200, out)
         if G['fail_end']:
             return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
@@ -201,9 +227,18 @@ def key_of(lid):
     return url_of(lid).split('/rtmp/')[1]
 
 
+def preview_of(lid):
+    return f'http://127.0.0.1:{facebook.server_port}/cdn/k{lid}/live-dash/x/{lid}.mpd?oh=sig-{lid}'
+
+
+def cdn_calls():
+    return [c for c in CALLS if c[0] == 'CDN']
+
+
 facebook = ThreadingHTTPServer(('127.0.0.1', 0), Facebook)
 threading.Thread(target=facebook.serve_forever, daemon=True).start()
 app.FB_BASE = f'http://127.0.0.1:{facebook.server_port}/v27.0'
+app.FB_PREVIEW_OK = re.compile(rf'http://127\.0\.0\.1:{facebook.server_port}/cdn/')     # (the real one: https on fbcdn.net)
 STAGE = 'relay1'
 
 
@@ -307,6 +342,66 @@ def main():
     whole = json.dumps(app.restream_state([STAGE]), ensure_ascii=False) + json.dumps(app.fb_state())
     assert 'fb-L' not in whole and TOKEN not in whole and 'tokL' not in whole, 'the page sees the live, never its key or the token'
     until(lambda: rec(did)['proven'], what='a steady push')
+
+    # ---- the preview: Facebook's own picture of this live video, passed through for the page's player (an unpublished
+    # live cannot be opened on Facebook, and a browser may not read its preview address from another site) ----
+    asks = lambda: sum(1 for c in CALLS if c[0] == 'GET' and c[1] == l1 and 'dash_preview_url' in c[2].get('fields', ''))
+    code, ctype, body = app.fb_preview(STAGE, did, 'live', 'manifest.mpd')
+    assert code == 200 and ctype == 'application/dash+xml' and f'<!-- {l1} -->'.encode() in body, (code, ctype, body)
+    assert asks() == 1 and cdn_calls()[-1][1:] == (f'/cdn/k{l1}/live-dash/x/{l1}.mpd', f'oh=sig-{l1}'), cdn_calls()
+    # what the manifest names, relative to it: fetched beside Facebook's manifest, its query passed on untouched
+    code, ctype, body = app.fb_preview(STAGE, did, 'live-md-v', 'init.m4v', 'ms=m_C&p_bd=1')
+    assert (code, ctype, body) == (200, 'video/mp4', f'segment /cdn/k{l1}/live-dash/live-md-v/init.m4v ? ms=m_C&p_bd=1'.encode()), (code, body)
+    app.fb_preview(STAGE, did, 'live', 'manifest.mpd')
+    assert asks() == 1, 'the address is asked for once per live video, not on every refresh of the manifest'
+    # a request cannot climb out of that address, or name another host
+    for bad in (('..', 'x'), ('live', '..'), ('.', 'x'), ('a/b', 'x'), ('live', 'x y'), ('live', ''), ('live', 'x?y'), ('http:', 'x')):
+        assert 'ไม่ถูกต้อง' in refused(lambda: app.fb_preview(STAGE, did, *bad), BadRequest), bad
+    assert 'ไม่ถูกต้อง' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'x', 'a=1\r\nHost: evil'), BadRequest)
+    assert 'ชื่อเวที' in refused(lambda: app.fb_preview('../x', did, 'live', 'manifest.mpd'), BadRequest)
+    n = len(cdn_calls())
+    # a segment Facebook does not have: its status is passed on (the player asks again by itself)
+    G['cdn_fail'] = [404]
+    assert app.fb_preview(STAGE, did, 'live-md-v', 'gone.m4v')[0] == 404 and asks() == 1
+    # the manifest is refused (the address went stale): asked for again once, then it works
+    G['cdn_fail'] = [403]
+    assert app.fb_preview(STAGE, did, 'live', 'manifest.mpd')[0] == 200 and asks() == 2
+    # not ready yet (Facebook answers 410 for the first half minute of a live): said as that, not as a broken player
+    G['cdn_fail'] = [410, 410]
+    assert 'ยังไม่พร้อม' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), BadRequest)
+    G['cdn_fail'] = [500, 500]
+    assert 'ตอบ 500' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), BadRequest)
+    # the address points on to another one: not followed (only the address that was checked is read)
+    G['cdn_fail'] = [302, 302]
+    assert 'ตอบ 302' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), BadRequest)
+    G['cdn_fail'] = [302]
+    assert app.fb_preview(STAGE, did, 'live-md-v', 'init.m4v')[0] == 302 and not [c for c in cdn_calls() if 'elsewhere' in c[1]], cdn_calls()[-3:]
+    # whatever the CDN calls its answer, it leaves this site as media or as plain bytes - never as a page or a script
+    G['cdn_type'] = 'text/html; charset=utf-8'
+    assert app.fb_preview(STAGE, did, 'live-md-v', 'init.m4v')[1] == 'application/octet-stream'
+    G['cdn_type'] = 'Audio/MP4; codecs="mp4a.40.2"'
+    assert app.fb_preview(STAGE, did, 'live-md-v', 'init.m4v')[1] == 'audio/mp4'
+    G['cdn_type'] = None
+    # Facebook gives no address, or one that is not on its CDN: nothing is fetched
+    app.FB_PREVIEW.clear()
+    n = len(cdn_calls())
+    G['no_preview'] = True
+    assert 'ไม่ให้ที่อยู่พรีวิว' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), BadRequest)
+    G['no_preview'], G['odd_preview'] = False, 'https://evil.example/cdn/x/live-dash/x/a.mpd'
+    assert 'fbcdn.net' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), BadRequest) and len(cdn_calls()) == n
+    G['odd_preview'] = None
+    # another Page's token: refused before anything is asked or fetched (it could not see this live video anyway)
+    new_page_file('999')
+    assert 'ผูกกับเพจ' in refused(lambda: app.fb_preview(STAGE, did, 'live', 'manifest.mpd'), app.YTRefused) and len(cdn_calls()) == n
+    new_page_file()
+    app.fb_check()
+    # only a Facebook destination that has a live video right now has a preview
+    assert 'ไม่มีไลฟ์' in refused(lambda: app.fb_preview(STAGE, 'f' * 32, 'live', 'manifest.mpd'), BadRequest)
+    # nothing here writes to Facebook, and neither the address nor its signature reaches the page's state or a log
+    assert not [c for c in CALLS if c[0] in ('POST', 'DELETE') and c[1] == l1], 'reads only'
+    whole = json.dumps(app.restream_state([STAGE]), ensure_ascii=False) + (app.RESTREAM / f'{STAGE}.log').read_text()
+    assert 'sig-L' not in whole and '/cdn/' not in whole, 'the preview address stays on the server'
+
     # a drop: the same live video, no second one
     (tmp / 'plan.json').write_text(json.dumps({key_of(l1): ['air0.5', 'hang']}))
     for f in tmp.glob('count-*'):
