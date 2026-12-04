@@ -1612,7 +1612,7 @@ def run_push(stage, did):
                 else:
                     dest = run['dest'] = rtmp_dest(d.get('server'), d.get('key'))
             except YTEnded as e:
-                final = ('stopped', str(e), 'system')
+                final, run['over'] = ('stopped', str(e), 'system'), True    # (said here: the end need not say it again)
                 return
             except YTRefused as e:
                 final = ('failed', str(e), 'system')
@@ -1742,9 +1742,10 @@ def run_push(stage, did):
                 if d and run['kind'] == 'fbapi':
                     # this server made the live: it ends it too. Unfed: made by this very run, and not a frame went out
                     lid = (d.get('fb_live') or {}).get('id')
-                    ended = fb_end(stage, d, unfed=bool(lid) and run.get('made') == lid and run['air'] + run['sent'] == 0)
+                    ended = fb_end(stage, d, unfed=bool(lid) and run.get('made') == lid and run['air'] + run['sent'] == 0,
+                                   said=bool(run.get('over')))
                 elif d:
-                    ended = yt_end(stage, d)
+                    ended = yt_end(stage, d, said=bool(run.get('over')))
             except Exception as e:  # noqa: BLE001 - the run must still be cleared and its end written
                 log.exception('restream %s/%s: ending the %s live failed', stage, did[:8], site)
                 ended = f'ยังไม่ได้จบไลฟ์บน {site} ({type(e).__name__}) ระบบจะลองจบให้อีกทุกนาที'
@@ -2384,10 +2385,12 @@ def yt_broadcast(stage, d, must_exist=False):
     return bid, stream
 
 
-def yt_end(stage, d):
+def yt_end(stage, d, said=False):
     """End the broadcast this destination made: completed if it went on air, deleted if it never did
-    (an empty "upcoming" entry is all it is). Only ever the id this server wrote down, and only on the
-    channel the destination was made on. -> text or None."""
+    (an empty "upcoming" entry is all it is). One that is over or gone already is left as it is, and that
+    is SAID (unless the caller has said it: said) - "stopped" alone would read as "this server ended it". It
+    does not say who ended it: that may be this server's own earlier end, whose answer was lost.
+    Only ever the id this server wrote down, and only on the channel the destination was made on. -> text or None."""
     bid = (d.get('yt_broadcast') or {}).get('id')
     if not bid:
         return None
@@ -2401,10 +2404,22 @@ def yt_end(stage, d):
         elif cycle in ('created', 'ready'):
             yt_call('DELETE', 'liveBroadcasts', {'id': bid})
             text = 'ไลฟ์บน YouTube ที่สร้างไว้ยังไม่ได้ออกอากาศ ลบรายการทิ้งแล้ว'
+        elif said:
+            text = None     # already over, or gone - and the caller has said so
+        elif cycle:
+            text = f'ไลฟ์บน YouTube จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ {cycle}) จึงไม่ได้จบหรือลบอะไรเพิ่ม https://youtu.be/{bid}'
         else:
-            text = None     # already over, or gone
-        yt_update(stage, d, lambda r: r.update(yt_broadcast=None) if (r.get('yt_broadcast') or {}).get('id') == bid else None)
+            text = f'ไลฟ์บน YouTube ({bid}) ไม่อยู่ในช่องแล้วตอนที่ระบบไปจบ จึงไม่ได้จบหรือลบอะไรเพิ่ม'
+        held = []       # did THIS record still hold the id? (not on a stale look: deleted, or started again, meanwhile)
+
+        def clear(r):
+            if (r.get('yt_broadcast') or {}).get('id') == bid:
+                r['yt_broadcast'] = None
+                held.append(bid)
+        yt_update(stage, d, clear)
         set_warning(f'ytend:{bid}', None)
+        if cycle not in YT_AIRED + ('created', 'ready') and not held:
+            text = None     # nothing done here, nothing cleared: whoever cleared it has said so (or its orphan entry will)
         if text:
             rs_event(stage, d.get('name'), text)
         return text
@@ -2808,11 +2823,14 @@ def fb_live(stage, d, must_exist=False):
     return lid, url, True
 
 
-def fb_end(stage, d, unfed=False):
+def fb_end(stage, d, unfed=False, said=False):
     """End the live video this destination made. A preview (UNPUBLISHED) is deleted. A LIVE one is ended and
     its recording stays on the Page - deleted only when the caller KNOWS no picture ever reached it (unfed:
     the push that made it, which never got a frame out); every other case may have aired, and a recording is
-    never deleted on a guess. Only ever the id this server wrote down, on the Page the destination was made on.
+    never deleted on a guess. One that is over or gone already is left as it is (its recording too: it may
+    have aired), and that is SAID (unless the caller has said it: said) - "stopped" alone would read as "this
+    server ended it". It does not say who ended it: that may be this server's own earlier end, whose answer
+    was lost. Only ever the id this server wrote down, on the Page the destination was made on.
     -> text or None."""
     lid = (d.get('fb_live') or {}).get('id')
     if not lid:
@@ -2828,10 +2846,25 @@ def fb_end(stage, d, unfed=False):
         elif status in FB_ALIVE:
             fb_call('DELETE', lid)
             text = 'ไลฟ์บน Facebook ที่ยังไม่เผยแพร่ ลบทิ้งแล้ว' if status == 'UNPUBLISHED' else 'ไลฟ์บน Facebook ที่ยังไม่มีภาพออก ลบทิ้งแล้ว'
+        elif said:
+            text = None     # already over, or gone - and the caller has said so
+        elif status:
+            text = (f'ไลฟ์บน Facebook ({lid}) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ {status}) จึงไม่ได้จบหรือลบอะไรเพิ่ม '
+                    'ถ้ามีวิดีโอย้อนหลัง ยังอยู่บนเพจ')
         else:
-            text = None     # already over, or gone
-        fb_update(stage, d, lambda r: r.update(fb_live=None) if (r.get('fb_live') or {}).get('id') == lid else None)
+            # (all that is known: Facebook's "no such object" - which it also answers for one this token may not see)
+            text = (f'Facebook ตอบว่าไม่พบไลฟ์ ({lid}) แล้วตอนที่ระบบไปจบ (ถูกลบไปแล้ว หรือ token นี้มองไม่เห็น) จึงไม่ได้จบหรือลบอะไรเพิ่ม '
+                    'ถ้ายังเห็นไลฟ์นี้บนเพจ กดจบเองใน Meta Business Suite / Live Producer')
+        held = []       # did THIS record still hold the id? (not on a stale look: deleted, or started again, meanwhile)
+
+        def clear(r):
+            if (r.get('fb_live') or {}).get('id') == lid:
+                r['fb_live'] = None
+                held.append(lid)
+        fb_update(stage, d, clear)
         set_warning(f'fbend:{lid}', None)
+        if status not in FB_ALIVE and not held:
+            text = None     # nothing done here, nothing cleared: whoever cleared it has said so (or its orphan entry will)
         if text:
             rs_event(stage, d.get('name'), text)
         return text

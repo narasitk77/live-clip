@@ -339,8 +339,35 @@ def main():
     until(lambda: not running(did), what='the push to stop')
     v = view(did)
     assert created() == made and v['status'] == 'stopped' and v['by'] == 'system' and 'จบไปแล้วจากฝั่ง Facebook' in v['text'], v
+    assert 'จบอยู่ก่อนแล้ว' not in v['text'] and LIVES[l3]['status'] == 'VOD', ('said once, by the push that found it', v)
+    assert 'จบอยู่ก่อนแล้ว' not in (app.RESTREAM / f'{STAGE}.log').read_text(), 'nor a second time in the stage\'s events'
     app.restream_state([STAGE])
     app.sync_warnings('rs:', {})
+
+    # ---- Stop, and the live video is over already (ended on Facebook's side while the push never noticed): SAID, and
+    # nothing is ended or deleted - "stopped" alone would read as "this server ended it just now" ----
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    lo = rec(did)['fb_live']['id']
+    LIVES[lo]['status'] = 'VOD'
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+    v = view(did)
+    assert LIVES[lo]['status'] == 'VOD' and rec(did).get('fb_live') is None, 'left as it is, and forgotten'
+    assert v['status'] == 'stopped' and 'มีคนกดหยุด' in v['text'] and f'({lo}) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ VOD)' in v['text'], v
+    assert f'({lo}) จบอยู่ก่อนแล้ว' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'and in the stage\'s events'
+    # ... and one that is not there any more (deleted on Facebook's side)
+    plan('hang')
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    lg = rec(did)['fb_live']['id']
+    LIVES.pop(lg)
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+    assert rec(did).get('fb_live') is None and f'ไม่พบไลฟ์ ({lg}) แล้วตอนที่ระบบไปจบ' in view(did)['text'], view(did)
+    assert 'token นี้มองไม่เห็น' in view(did)['text'], 'not stated as a fact: "no such object" is also the answer for one this token may not see'
+    assert f'ไม่พบไลฟ์ ({lg}) แล้ว' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'and in the stage\'s events'
 
     # ---- the token was taken back: loud, at once, and not blamed on a key ----
     G['bad_token'] = True
@@ -419,6 +446,11 @@ def main():
     LIVES['L80']['status'] = 'VOD'
     app.repair_fbapi()
     assert rec(did).get('fb_live') is None and 'fbend:L80' not in app.WARNINGS and LIVES['L80']['status'] == 'VOD', 'over: only forgotten'
+    said = (app.RESTREAM / f'{STAGE}.log').read_text()
+    app.repair_fbapi()
+    assert '(L80) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ VOD)' in said and (app.RESTREAM / f'{STAGE}.log').read_text() == said, 'said, once'
+    # a look from a stale copy (the record holds this id no more: deleted, or started again, meanwhile) says nothing again
+    assert app.fb_end(STAGE, {**rec(did), 'fb_live': {'id': 'L80'}}) is None and (app.RESTREAM / f'{STAGE}.log').read_text() == said, 'only the call that cleared it says it'
 
     # ---- a preview that the Page's team published by hand, its end failed, then Start again: that live is ENDED with its
     # recording kept (it aired), and the new push gets a preview of its own ----
@@ -430,6 +462,19 @@ def main():
     until(lambda: view(did)['status'] == 'streaming', what='the push')
     assert LIVES['L85']['status'] == 'VOD' and created() == made + 1 and rec(did)['fb_live']['id'] == f'L{G["n"]}', (LIVES['L85'], rec(did))
     assert LIVES[f'L{G["n"]}']['asked'] == 'UNPUBLISHED'
+    app.stop_restream(STAGE, [did])
+    until(lambda: not running(did), what='the stop')
+
+    # ... and when that leftover is over already, the Start says so before it makes the new one (the event line is the
+    # only place it is said: the row goes on to show the new push)
+    LIVES['L86'] = {'status': 'VOD', 'title': 't', 'made': time.time(), 'aired': True}
+    app.set_dest(STAGE, did, armed=False, fb_live={'id': 'L86', 'at': time.time(), 'url': url_of('L86')})
+    plan('hang')
+    made = created()
+    app.start_restream(STAGE, [did])
+    until(lambda: view(did)['status'] == 'streaming', what='the push')
+    assert LIVES['L86']['status'] == 'VOD' and created() == made + 1 and rec(did)['fb_live']['id'] == f'L{G["n"]}', (LIVES['L86'], rec(did))
+    assert '(L86) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ VOD)' in (app.RESTREAM / f'{STAGE}.log').read_text(), 'said by the Start that found it'
     app.stop_restream(STAGE, [did])
     until(lambda: not running(did), what='the stop')
 
@@ -545,6 +590,15 @@ def main():
     app.fb_save_orphans([{'id': d3, 'stage': STAGE, 'name': 'FB3', 'orphan': True, 'channel': PAGE, 'fb_live': {'id': 'L97'}}])
     app.repair_fbapi()
     assert 'L97' in LIVES and app.fb_load_orphans() == [] and rec(d3)['fb_live']['id'] == 'L97'
+    # what a deleted destination left is over already (ended by hand, as the bar asked), or gone: SAID once, nothing touched
+    LIVES['L98'] = {'status': 'VOD', 'title': 't', 'made': time.time(), 'aired': True}
+    app.fb_save_orphans([{'id': 'x' * 32, 'stage': STAGE, 'name': 'FBX', 'orphan': True, 'channel': PAGE, 'fb_live': {'id': 'L98'}},
+                         {'id': 'y' * 32, 'stage': STAGE, 'name': 'FBY', 'orphan': True, 'channel': PAGE, 'fb_live': {'id': 'L99'}}])
+    app.repair_fbapi()
+    said = (app.RESTREAM / f'{STAGE}.log').read_text()
+    app.repair_fbapi()
+    assert LIVES['L98']['status'] == 'VOD' and app.fb_load_orphans() == [] and (app.RESTREAM / f'{STAGE}.log').read_text() == said
+    assert said.count('(L98) จบอยู่ก่อนแล้วตอนที่ระบบไปจบ (สถานะ VOD)') == 1 and said.count('ไม่พบไลฟ์ (L99) แล้วตอนที่ระบบไปจบ') == 1, 'said, once'
 
     # ---- the Page's own live video is never touched, and the token is never in a log or a bar ----
     touched = [(c[0], c[1]) for c in CALLS if c[0] in ('POST', 'DELETE') and not c[1].endswith('/live_videos')]
