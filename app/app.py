@@ -308,7 +308,7 @@ def build_state():
         'replays': [r for r in replays if r.get('status') not in REPLAY_FINAL]
                    + [r for r in replays if r.get('status') in REPLAY_FINAL][:20],
         'replay_max': REPLAY_MAX, 'replay_max_hours': REPLAY_MAX_HOURS,
-        'restream': {**restream_state(names), 'youtube_api': yt_state()},
+        'restream': {**restream_state(names), 'youtube_api': yt_state(), 'facebook_api': fb_state()},
         'relay': relay_state(now),
     }
 
@@ -1281,13 +1281,15 @@ def dest_view(stage, d, now=None):
     now = now or time.time()
     key = d.get('key') or ''
     expire = re.search(r'[?&]expire=(\d{10})(?:&|$)', key)
-    api = d.get('kind') == 'ytapi'
-    other = api and YT_CHANNEL.get('id') and YT_CHANNEL['id'] != d.get('channel')
-    server = (f'YouTube API ({d.get("channel_title") or d.get("channel")})' + (' · ไม่ใช่ช่องที่เชื่อมอยู่ตอนนี้' if other else '')
-              if api else d.get('server'))
+    api, fb = d.get('kind') in API_KINDS, d.get('kind') == 'fbapi'
+    now_on = (FB_PAGE if fb else YT_CHANNEL).get('id')
+    other = api and now_on and now_on != d.get('channel')
+    server = (f'{"Facebook" if fb else "YouTube"} API ({d.get("channel_title") or d.get("channel")})'
+              + (f' · ไม่ใช่{"เพจ" if fb else "ช่อง"}ที่เชื่อมอยู่ตอนนี้' if other else '') if api else d.get('server'))
+    made = (d.get('fb_live' if fb else 'yt_broadcast') or {}) if api else {}
     v = {'id': d['id'], 'name': d.get('name'), 'server': server, 'has_key': bool(key) or api,
          'kind': d.get('kind') or 'rtmp', 'privacy': d.get('privacy') if api else None, 'title': d.get('title') if api else None,
-         'broadcast': (d.get('yt_broadcast') or {}).get('id') if api else None,
+         'broadcast': made.get('id'), 'link': (made.get('link') if fb else f'https://youtu.be/{made["id"]}') if made.get('id') else None,
          'channel': d.get('channel_title') if api else None,
          'key_tail': key[-4:] if len(key) >= 12 else '', 'key_saved_at': d.get('key_saved_at'),
          'key_expires': int(expire[1]) if expire else None, 'armed': bool(d.get('armed')),
@@ -1373,14 +1375,16 @@ def save_restream_dest(stage, body):
     did = body.get('id') or None
     if body.get('kind') == 'ytapi':
         return save_ytapi_dest(stage, did, name, body)
+    if body.get('kind') == 'fbapi':
+        return save_fbapi_dest(stage, did, name, body)
     server = str(body.get('server') or '').strip()
     new_key = str(body.get('key') or '').strip()
     with RESTREAM_LOCK:
         cur = next((d for d in load_dests(stage) if d['id'] == did), None) if did else None
     if did and not cur:
         raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
-    if cur and cur.get('kind') == 'ytapi':
-        raise BadRequest('ปลายทางนี้เป็นแบบสร้างไลฟ์ผ่าน YouTube API เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
+    if cur and cur.get('kind') in API_KINDS:
+        raise BadRequest('ปลายทางนี้เป็นแบบสร้างไลฟ์ผ่าน API เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
     if cur and not new_key and server.rstrip('/') != str(cur.get('server') or '').rstrip('/'):
         # ffmpeg sends the key in the clear to whatever host "server" names: keeping the saved key
         # while pointing the destination elsewhere would hand the key to that host
@@ -1432,7 +1436,7 @@ def save_ytapi_dest(stage, did, name, body):
         if did and not rec:
             raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
         if rec and rec.get('kind') != 'ytapi':
-            raise BadRequest('ปลายทางนี้เป็นแบบใส่ Stream key เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
+            raise BadRequest('ปลายทางนี้เป็นอีกชนิดหนึ่ง เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
         if rec and (stage, did) in RESTREAM_RUN:
             raise ClipError('ปลายทางนี้กำลังส่งอยู่ หยุดก่อนแล้วค่อยแก้')
         if not rec:
@@ -1464,10 +1468,17 @@ def delete_restream_dest(stage, did):
             keep = {k: d.get(k) for k in ('id', 'name', 'channel', 'channel_title', 'yt_broadcast', 'yt_pending', 'yt_stream')}
             yt_save_orphans([x for x in yt_load_orphans() if x['id'] != did]
                             + [{**keep, 'stage': stage, 'orphan': True, 'at': time.time()}])
+        fb_left = d.get('kind') == 'fbapi' and d.get('fb_live')
+        if fb_left:
+            keep = {k: d.get(k) for k in ('id', 'name', 'channel', 'channel_title', 'fb_live')}
+            fb_save_orphans([x for x in fb_load_orphans() if x['id'] != did]
+                            + [{**keep, 'stage': stage, 'orphan': True, 'at': time.time()}])
         save_dests(stage, [x for x in dests if x['id'] != did])
         rs_event(stage, d.get('name'), 'ลบปลายทาง')
     if left:
         threading.Thread(target=repair_ytapi, daemon=True, name='ytapi-repair').start()
+    if fb_left:
+        threading.Thread(target=repair_fbapi, daemon=True, name='fbapi-repair').start()
 
 
 def sample_stages():
@@ -1526,8 +1537,9 @@ def restream_input(stage, via='srt'):
 
 
 def yt_placeholder(d):
-    """A ytapi destination's server and key exist only once its broadcast does (in run_push)."""
-    return {'url': '', 'app': '', 'key': '', 'shown': 'YouTube API', 'server': '', 'ident': f'ytapi:{d["id"]}', 'expires': None}
+    """An API destination's server and key exist only once its live does (in run_push)."""
+    return {'url': '', 'app': '', 'key': '', 'shown': 'Facebook API' if d.get('kind') == 'fbapi' else 'YouTube API', 'server': '',
+            'ident': f'{d.get("kind")}:{d["id"]}', 'expires': None}
 
 
 def new_run(stage, d, dest):
@@ -1594,9 +1606,9 @@ def run_push(stage, did):
                 if not d:
                     final = ('stopped', 'ปลายทางนี้ถูกลบไปแล้ว', 'system')
                     return
-                if d.get('kind') == 'ytapi':
-                    dest = run['dest'] = yt_dest(stage, d, run)
-                    secrets.append(dest['key'])
+                if d.get('kind') in API_KINDS:
+                    dest = run['dest'] = (fb_dest if d['kind'] == 'fbapi' else yt_dest)(stage, d, run)
+                    secrets += [dest['key'], dest['key'].split('?')[0]]
                 else:
                     dest = run['dest'] = rtmp_dest(d.get('server'), d.get('key'))
             except YTEnded as e:
@@ -1704,7 +1716,7 @@ def run_push(stage, did):
                     run['via'] = 'rtsp'   # dest_view shows RTSP_NOTE for as long as this holds
                     rs_event(stage, name, RTSP_NOTE)
             if not proven and fails >= 2 and (not input_side or cant_open):
-                hint = ('' if input_side else 'เตรียมไลฟ์บน YouTube ไม่สำเร็จ ' if api_err
+                hint = ('' if input_side else f'เตรียมไลฟ์บน {"Facebook" if run.get("kind") == "fbapi" else "YouTube"} ไม่สำเร็จ ' if api_err
                         else 'ส่งไม่ขึ้นตั้งแต่แรก: ตรวจ Server กับ Stream key และว่าปลายทางเปิดรับไลฟ์แล้ว ')
                 final = ('failed', f'{hint}({err})' if hint else err, 'system')
                 return
@@ -1723,15 +1735,19 @@ def run_push(stage, did):
         proc = run.get('proc')
         if proc and proc.poll() is None:
             proc.kill()
-        if run.get('kind') == 'ytapi':
-            ended = None
+        if run.get('kind') in API_KINDS:
+            ended, site = None, 'Facebook' if run['kind'] == 'fbapi' else 'YouTube'
             try:
                 d = next((x for x in load_dests(stage) if x['id'] == did), None)
-                if d:
-                    ended = yt_end(stage, d)     # this server made the broadcast: it ends it too
+                if d and run['kind'] == 'fbapi':
+                    # this server made the live: it ends it too. Unfed: made by this very run, and not a frame went out
+                    lid = (d.get('fb_live') or {}).get('id')
+                    ended = fb_end(stage, d, unfed=bool(lid) and run.get('made') == lid and run['air'] + run['sent'] == 0)
+                elif d:
+                    ended = yt_end(stage, d)
             except Exception as e:  # noqa: BLE001 - the run must still be cleared and its end written
-                log.exception('restream %s/%s: ending the YouTube broadcast failed', stage, did[:8])
-                ended = f'ยังไม่ได้จบไลฟ์บน YouTube ({type(e).__name__}) ระบบจะลองจบให้อีกทุกนาที'
+                log.exception('restream %s/%s: ending the %s live failed', stage, did[:8], site)
+                ended = f'ยังไม่ได้จบไลฟ์บน {site} ({type(e).__name__}) ระบบจะลองจบให้อีกทุกนาที'
             text = final[1] + (f' · {ended}' if ended else '')
         else:
             text = final[1] + (' · ไลฟ์ที่แพลตฟอร์มยังไม่จบจนกว่าจะกดจบที่นั่น' if final[0] == 'stopped' and final[2] == 'user' else '')
@@ -1746,9 +1762,10 @@ def run_push(stage, did):
                 log.exception('restream %s/%s: could not record that it ended (%s)', stage, did[:8], final[0])
 
 
-def start_restream(stage, ids):
+def start_restream(stage, ids, known=None):
     """[{id, ok, error}] per destination: one bad destination never holds back the others, and a
-    refusal is written on the destination so the next poll still shows it."""
+    refusal is written on the destination so the next poll still shows it. known: the kinds the page that
+    asked knows how to describe (None = the server itself asks, e.g. Relay)."""
     now = time.time()
     if youtube_state(YOUTUBE, stage, now) is not None:
         raise ClipError(f'เวที {stage} ยังมี key ของ YouTube push แบบเก่าค้างอยู่ (ปิดด้วย cloud/set-youtube-key.sh <IP ของ VM> {stage} --off) '
@@ -1769,7 +1786,7 @@ def start_restream(stage, ids):
     out = []
     for did in ids:
         try:
-            out.append({'id': did, 'ok': True, 'note': start_one(stage, did)})
+            out.append({'id': did, 'ok': True, 'note': start_one(stage, did, known)})
         except (ClipError, BadRequest) as e:
             out.append({'id': did, 'ok': False, 'error': str(e)})
             with RESTREAM_LOCK:
@@ -1781,7 +1798,7 @@ def start_restream(stage, ids):
     return out
 
 
-def start_one(stage, did):
+def start_one(stage, did, known=None):
     def running():
         run = RESTREAM_RUN.get((stage, did))
         if run and run['stop'].is_set():
@@ -1793,7 +1810,10 @@ def start_one(stage, did):
             return 'ส่งอยู่แล้ว'
     if not d:
         raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
-    dest = yt_placeholder(d) if d.get('kind') == 'ytapi' else rtmp_dest(d.get('server'), d.get('key'))
+    if known is not None and d.get('kind') == 'fbapi' and 'fbapi' not in known:
+        # a tab left open from before this kind existed would start it without saying what it does (public!)
+        raise ClipError('หน้านี้เปิดค้างจากรุ่นก่อนและไม่รู้จักปลายทางแบบ Facebook API รีเฟรชหน้าแล้วกดใหม่')
+    dest = yt_placeholder(d) if d.get('kind') in API_KINDS else rtmp_dest(d.get('server'), d.get('key'))
     # REPLAY_LOCK inside RESTREAM_LOCK, held to the end: create_replay takes only REPLAY_LOCK for its
     # own admission, so a restream and a replay can never both pass the "key in use" and uplink checks
     with RESTREAM_LOCK, REPLAY_LOCK:
@@ -1807,8 +1827,8 @@ def start_one(stage, did):
                 held[st] = held.get(st, 0) + 1
             who = ' ตอนนี้: ' + ', '.join(f'{st} {n} ช่อง' for st, n in sorted(held.items())) if held else ''
             raise ClipError(f'ส่งพร้อมกันได้ไม่เกิน {RESTREAM_MAX} ช่องรวมทุกเวที เพราะใช้เน็ตขาออกเส้นเดียวกัน{also}{who}')
-        if (stage, did) in YT_ENDING:
-            raise ClipError('กำลังจบไลฟ์ YouTube ครั้งก่อนของช่องนี้ที่ค้างอยู่ รอสักครู่แล้วกดเริ่มส่งใหม่')
+        if (stage, did) in YT_ENDING or (stage, did) in FB_ENDING:
+            raise ClipError('กำลังจบไลฟ์ครั้งก่อนของช่องนี้ที่ค้างอยู่ รอสักครู่แล้วกดเริ่มส่งใหม่')
         if dest_in_use(dest):
             raise ClipError('Server + Stream key นี้กำลังถูกใช้ส่งอยู่ (อีกช่องหนึ่ง หรือ Replay) สองตัวบนคีย์เดียวกันจะเตะกันเอง')
         d = set_dest(stage, did, armed=True, armed_at=time.time(), proven=False, last=None)
@@ -1953,7 +1973,7 @@ def resume_restreams():
                     try:
                         # no lookup here: the network may not be up yet in the first second after a
                         # restart, and run_push checks the name before every connection anyway
-                        dest = (yt_placeholder(d) if d.get('kind') == 'ytapi'
+                        dest = (yt_placeholder(d) if d.get('kind') in API_KINDS
                                 else rtmp_dest(d.get('server'), d.get('key'), resolve=False))
                     except BadRequest as e:
                         text = f'ส่งต่อหลังแอปเริ่มใหม่ไม่ได้: {e}'
@@ -1964,7 +1984,7 @@ def resume_restreams():
                     continue
                 with RESTREAM_LOCK:
                     run = RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest)
-                    run['yt_resumed'] = d.get('kind') == 'ytapi'   # carries on its broadcast, never makes a new one
+                    run['yt_resumed'] = d.get('kind') in API_KINDS   # carries on its live, never makes a new one
                 rs_event(stage, d.get('name'), f'แอปเริ่มใหม่ (หยุดไป {away:.0f} วินาที) ส่งต่อให้เอง')
                 threading.Thread(target=run_push, args=(stage, did), daemon=True,
                                  name=f'restream-{stage}-{did[:8]}').start()
@@ -2535,6 +2555,424 @@ def repair_ytapi():
         YT_REPAIR.release()
 
 
+# ---------- facebook api: a destination that makes its own live on a connected Facebook Page ----------
+# For a Page connected once with a device login (cloud/fb-oauth.py; page.json copied to DATA/facebook-api).
+# A destination of kind "fbapi" has no server or key: when it starts, the server makes a new live video on
+# the Page - UNPUBLISHED (a preview that only the people who manage the Page see) unless told otherwise -
+# pushes to the address that live video gives, and ends it when the push ends. Only a live video this server
+# made and wrote down is ever acted on, and only while the token is still for the Page the destination was
+# made on. A Page has no "private": public needs FACEBOOK_API_PUBLIC=1.
+# Its errors are the YouTube destination's (YTError and its kin, named for the first of their kind), so
+# run_push treats both the same.
+# ponytail: no hunt for a lost insert here, unlike YouTube - a live video that got no stream never shows (it only
+# goes live when data arrives), Facebook removes it by itself, and an unpublished one is not even in the Page's
+# list (measured 4 Dec 2026). Revisit if a stray one ever shows up on the Page.
+
+API_KINDS = ('ytapi', 'fbapi')
+FBAPI = DATA / 'facebook-api'      # page.json {id, name, access_token}, orphans.json
+FB_PUBLIC = os.environ.get('FACEBOOK_API_PUBLIC') == '1'   # without it only an unpublished preview can be made
+FB_BASE = 'https://graph.facebook.com/v27.0'               # test_facebook_api.py points it at a fake
+FB_TIMEOUT = 20
+FB_PAGE = {}                       # {'id', 'name', 'checked', 'error', 'refused', 'mtime'}: the Page of that page.json
+FB_STATUS = {'unpublished': 'UNPUBLISHED', 'public': 'LIVE_NOW'}   # what a destination's "privacy" asks Facebook for
+FB_ALIVE = ('UNPUBLISHED', 'LIVE')                         # not over yet
+FB_OVER = ('LIVE_STOPPED', 'PROCESSING', 'VOD', 'SCHEDULED_EXPIRED', 'SCHEDULED_CANCELED')
+FB_GONE = (100, 33)                # error code/subcode: no such object (or not this token's to see)
+FB_REPAIR = threading.Lock()       # one repair pass at a time
+FB_ENDING = set()                  # (stage, id) a repair is settling right now (RESTREAM_LOCK): no start meanwhile
+
+
+def fb_file():
+    try:
+        return json.loads((FBAPI / 'page.json').read_text())
+    except FileNotFoundError:
+        return None     # a corrupt file raises: loud, never "not connected"
+
+
+def fb_stamp():
+    try:
+        return (FBAPI / 'page.json').stat().st_mtime
+    except OSError:
+        return None
+
+
+def fb_files_safe():
+    try:
+        return bool(fb_file())
+    except (OSError, ValueError):
+        return True     # the file is there but unreadable: that is a problem to show
+
+
+def fb_privacies():
+    return ('unpublished', 'public') if FB_PUBLIC else ('unpublished',)
+
+
+def fb_call(method, path, params=None):
+    """One Graph API call with the Page's token (in a header, never in a URL) -> its JSON. Every failure
+    raises YTError with Facebook's own reason; .fb carries its (code, subcode)."""
+    try:
+        page = fb_file()
+        token = page['access_token'] if page else None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise YTRefused(f'อ่านไฟล์ใน facebook-api ไม่ได้ ({type(e).__name__}) ต้องเชื่อมเพจใหม่หรือก็อปไฟล์ใหม่')
+    if not token:
+        raise YTRefused('ยังไม่ได้เชื่อมเพจ Facebook กับเซิร์ฟเวอร์ (ไม่มีไฟล์ใน facebook-api)')
+    data = urllib.parse.urlencode(params or {})
+    get = method == 'GET'
+    req = urllib.request.Request(f'{FB_BASE}/{path}' + ('?' + data if get and data else ''), method=method,
+                                 data=None if get else data.encode(), headers={'Authorization': 'Bearer ' + token})
+    try:
+        with urllib.request.urlopen(req, timeout=FB_TIMEOUT) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.load(e).get('error') or {}
+        except (OSError, ValueError, http.client.HTTPException, AttributeError):
+            err = {}
+        if err.get('code') == 190:
+            raise YTRefused('สิทธิ์เข้าเพจ Facebook ถูกยกเลิกหรือหมดอายุ ต้องเชื่อมเพจใหม่ (fb-oauth.py start / wait / page บน VM)')
+        sub = f'/{err["error_subcode"]}' if err.get('error_subcode') else ''
+        out = YTError(f'Facebook ตอบ {e.code} (#{err.get("code")}{sub}): {redact(str(err.get("message") or ""), token)[:200]}')
+        # a transient error is not a "no": the request may have been carried out (yt_unsure)
+        out.code = 500 if err.get('is_transient') or err.get('code') in (1, 2) else e.code
+        out.fb = (err.get('code'), err.get('error_subcode'))
+        raise out
+    except urllib.error.URLError as e:
+        raise YTError(f'ติดต่อ Facebook ไม่ได้ ({type(e.reason).__name__})')     # never left this machine
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise YTNoAnswer(f'ไม่ได้คำตอบจาก Facebook ({type(e).__name__})')
+
+
+def fb_check():
+    """Which Page the token is for: at start, and whenever unknown, failing, or the file has changed since."""
+    mtime = fb_stamp()
+    try:
+        me = fb_call('GET', 'me', {'fields': 'id,name'})
+        if not me.get('id'):
+            raise YTRefused('token นี้ไม่ได้เป็นของเพจ Facebook')
+        FB_PAGE.update(id=me['id'], name=me.get('name'), checked=time.time(), error=None, refused=False, mtime=mtime)
+        set_warning('fbapi', None)
+    except (YTError, OSError, ValueError, KeyError, TypeError) as e:
+        why = str(e) if isinstance(e, YTError) else f'อ่านคำตอบหรือไฟล์ของ facebook-api ไม่ได้ ({type(e).__name__})'
+        FB_PAGE.update(id=None, checked=time.time(), error=why, refused=isinstance(e, YTRefused), mtime=mtime)
+        if fb_files_safe():
+            set_warning('fbapi', f'Facebook API: {why}')
+
+
+def fb_page():
+    """The id of the Page the token is for now: asked again whenever unknown, failing, or known only for
+    an earlier page.json."""
+    if not FB_PAGE.get('id') or FB_PAGE.get('error') or FB_PAGE.get('mtime') != fb_stamp():
+        fb_check()
+    if not FB_PAGE.get('id'):
+        raise (YTRefused if FB_PAGE.get('refused') else YTError)(f'ยังไม่รู้ว่า token เป็นของเพจไหน: {FB_PAGE.get("error")}')
+    return FB_PAGE['id']
+
+
+def fb_guard(d):
+    """Every call for a destination goes to the Page it was made on, or not at all: another Page's token
+    cannot see its live videos, and would read "not found" as "over"."""
+    if fb_page() != d.get('channel'):
+        raise YTRefused(f'"{d.get("name")}" ผูกกับเพจ {d.get("channel_title") or d.get("channel")} แต่ตอนนี้ token เป็นของเพจ '
+                        f'{FB_PAGE.get("name")} ต้องเชื่อมเพจเดิมกลับมา (จะส่งเข้าเพจใหม่ ให้เพิ่มปลายทางใหม่)')
+
+
+def fb_startup():
+    if fb_files_safe():
+        fb_check()
+
+
+def fb_state():
+    try:
+        connected = bool(fb_file())
+        error = FB_PAGE.get('error')
+    except (OSError, ValueError) as e:
+        connected, error = False, f'อ่านไฟล์ facebook-api ไม่ได้: {type(e).__name__}'
+    return {'connected': connected, 'channel': FB_PAGE.get('name'), 'channel_id': FB_PAGE.get('id'),
+            'error': error, 'privacies': list(fb_privacies())}
+
+
+def fb_load_orphans():
+    try:
+        return json.loads((FBAPI / 'orphans.json').read_text())
+    except FileNotFoundError:
+        return []
+
+
+def fb_save_orphans(items):
+    FBAPI.mkdir(parents=True, exist_ok=True)
+    tmp = FBAPI / 'orphans.tmp'
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write(json.dumps(items, ensure_ascii=False))
+    tmp.replace(FBAPI / 'orphans.json')
+
+
+def fb_update(stage, d, fn):
+    """Change a destination's record - or, for a deleted one, its orphan entry - under the lock, from what
+    is on disk now. -> the record, or None if it is gone."""
+    with RESTREAM_LOCK:
+        orphan = d.get('orphan')
+        items = fb_load_orphans() if orphan else load_dests(stage)
+        rec = next((x for x in items if x['id'] == d['id']), None)
+        if rec:
+            fn(rec)
+            fb_save_orphans(items) if orphan else save_dests(stage, items)
+        return rec
+
+
+def fb_records():
+    """Everything that may hold a live video of ours: every stage's Facebook destinations, and orphans.json."""
+    recs = list(fb_load_orphans())
+    for f in sorted(RESTREAM.glob('*.json')) if RESTREAM.exists() else []:
+        if NAME_RE.match(f.stem):
+            with RESTREAM_LOCK:
+                recs += [d for d in load_dests(f.stem) if d.get('kind') == 'fbapi']
+    return recs
+
+
+def fb_look(lid, fields):
+    """One live video by id -> its fields, or None when it is gone (deleted on Facebook's side). A status
+    this code does not know is an error, never read as "running" or as "over"."""
+    try:
+        got = fb_call('GET', lid, {'fields': fields})
+    except YTError as e:
+        if getattr(e, 'fb', None) == FB_GONE:
+            return None
+        raise
+    if 'status' in fields.split(',') and got.get('status') not in FB_ALIVE + FB_OVER:
+        raise YTError(f'Facebook บอกสถานะไลฟ์เป็น {got.get("status")!r} ที่ระบบไม่รู้จัก จึงไม่ทำอะไรกับไลฟ์นี้')
+    return got
+
+
+def fb_live(stage, d, must_exist=False):
+    """A live video for this push -> (id, its rtmps address, made just now?): the one already made for it
+    while it is not over, else a new one - unless must_exist (a reconnect, or a resume after a restart): then
+    an ended one ends the push. Written to the destination BEFORE anything is pushed, so a missed end can be found."""
+    privacy = d.get('privacy') or 'unpublished'
+    if privacy not in fb_privacies():
+        raise YTRefused(f'ปลายทางนี้ตั้งเป็น {privacy} แต่เซิร์ฟเวอร์ยอมให้สร้างไลฟ์ได้แค่ ' + ' หรือ '.join(fb_privacies()))
+    fb_guard(d)
+    old = (d.get('fb_live') or {}).get('id')
+    if old:
+        got = fb_look(old, 'status') or {}
+        # (a reconnect keeps a live that someone published from the preview in Live Producer: that was their call)
+        as_asked = (got.get('status') == 'UNPUBLISHED') == (privacy == 'unpublished')
+        url = (d.get('fb_live') or {}).get('url')    # the address it gave when made: asking again may give another
+        if got.get('status') in FB_ALIVE and url and (must_exist or as_asked):
+            set_warning(f'fbend:{old}', None)    # it is carrying the show now: "end it yourself" would cut it
+            return old, url, False
+    if must_exist:
+        raise YTEnded(f'ไลฟ์บน Facebook ที่ช่องนี้ส่งอยู่จบไปแล้วจากฝั่ง Facebook จึงหยุดส่ง (ไม่สร้างไลฟ์ใหม่แทนเอง)'
+                      if old else 'ไม่มีไลฟ์บน Facebook ที่ช่องนี้ส่งอยู่ จึงไม่ส่งต่อ')
+    if old:
+        # a fresh start finds what is left of an earlier one (its end failed, or another setting): ended first
+        fb_end(stage, d)
+        if (fb_update(stage, d, lambda r: None) or {}).get('fb_live'):
+            raise YTRefused('ไลฟ์ก่อนหน้าบน Facebook ยังจบไม่สำเร็จ จึงยังไม่สร้างไลฟ์ใหม่')
+    try:
+        # stop_on_delete_stream off: a drop or a clean close must not end the live - the end is ours (fb_end)
+        made = fb_call('POST', f'{d["channel"]}/live_videos', {'status': FB_STATUS[privacy], 'title': yt_title(stage, d),
+                                                               'stop_on_delete_stream': 'false'})
+    except YTError as e:
+        if yt_unsure(e):
+            # it may have been made, and cannot be looked for (an unpublished live video is not in the Page's
+            # list): said, and left - without a picture it never shows, and Facebook removes it by itself
+            rs_event(stage, d.get('name'), f'สร้างไลฟ์บน Facebook แล้วไม่ได้คำตอบที่ชัดเจน ({e}) จะสร้างใหม่ ตัวที่อาจถูกสร้างไปแล้ว'
+                                           'ไม่มีภาพเข้าจึงไม่ออกอากาศ และ Facebook ลบเองภายหลัง')
+        raise
+    lid = made['id']
+    log.info('fbapi %s/%s: made live video %s', stage, d['id'][:8], lid)
+    try:
+        # (with its address: the file is 0600 and holds stream keys already; the page never gets it)
+        set_dest(stage, d['id'], fb_live={'id': lid, 'at': time.time(), 'url': made.get('secure_stream_url')})
+    except (OSError, ValueError):
+        # unrecorded, nothing could ever end it: take it back now, while its id is in hand
+        try:
+            fb_call('DELETE', lid)
+        except YTError as e2:
+            set_warning(f'fblost:{lid}', f'ไลฟ์ Facebook ที่เพิ่งสร้างให้ "{d.get("name")}" บันทึกไม่ได้และลบไม่ได้ ({e2}) ลบเองใน Meta Business Suite')
+        raise
+    got = fb_look(lid, 'status,permalink_url') or {}
+    url = made.get('secure_stream_url')
+    if privacy == 'unpublished' and got.get('status') != 'UNPUBLISHED':
+        # never push into a live that is not what was asked for: on this Page that is the news
+        fb_end(stage, {**d, 'fb_live': {'id': lid}}, unfed=True)
+        raise YTRefused(f'Facebook สร้างไลฟ์เป็น {got.get("status")} ทั้งที่ขอแบบไม่เผยแพร่ จึงลบทิ้งและไม่ส่ง')
+    if not url:
+        raise YTError('Facebook ไม่ให้ที่อยู่สำหรับส่งภาพของไลฟ์นี้ จะลองใหม่')
+    link = got.get('permalink_url') or ''
+    link = ('https://www.facebook.com' + link) if link.startswith('/') else link if link.startswith('https://') else None
+    fb_update(stage, d, lambda r: r['fb_live'].update(link=link) if (r.get('fb_live') or {}).get('id') == lid else None)
+    rs_event(stage, d.get('name'), f'สร้างไลฟ์บน Facebook ({"ไม่เผยแพร่" if privacy == "unpublished" else "สาธารณะ"})' + (f' {link}' if link else ''))
+    return lid, url, True
+
+
+def fb_end(stage, d, unfed=False):
+    """End the live video this destination made. A preview (UNPUBLISHED) is deleted. A LIVE one is ended and
+    its recording stays on the Page - deleted only when the caller KNOWS no picture ever reached it (unfed:
+    the push that made it, which never got a frame out); every other case may have aired, and a recording is
+    never deleted on a guess. Only ever the id this server wrote down, on the Page the destination was made on.
+    -> text or None."""
+    lid = (d.get('fb_live') or {}).get('id')
+    if not lid:
+        return None
+    try:
+        fb_guard(d)
+        got = fb_look(lid, 'status')        # none: deleted on Facebook's side
+        status = (got or {}).get('status')
+        # (broadcast_start_time cannot tell whether it aired: it is set when the live video is made)
+        if status == 'LIVE' and not unfed:
+            fb_call('POST', lid, {'end_live_video': 'true'})
+            text = 'จบไลฟ์บน Facebook แล้ว (วิดีโอย้อนหลังอยู่บนเพจ)'
+        elif status in FB_ALIVE:
+            fb_call('DELETE', lid)
+            text = 'ไลฟ์บน Facebook ที่ยังไม่เผยแพร่ ลบทิ้งแล้ว' if status == 'UNPUBLISHED' else 'ไลฟ์บน Facebook ที่ยังไม่มีภาพออก ลบทิ้งแล้ว'
+        else:
+            text = None     # already over, or gone
+        fb_update(stage, d, lambda r: r.update(fb_live=None) if (r.get('fb_live') or {}).get('id') == lid else None)
+        set_warning(f'fbend:{lid}', None)
+        if text:
+            rs_event(stage, d.get('name'), text)
+        return text
+    except YTError as e:
+        log.warning('fbapi %s/%s: could not end live video %s: %s', stage, d['id'][:8], lid, e)
+        where = ' (ปลายทางนี้ถูกลบแล้ว ถ้าจบเองแล้ว ผู้ดูแลลบรายการใน facebook-api/orphans.json ได้)' if d.get('orphan') else ''
+        set_warning(f'fbend:{lid}', f'จบไลฟ์ Facebook ของ "{d.get("name")}" ไม่ได้: {e} · กดจบเองใน Meta Business Suite / Live Producer'
+                                     f' ระบบจะลองอีกทุกนาที{where}')
+        return f'จบไลฟ์บน Facebook ไม่ได้ ({e}) กดจบเองใน Meta Business Suite'
+
+
+def fb_dest(stage, d, run):
+    """What run_push pushes to for a Facebook destination: the same live video across reconnects."""
+    lid, url, new = fb_live(stage, d, must_exist=bool(run['yt'] or run.get('yt_resumed')))
+    run['yt'] = lid
+    if new:
+        run['made'] = lid       # this run made it: if it never gets a frame out, there is nothing to keep (fb_end)
+    cut = url.find('/rtmp/') + 6 if '/rtmp/' in url else url.rfind('/') + 1
+    return rtmp_dest(url[:cut], url[cut:])
+
+
+def repair_fbapi():
+    """Settle what the pushes left: a live video written down on a destination that is not pushing (its end
+    was missed), and what deleted destinations left (orphans.json) - and only those."""
+    if not FB_REPAIR.acquire(blocking=False):
+        return
+    try:
+        if fb_files_safe() and (FB_PAGE.get('error') or not FB_PAGE.get('checked') or FB_PAGE.get('mtime') != fb_stamp()):
+            fb_check()      # a check that failed at start (no network yet) must not stay yellow for good
+        for f in sorted(RESTREAM.glob('*.json')) if RESTREAM.exists() else []:
+            stage = f.stem
+            if not NAME_RE.match(stage):
+                continue
+            with RESTREAM_LOCK:
+                left = [d for d in load_dests(stage) if d.get('kind') == 'fbapi' and d.get('fb_live')
+                        and not d.get('armed') and (stage, d['id']) not in RESTREAM_RUN]
+            for d in left:
+                with RESTREAM_LOCK:
+                    if d.get('armed') or (stage, d['id']) in RESTREAM_RUN:
+                        continue
+                    FB_ENDING.add((stage, d['id']))
+                try:
+                    fb_end(stage, d)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    log.exception('fbapi: could not repair %s/%s', stage, d['id'][:8])
+                finally:
+                    with RESTREAM_LOCK:
+                        FB_ENDING.discard((stage, d['id']))
+        for o in fb_load_orphans():
+            try:
+                fb_settle_orphan(o)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                log.exception('fbapi: could not settle what deleted destination %s left', o.get('id', '?')[:8])
+        # a bar about something no longer written down anywhere goes (e.g. an orphan entry an admin removed by hand)
+        with LOCK:
+            keys = [k for k in WARNINGS if k.startswith(('fborphan:', 'fbend:'))]
+        if keys:
+            recs = fb_records()
+            known = ({'fbend:' + r['fb_live']['id'] for r in recs if (r.get('fb_live') or {}).get('id')}
+                     | {'fborphan:' + r['id'] for r in recs if r.get('orphan')})
+            for k in keys:
+                if k not in known:
+                    set_warning(k, None)
+    except (OSError, ValueError):
+        log.exception('fbapi: repair pass failed')
+        set_warning('fbrepair', 'งานเก็บกวาดไลฟ์ Facebook ที่ค้างอ่านไฟล์ไม่ได้ ดู log ของ web')
+    else:
+        set_warning('fbrepair', None)
+    finally:
+        FB_REPAIR.release()
+
+
+def fb_settle_orphan(o):
+    """A deleted destination's leftover: its live video ended. The entry goes once nothing is left."""
+    stage = o.get('stage')
+    with RESTREAM_LOCK:
+        if any(x['id'] == o['id'] for x in load_dests(stage)):
+            # the delete did not go through (its write failed after this entry was made): the destination still
+            # owns the live video, and may be pushing into it - the entry goes, nothing on Facebook is touched
+            fb_save_orphans([x for x in fb_load_orphans() if x['id'] != o['id']])
+            return
+    try:
+        fb_guard(o)
+    except YTRefused as e:
+        # another Page's token, or none: nothing here can be settled, and ending it by hand cannot be seen
+        set_warning(f'fborphan:{o["id"]}', f'ปลายทาง "{o.get("name")}" ที่ลบไปแล้วยังมีไลฟ์ค้างในเพจ {o.get("channel_title") or o.get("channel")} · '
+                                           f'เก็บกวาดให้ไม่ได้ ({e}) · ทางออก: เชื่อมเพจนั้นกลับมา หรือจบ/ลบไลฟ์นั้นเองใน Meta Business Suite '
+                                           'แล้วให้ผู้ดูแลลบรายการนี้ออกจาก facebook-api/orphans.json')
+        return
+    except YTError:
+        return      # the Page cannot be asked right now: the "Facebook API" bar says so; next pass
+    set_warning(f'fborphan:{o["id"]}', None)
+    fb_end(stage, o)
+    with RESTREAM_LOCK:
+        items = fb_load_orphans()
+        rec = next((x for x in items if x['id'] == o['id']), None)
+        if rec and not rec.get('fb_live'):
+            fb_save_orphans([x for x in items if x['id'] != o['id']])
+
+
+def save_fbapi_dest(stage, did, name, body):
+    """A destination that makes its own live video on the connected Page: no server, no key here."""
+    try:
+        connected = bool(fb_file())
+    except (OSError, ValueError) as e:
+        raise ClipError(f'อ่านไฟล์ facebook-api ไม่ได้ ({type(e).__name__})')
+    if not connected:
+        raise BadRequest('ยังไม่ได้เชื่อมเพจ Facebook กับเซิร์ฟเวอร์ ใช้ปลายทางแบบใส่ Stream key แทน')
+    privacy = str(body.get('privacy') or 'unpublished')
+    if privacy not in fb_privacies():
+        raise BadRequest('การมองเห็นต้องเป็น ' + ' หรือ '.join(fb_privacies())
+                         + ('' if FB_PUBLIC else ' (สาธารณะเปิดได้เฉพาะเมื่อผู้ดูแลตั้ง FACEBOOK_API_PUBLIC=1 บนเซิร์ฟเวอร์)'))
+    title = re.sub(r'[<>\x00-\x1f\x7f]', '', str(body.get('title') or '')).strip()[:100]
+    page = None
+    if not did:
+        try:
+            page = (fb_page(), FB_PAGE.get('name'))     # outside the lock: a network call
+        except YTError as e:
+            raise ClipError(f'ถามเพจ Facebook ที่เชื่อมไว้ไม่ได้ จึงยังไม่บันทึก: {e}')
+    with RESTREAM_LOCK:
+        dests = load_dests(stage)
+        rec = next((d for d in dests if d['id'] == did), None) if did else None
+        if did and not rec:
+            raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
+        if rec and rec.get('kind') != 'fbapi':
+            raise BadRequest('ปลายทางนี้เป็นอีกชนิดหนึ่ง เปลี่ยนชนิดไม่ได้ ลบแล้วเพิ่มใหม่')
+        if rec and (stage, did) in RESTREAM_RUN:
+            raise ClipError('ปลายทางนี้กำลังส่งอยู่ หยุดก่อนแล้วค่อยแก้')
+        if not rec:
+            if len(dests) >= RESTREAM_PER_STAGE:
+                raise ClipError(f'เวทีหนึ่งมีปลายทางได้ไม่เกิน {RESTREAM_PER_STAGE} ช่อง ลบอันที่ไม่ใช้ก่อน')
+            # its Page is fixed for good: every later call checks the token is still for it
+            rec = {'id': uuid.uuid4().hex, 'kind': 'fbapi', 'armed': False, 'armed_at': None, 'proven': False, 'last': None,
+                   'channel': page[0], 'channel_title': page[1]}
+            dests.append(rec)
+        rec.update(name=name, privacy=privacy, title=title)
+        save_dests(stage, dests)
+        rs_event(stage, name, f'บันทึกปลายทางแบบสร้างไลฟ์บน Facebook เอง ({privacy})')
+        return dest_view(stage, rec)
+
+
 # ---------- relay: pull someone else's YouTube live into a stage, by hand or on a schedule ----------
 # One ffmpeg, -c copy, publishes the live into the stage RELAY_STAGE over SRT. Everything downstream is
 # what a stage already gets: dvr.sh records it (clips can be cut), Restream pushes it to the platforms.
@@ -2982,7 +3420,7 @@ def save_relay_source(body, now=None):
     with RESTREAM_LOCK:
         dests = {d['id']: d for d in load_dests(RELAY_STAGE)}
     for i in out:
-        if i not in dests or not (dests[i].get('key') or dests[i].get('kind') == 'ytapi'):
+        if i not in dests or not (dests[i].get('key') or dests[i].get('kind') in API_KINDS):
             raise BadRequest(f'ปลายทางที่เลือกให้ส่งออกเองไม่มีแล้ว หรือยังไม่มี Stream key (เวที {RELAY_STAGE}) เลือกใหม่')
     if out and at:
         # a round that starts by itself and goes out by itself, with nobody watching: the narrow case
@@ -3492,7 +3930,7 @@ def relay_finish(run, final, cut):
                 mine.get(i, {}).get('by') == 'user' and (mine[i].get('at') or 0) >= run['fired_at'])]
         try:
             with RESTREAM_LOCK:
-                api = {d['id'] for d in load_dests(RELAY_STAGE) if d.get('kind') == 'ytapi'}
+                api = {d['id'] for d in load_dests(RELAY_STAGE) if d.get('kind') in API_KINDS}
         except (OSError, ValueError):
             api = set()     # the old wording; the end itself must not depend on this read
         # a YouTube API destination's live was ended by its own push; only key destinations stay open
@@ -3807,6 +4245,7 @@ def janitor_once(now=None):
     repair_relays()
     # network calls: in a thread of their own, never inside the janitor's pass
     threading.Thread(target=repair_ytapi, daemon=True, name='ytapi-repair').start()
+    threading.Thread(target=repair_fbapi, daemon=True, name='fbapi-repair').start()
 
     # disk guard: the volume shares a host with other services; never let it fill up
     free_gb = shutil.disk_usage(DATA).free / 1e9
@@ -4031,7 +4470,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(ids, list) or not 0 < len(ids) <= 8 or not all(
                     isinstance(i, str) and CLIP_ID_RE.match(i) for i in ids):
                 raise BadRequest('ids ต้องเป็นรายการรหัสปลายทาง')
-            return {'results': (start_restream if rest == ['start'] else stop_restream)(stage, ids)}
+            if rest == ['stop']:
+                return {'results': stop_restream(stage, ids)}
+            kinds = body.get('kinds')
+            return {'results': start_restream(stage, ids, [k for k in kinds if isinstance(k, str)] if isinstance(kinds, list) else [])}
         if rest == ['dest']:
             if body.get('id') is not None and not (isinstance(body['id'], str) and CLIP_ID_RE.match(body['id'])):
                 raise BadRequest('รหัสปลายทางไม่ถูกต้อง')
@@ -4102,6 +4544,7 @@ def main():
     threading.Thread(target=relay_loop, daemon=True).start()
     threading.Thread(target=relay_tools, daemon=True).start()
     threading.Thread(target=yt_startup, daemon=True, name='ytapi-check').start()
+    threading.Thread(target=fb_startup, daemon=True, name='fbapi-check').start()
     port = int(os.environ.get('PORT', '8080'))
     log.info('live-clip on :%d, storage=%s', port, 'wasabi' if S3_ON else 'local only')
     ThreadingHTTPServer(('0.0.0.0', port), Handler).serve_forever()
