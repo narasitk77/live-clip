@@ -2595,6 +2595,22 @@ FB_OVER = ('LIVE_STOPPED', 'PROCESSING', 'VOD', 'SCHEDULED_EXPIRED', 'SCHEDULED_
 FB_GONE = (100, 33)                # error code/subcode: no such object (or not this token's to see)
 FB_REPAIR = threading.Lock()       # one repair pass at a time
 FB_ENDING = set()                  # (stage, id) a repair is settling right now (RESTREAM_LOCK): no start meanwhile
+FB_PREVIEW = {}                    # live video id -> (preview address Facebook gave or None, when asked, why not) (LOCK)
+FB_PREVIEW_EVERY = 5               # seconds before Graph is asked about one live video's preview again, however many ask
+FB_PREVIEW_OK = re.compile(r'https://[A-Za-z0-9.-]+\.fbcdn\.net/')    # a preview is read from Facebook's CDN, nowhere else
+FB_PREVIEW_NAME = re.compile(r'(?!\.+$)[A-Za-z0-9._-]{1,200}$')       # one path component, never "." or ".."
+FB_PREVIEW_QUERY = re.compile(r'[A-Za-z0-9._~%&=+:,;@!*()-]{0,2000}$')
+FB_PREVIEW_MAX = 32 * 1024 * 1024  # bytes of one answer passed on (a segment is a few hundred kB)
+FB_PREVIEW_TYPES = ('application/dash+xml', 'video/mp4', 'audio/mp4', 'application/mp4')   # passed on as they are; anything else as bytes
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A preview is read from the address that was checked, never from wherever that address points on to."""
+    def redirect_request(self, *a, **k):
+        return None
+
+
+FB_PREVIEW_OPEN = urllib.request.build_opener(NoRedirect)
 
 
 def fb_file():
@@ -2819,7 +2835,9 @@ def fb_live(stage, d, must_exist=False):
     link = got.get('permalink_url') or ''
     link = ('https://www.facebook.com' + link) if link.startswith('/') else link if link.startswith('https://') else None
     fb_update(stage, d, lambda r: r['fb_live'].update(link=link) if (r.get('fb_live') or {}).get('id') == lid else None)
-    rs_event(stage, d.get('name'), f'สร้างไลฟ์บน Facebook ({"ไม่เผยแพร่" if privacy == "unpublished" else "สาธารณะ"})' + (f' {link}' if link else ''))
+    # (an unpublished live cannot be opened on Facebook by anyone, its link included: the row has a preview instead)
+    rs_event(stage, d.get('name'), 'สร้างไลฟ์บน Facebook (ไม่เผยแพร่: ไม่ขึ้นบนเพจ ดูได้จากปุ่มพรีวิวในแถว)' if privacy == 'unpublished'
+             else 'สร้างไลฟ์บน Facebook (สาธารณะ)' + (f' {link}' if link else ''))
     return lid, url, True
 
 
@@ -2963,6 +2981,94 @@ def fb_settle_orphan(o):
         rec = next((x for x in items if x['id'] == o['id']), None)
         if rec and not rec.get('fb_live'):
             fb_save_orphans([x for x in items if x['id'] != o['id']])
+
+
+def fb_preview_remember(lid, url, at, why=None):
+    with LOCK:
+        FB_PREVIEW.pop(lid, None)        # (to the end: the oldest go first)
+        FB_PREVIEW[lid] = (url, at, why)
+        while len(FB_PREVIEW) > 16:      # (old lives: their addresses are of no use any more)
+            FB_PREVIEW.pop(next(iter(FB_PREVIEW)))
+
+
+def fb_preview_address(lid, fresh=False):
+    """The preview address of a live video. Asked once per live video (Facebook gives the same one again), and
+    again when its CDN refuses it (fresh) - but Graph is asked about one live video at most once per
+    FB_PREVIEW_EVERY, however many requests come, and a failed answer stands for as long: a preview is read
+    without the PIN, and every question is a Graph call with the Page's token."""
+    now = time.time()
+    with LOCK:
+        url, at, why = FB_PREVIEW.get(lid) or (None, 0, None)
+        if url and not fresh:
+            return url
+        if 0 <= now - at < FB_PREVIEW_EVERY:
+            if url:
+                return url      # asked a moment ago: that answer is the one there is
+            raise BadRequest(why or 'เพิ่งถาม Facebook เรื่องพรีวิวของไลฟ์นี้ไปเมื่อครู่ ลองใหม่ในไม่กี่วินาที')
+        FB_PREVIEW[lid] = (url, now, None)    # (before the call: requests that come together make one question)
+    try:
+        got = fb_look(lid, 'status,dash_preview_url')
+        if got is None:
+            raise BadRequest('Facebook ตอบว่าไม่พบไลฟ์นี้แล้ว จึงไม่มีพรีวิว')
+        url = got.get('dash_preview_url')
+        if not url:
+            raise BadRequest(f'Facebook ไม่ให้ที่อยู่พรีวิวของไลฟ์นี้ (สถานะ {got.get("status")})')
+        if not FB_PREVIEW_OK.match(url):
+            raise BadRequest('ที่อยู่พรีวิวที่ Facebook ให้มาไม่ได้อยู่บน fbcdn.net ระบบจึงไม่เปิด แจ้งผู้ดูแล')
+    except (BadRequest, YTError) as e:
+        fb_preview_remember(lid, None, now, str(e))
+        raise
+    fb_preview_remember(lid, url, now)
+    return url
+
+
+def fb_preview(stage, did, sub, name, query=''):
+    """Facebook's own preview of the live video a destination carries, passed through for the page's player.
+    The server has to be in the middle: an unpublished live cannot be opened on Facebook at all, and a browser
+    may read its preview address only from facebook.com (CORS). 'live/manifest.mpd' is the manifest; anything
+    else is a segment the manifest names relative to itself ('../<sub>/<name>?<query>'). Only ever under the
+    address Facebook gave for the live video THIS destination wrote down - a request cannot name a host or
+    climb out of it. Reads only: nothing on the Page changes. -> (status, content type, body)"""
+    if not (FB_PREVIEW_NAME.match(sub) and FB_PREVIEW_NAME.match(name) and FB_PREVIEW_QUERY.match(query or '')):
+        raise BadRequest('ที่อยู่พรีวิวไม่ถูกต้อง')
+    restream_file(stage)    # refuses an odd stage name
+    try:
+        with RESTREAM_LOCK:
+            d = next((x for x in load_dests(stage) if x['id'] == did), None)
+        lid = (d.get('fb_live') or {}).get('id') if d and d.get('kind') == 'fbapi' else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        # (a damaged file is said, as restream_state says it: never a dropped connection, never "no live")
+        raise BadRequest(f'อ่านรายการปลายทาง Restream ของเวที {stage} ไม่ได้ ({type(e).__name__}) จึงเปิดพรีวิวไม่ได้ แจ้งผู้ดูแล')
+    if not lid:
+        raise BadRequest('ปลายทางนี้ไม่มีไลฟ์บน Facebook ที่ระบบสร้างไว้ตอนนี้ จึงไม่มีพรีวิว')
+    if FB_PAGE.get('error') and 0 <= time.time() - (FB_PAGE.get('checked') or 0) < FB_PREVIEW_EVERY:
+        raise BadRequest(f'Facebook API: {FB_PAGE["error"]}')     # (asked a moment ago: not again for every segment)
+    fb_guard(d)     # (every time, not only when the address is asked for: nothing is done for another Page's destination)
+    manifest = (sub, name) == ('live', 'manifest.mpd')
+    for fresh in (False, True):
+        url = fb_preview_address(lid, fresh)
+        target = url if manifest else urllib.parse.urljoin(url, f'../{sub}/{name}' + (f'?{query}' if query else ''))
+        if not FB_PREVIEW_OK.match(target):
+            raise BadRequest('ที่อยู่พรีวิวไม่ถูกต้อง')
+        try:
+            with FB_PREVIEW_OPEN.open(urllib.request.Request(target, headers={'User-Agent': 'live-clip'}), timeout=FB_TIMEOUT) as r:
+                body = r.read(FB_PREVIEW_MAX + 1)
+                if len(body) > FB_PREVIEW_MAX:
+                    raise BadRequest('Facebook ส่งพรีวิวกลับมาใหญ่ผิดปกติ ระบบจึงไม่ส่งต่อ')
+                if r.length:    # (read(n) does not say so itself: the CDN closed before the length it announced)
+                    raise http.client.IncompleteRead(body, r.length)
+                # (this goes out under this site's own name: never as a page or a script, whatever the CDN calls it)
+                ctype = (r.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                return r.status, ctype if ctype in FB_PREVIEW_TYPES else 'application/octet-stream', body
+        except urllib.error.HTTPError as e:
+            if not manifest:
+                return e.code, 'text/plain; charset=utf-8', b''     # the player asks again by itself
+            if not fresh:
+                continue    # the address may have gone stale (or the app restarted): asked for again, once
+            raise BadRequest('Facebook ยังไม่พร้อมให้พรีวิวของไลฟ์นี้ (เพิ่งเริ่ม หรือยังไม่มีภาพเข้า) รอสักครู่' if e.code == 410
+                             else f'Facebook ไม่ให้อ่านพรีวิวของไลฟ์นี้ (ตอบ {e.code})')
+        except (OSError, http.client.HTTPException) as e:
+            raise BadRequest(f'ดึงพรีวิวจาก Facebook ไม่ได้ ({type(e).__name__})')
 
 
 def save_fbapi_dest(stage, did, name, body):
@@ -4342,9 +4448,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code='-', size='-'):
         # the UI polls every few seconds; only log what someone would act on
-        polling = self.path.startswith('/hls/') or self.path in ('/api/state', '/api/clips', '/healthz')
-        if polling and str(code)[:1] in '23':
+        polling = self.path.startswith(('/hls/', '/fbpreview/')) or self.path in ('/api/state', '/api/clips', '/healthz')
+        if polling and str(code)[:1] in ('2' if self.path.startswith('/fbpreview/') else '23'):
             return
+        if self.path.startswith('/fbpreview/'):     # (never its query: that is Facebook's, signatures included)
+            return log.info('%s fbpreview %s -> %s', self.address_string(), self.path.split('?')[0], code)
         super().log_request(code, size)
 
     def authorized(self):
@@ -4395,6 +4503,12 @@ class Handler(BaseHTTPRequestHandler):
             parts = path.strip('/').split('/')
             if len(parts) == 4 and parts[0] == 'hls':
                 return self.serve_hls(*parts[1:])
+            if len(parts) == 5 and parts[0] == 'fbpreview' and CLIP_ID_RE.match(parts[2]):
+                try:
+                    code, ctype, body = fb_preview(parts[1], parts[2], parts[3], parts[4], urlparse(self.path).query)
+                except YTError as e:
+                    return self.json({'error': str(e)}, 502)
+                return self.send(code, body, ctype, {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
             if len(parts) == 3 and parts[0] == 'clips' and parts[2] == 'download':
                 return self.download(parts[1])
             self.send(404, 'not found')

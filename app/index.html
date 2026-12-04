@@ -53,7 +53,7 @@
   kbd { border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font-size:12px }
   #playerMsg { color:#ff9c9c }
   .ry { border-top:1px solid var(--line); padding:8px 0 } .ry .row { margin:4px 0 }
-  .row[hidden] { display:none }   /* .row is display:flex, which beats the hidden attribute */
+  .row[hidden], video[hidden] { display:none }   /* .row is display:flex and video display:block: both beat the hidden attribute */
   #rmStop { flex:1; background:var(--live); border-color:var(--live); color:#fff; font-weight:600 }
   /* ?remote: the phone view. Only the remote bar, Relay and Restream; 16px inputs so iOS does not zoom on focus */
   body.remote main { display:block; min-height:0 } body.remote aside, body.remote header .chip:not(#rsChip) { display:none }
@@ -220,6 +220,12 @@
           <thead><tr><th>ช่อง</th><th>ปลายทาง</th><th>สถานะ</th><th></th></tr></thead>
           <tbody id="rsRows"></tbody>
         </table></div>
+        <div id="pvBox" hidden class="card" style="background:var(--bg)">
+          <div class="row"><b id="pvTitle"></b> <button id="pvX">ปิดพรีวิว</button></div>
+          <video id="pvVideo" controls playsinline style="width:100%;max-width:640px;background:#000"></video>
+          <div id="pvMsg" class="err"></div>
+          <div class="dim">ภาพและเสียงที่ Facebook รับได้และแปลงแล้ว (ไม่ใช่ภาพที่ส่งออกจากเวทีโดยตรง) จึงช้ากว่าจริง · เล่นผ่านเซิร์ฟเวอร์นี้ที่ความละเอียดไม่เกิน 480p</div>
+        </div>
         <div id="rsMsg" class="err"></div>
         <div class="row"><button id="rsAdd">+ เพิ่มปลายทาง</button></div>
         <div id="rsForm" hidden class="card" style="background:var(--bg)">
@@ -671,7 +677,7 @@ const RS_PLATFORM = [
 ];
 const rsPlatform = (server) => (RS_PLATFORM.find(([re]) => re.test(server || '')) || [])[1] || '';
 const RS_PRIVACY = { private: 'Private (เฉพาะคนที่ได้รับเชิญ)', unlisted: 'Unlisted (คนมีลิงก์ดูได้)', public: 'Public (ทุกคนเห็น แจ้งผู้ติดตาม)',
-  unpublished: 'ไม่เผยแพร่ (พรีวิว เห็นเฉพาะคนดูแลเพจ)' };
+  unpublished: 'ไม่เผยแพร่ (ไม่ขึ้นบนเพจ ดูได้จากปุ่มพรีวิวในแถว)' };
 // the two kinds of destination that make their own live through an API: what each is called, and what it says
 const RS_API = {
   ytapi: { site: 'YouTube', where: 'ช่อง', state: 'youtube_api', preset: 'API|', opt: 'rsApiOpt', first: 'private', name: 'YouTube ช่องหลัก (API)',
@@ -679,7 +685,7 @@ const RS_API = {
       + '(ถ้ามีคนกดจบใน YouTube Studio ระบบจะหยุดส่ง ไม่สร้างไลฟ์ใหม่แทน) · ไม่ต้องใช้ Stream key และไม่แตะไลฟ์อื่นของช่อง',
     del: 'stream key ที่ระบบสร้างไว้ในช่อง YouTube จะถูกลบด้วย (ไลฟ์ที่จบแล้วยังอยู่ในช่อง)' },
   fbapi: { site: 'Facebook', where: 'เพจ', state: 'facebook_api', preset: 'FBAPI|', opt: 'rsFbOpt', first: 'unpublished', name: 'Facebook เพจหลัก (API)',
-    note: 'เซิร์ฟเวอร์สร้างไลฟ์ใหม่บนเพจให้ทุกครั้งที่กดเริ่มส่ง และจบให้เองเมื่อหยุดส่ง · "ไม่เผยแพร่" = พรีวิวที่เห็นเฉพาะคนดูแลเพจ หยุดส่งแล้วถูกลบทิ้ง '
+    note: 'เซิร์ฟเวอร์สร้างไลฟ์ใหม่บนเพจให้ทุกครั้งที่กดเริ่มส่ง และจบให้เองเมื่อหยุดส่ง · "ไม่เผยแพร่" = ไม่ขึ้นบนเพจและเปิดบน Facebook ไม่ได้ (คนดูแลเพจก็ไม่เห็น) ดูได้จากปุ่ม "ดูพรีวิวจาก Facebook" ในแถว หยุดส่งแล้วถูกลบทิ้ง '
       + '· "Public" = ออกสาธารณะทันทีที่ภาพเข้า หยุดส่งแล้ววิดีโอย้อนหลังอยู่บนเพจ (เปิดได้เมื่อผู้ดูแลตั้ง FACEBOOK_API_PUBLIC=1) '
       + '· ถ้ามีคนกดจบจากฝั่ง Facebook ระบบจะหยุดส่ง ไม่สร้างไลฟ์ใหม่แทน · ไม่ต้องใช้ Stream key และไม่แตะไลฟ์อื่นของเพจ',
     del: 'ไลฟ์ที่จบแล้วยังอยู่บนเพจ' },
@@ -687,6 +693,7 @@ const RS_API = {
 const rsApiState = (kind) => (state && state.restream && state.restream[RS_API[kind].state]) || {};
 const rsDay = (ms) => `${fmtD.format(ms)} ${hm(ms)}`;
 let rsEdit = null;    // id being edited, '' for a new one, null = form closed
+let pv = null;        // the Facebook preview that is open: { id, stage, live, player }
 let rsPinMem = null;  // the PIN lives in this page only: a closed or restored tab asks again
 const rsExtra = new Set();   // stages typed in by hand, to prepare destinations before their first signal
 let rsChosen = false;        // the stage in the picker was picked by a person, not left there by the list
@@ -734,8 +741,10 @@ function renderRestream() {
     : src && src.receiving ? `<span style="color:var(--ok)">เวทีมีสัญญาณ${src.kbps ? ' ' + (src.kbps / 1000).toFixed(1) + ' Mbps' : ''}</span>`
     : src && src.receiving === null ? '<span style="color:var(--warn)">ติดต่อ MediaMTX ไม่ได้ ไม่รู้ว่าเวทีมีสัญญาณไหม</span>'
     : '<span style="color:var(--live)">เวทีไม่มีสัญญาณ เริ่มส่งไม่ได้</span>';
+  pvCheck();
   $('rsNotes').textContent = [
     cur && stage && cur.stream !== stage ? `ระวัง: ภาพที่เปิดดูอยู่คือเวที ${cur.stream} แต่การ์ดนี้ตั้งเป็นเวที ${stage}` : '',
+    pv && pv.stage !== stage ? `ระวัง: พรีวิวจาก Facebook ที่เปิดอยู่ด้านล่างเป็นของเวที ${pv.stage} ไม่ใช่เวที ${stage}` : '',
     st.hook ? `เวที ${stage} ยังมี YouTube push แบบเก่าเปิดค้างอยู่ (นอกการ์ดนี้) ต้องปิดก่อนจึงเริ่มส่งได้: cloud/set-youtube-key.sh <IP ของ VM> ${stage} --off` : '',
     st.error ? `${st.error} · แถวที่เห็นคือช่องที่ยังส่งอยู่เท่านั้น แจ้งผู้ดูแล` : '',
   ].filter(Boolean).join('\n');
@@ -752,11 +761,14 @@ function renderRestream() {
       d.air ? 'ส่งออกไปแล้วรวม ' + dur(d.air) : '', d.retries ? `หลุด ${d.retries} ครั้ง` : '',
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
     return `<tr><td>${esc(d.name)}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
-      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${d.broadcast && /^https:\/\//.test(d.link || '')
+      <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${
+        d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished')
         ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
-        : d.broadcast ? '<br><span class="dim">มีไลฟ์ที่ระบบสร้างไว้</span>' : ''}</td>
+        : d.broadcast && d.kind !== 'fbapi' ? '<br><span class="dim">มีไลฟ์ที่ระบบสร้างไว้</span>' : ''}</td>
       <td class="${cls}">${system ? 'ระบบหยุดส่งเอง' : RS[d.status] || esc(d.status)}${info ? `<br><small class="dim">${info}</small>` : ''}
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
+        ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
+          ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
         ${d.text ? `<div class="${cls === 'st-failed' || d.status === 'retrying' ? 'err' : 'dim'}">${esc(d.text)}</div>` : ''}</td>
       <td style="white-space:nowrap">${run ? `<button data-rs="stop" data-id="${esc(d.id)}" ${d.status === 'stopping' ? 'disabled' : ''}>หยุด</button>`
@@ -795,7 +807,7 @@ function rsShowResults(res, verb) {
 function rsConfirmStart(list) {
   const stage = rsStage(), src = state.streams.find((x) => x.name === stage) || {};
   const notes = [...new Set(list.map((d) => !RS_API[d.kind] ? rsPlatform(d.server)
-    : d.privacy === 'unpublished' ? `"${d.name}": จะสร้างไลฟ์แบบไม่เผยแพร่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} (พรีวิว เห็นเฉพาะคนดูแล${RS_API[d.kind].where})`
+    : d.privacy === 'unpublished' ? `"${d.name}": จะสร้างไลฟ์แบบไม่เผยแพร่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} (ไม่ขึ้นบน${RS_API[d.kind].where} ดูได้จากปุ่มพรีวิวในแถว)`
     : `"${d.name}": จะสร้างไลฟ์ใหม่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} แบบ ${(d.privacy || RS_API[d.kind].first).toUpperCase()} และขึ้นอากาศทันทีที่ภาพเข้า`).filter(Boolean))];
   const stale = list.filter((d) => d.key_expires && d.key_expires < state.now).map((d) => `ระวัง: key ของ "${d.name}" ระบุหมดอายุไปแล้ว`);
   return confirm([`ส่งเวที ${stage.toUpperCase()}${src.kbps ? ` (รับอยู่ ${(src.kbps / 1000).toFixed(1)} Mbps)` : ''} ออกไปยัง:`,
@@ -805,6 +817,7 @@ async function rsAction(what, id) {
   const d = rsDests().find((x) => x.id === id), msg = $('rsMsg');
   if (!d) return;
   msg.textContent = '';
+  if (what === 'preview') { if (pv && pv.id === id) pvClose(); else pvOpen(d); renderRestream(); return; }
   try {
     if (what === 'start') {
       if (!rsConfirmStart([d])) return;
@@ -822,6 +835,78 @@ async function rsAction(what, id) {
     }
     await loadState();
   } catch (e) { msg.textContent = e.message; }
+}
+// Facebook's own preview of a live this server made. An unpublished live cannot be opened on Facebook by anyone, and its
+// preview address may be read by a browser only from facebook.com, so it is played here through this server (/fbpreview).
+// The player is loaded on the first click only; the version in the URL and the integrity hash change together.
+const DASH = { src: 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.mediaplayer.min.js', integrity: 'sha256-Zt/2+D7B4iQY8/oXorK5sht7P/wpD9F6amWVZ4w17Zs=' };
+function dashLib() {
+  if (window.dashjs) return Promise.resolve();
+  return dashLib.p || (dashLib.p = new Promise((ok, no) => {
+    const el = document.createElement('script');
+    el.src = DASH.src; el.integrity = DASH.integrity; el.crossOrigin = 'anonymous';
+    el.onload = ok;
+    el.onerror = () => { dashLib.p = null; el.remove(); no(new Error('โหลดตัวเล่นพรีวิว (dash.js) ไม่ได้: CDN ถูกบล็อก หรือไฟล์ไม่ตรงกับ integrity ที่ระบุ แจ้งผู้ดูแล')); };
+    document.head.appendChild(el);
+  }));
+}
+function pvClose(text) {
+  if (pv && pv.player) { try { pv.player.reset(); } catch (e) { /* already gone */ } }
+  pv = null;
+  $('pvBox').hidden = !text;    // a reason stays on screen until the next preview or "close"
+  $('pvVideo').hidden = true;
+  $('pvMsg').textContent = text || '';
+}
+async function pvOpen(d) {
+  pvClose();
+  const mine = pv = { id: d.id, stage: rsStage(), live: d.broadcast, player: null };
+  const url = `${ORIGIN}/fbpreview/${encodeURIComponent(mine.stage)}/${d.id}/live/manifest.mpd`, msg = $('pvMsg');
+  $('pvBox').hidden = false; $('pvVideo').hidden = false;
+  $('pvTitle').textContent = `พรีวิวจาก Facebook: "${d.name}" ของเวที ${mine.stage} · ${d.privacy === 'unpublished' ? 'ตั้งเป็นไม่เผยแพร่ (ไม่ขึ้นบนเพจ)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
+  msg.textContent = 'กำลังเปิดพรีวิว…';
+  try {
+    await dashLib();
+    // asked for here first: the player can only say "the manifest failed", the server says why. Facebook has no
+    // preview for the first half minute of a live, so this waits for it (a minute at most) instead of giving up.
+    for (let i = 1; ; i++) {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (pv !== mine) return;
+      if (r.ok) break;
+      const why = (await r.json().catch(() => ({}))).error || `เซิร์ฟเวอร์ตอบ ${r.status}`;
+      if (pv !== mine) return;
+      if (i >= 12) throw new Error(why);
+      msg.textContent = `${why} · ลองใหม่เองทุก 5 วินาที (${i}/12)`;
+      await new Promise((ok) => setTimeout(ok, 5000));
+      if (pv !== mine) return;
+    }
+    const p = mine.player = dashjs.MediaPlayer().create(), E = dashjs.MediaPlayer.events;
+    // 480p is enough to check picture and sound, and every byte of it passes through this server (so no caption track either)
+    p.updateSettings({ streaming: { abr: { maxBitrate: { video: 800 } }, text: { defaultEnabled: false } } });
+    // (never dash.js's own text as it is: for a failed download that is the request address, Facebook's signed query included)
+    p.on(E.ERROR, (e) => {
+      if (pv !== mine) return;
+      const err = e.error || {};
+      const why = [10, 11, 25, 26, 27, 28].includes(err.code) ? 'โหลดพรีวิวผ่านเซิร์ฟเวอร์นี้ไม่ได้ (เน็ตหลุด เซิร์ฟเวอร์เพิ่งเริ่มใหม่ หรือ Facebook ไม่มีไฟล์นี้แล้ว)'
+        : String(err.message || '').replace(/https?:\/\/\S*/g, '<ที่อยู่>').replace(/\?\S*/g, '') || 'ไม่ทราบสาเหตุ';
+      msg.textContent = `พรีวิวเล่นไม่ได้: ${why}${err.code ? ` (dash.js ${err.code})` : ''} · ปิดแล้วเปิดใหม่ได้`;
+    });
+    p.on(E.PLAYBACK_NOT_ALLOWED, () => {
+      if (pv !== mine) return;
+      // refused with the sound already off (Safari set to "Never Auto-Play", an iPhone in Low Power Mode): asking again is refused again, without end
+      if ($('pvVideo').muted) { msg.textContent = 'เบราว์เซอร์ไม่ให้เล่นเอง: กดปุ่มเล่นที่วิดีโอ (เสียงปิดอยู่ กดปุ่มลำโพงเพื่อฟังเสียง)'; return; }
+      $('pvVideo').muted = true; p.play(); msg.textContent = 'เบราว์เซอร์ไม่ให้เปิดเสียงเอง: กดปุ่มลำโพงที่วิดีโอเพื่อฟังเสียง';
+    });
+    // (the opening/retry text goes once it plays; the element is shared, so it may still be muted from an earlier preview)
+    p.on(E.PLAYBACK_PLAYING, () => { if (pv === mine) msg.textContent = $('pvVideo').muted ? 'เสียงปิดอยู่: กดปุ่มลำโพงที่วิดีโอเพื่อฟังเสียง' : ''; });
+    p.initialize($('pvVideo'), url, true);
+  } catch (e) { if (pv === mine) msg.textContent = `เปิดพรีวิวไม่ได้: ${e.message}`; }
+}
+// the live being previewed is over (stopped, ended, or another one was made in its place): the preview goes with it
+function pvCheck() {
+  if (!pv || !state || !state.restream) return;
+  const st = state.restream.stages[pv.stage], d = st && (st.dests || []).find((x) => x.id === pv.id);
+  if (stateStale || (st && st.error)) return;    // the list could not be read (the notes say so): that is not an ending
+  if (!d || d.broadcast !== pv.live) pvClose('ไลฟ์ที่กำลังดูพรีวิวจบแล้ว จึงปิดพรีวิว');
 }
 function rsEndLine(dests) {
   // a key destination's live stays open on the platform; an API one is ended by the server
@@ -887,6 +972,7 @@ $('rsPreset').onchange = rsPresetChanged;
 $('rsServer').oninput = () => { $('rsPresetNote').textContent = rsPlatform($('rsServer').value); };
 $('rsStage').onchange = () => { rsChosen = true; $('rsForm').hidden = true; rsEdit = null; $('rsMsg').textContent = ''; renderRestream(); };
 $('rsAdd').onclick = () => rsOpenForm(null);
+$('pvX').onclick = () => { pvClose(); renderRestream(); };
 $('rsNewStage').onclick = () => {
   const name = (prompt('ชื่อเวที ต้องตรงกับชื่อที่เครื่องส่งใช้ (ตัวเล็ก a-z ตัวเลข - _) เช่น main หรือ xstage') || '').trim();
   if (!name) return;
