@@ -619,7 +619,12 @@ def main():
     finally:
         app.time = keep_time
         app.set_dest(STAGE, did, title=keep_title)
-    # one deleted in Studio is noticed when the set is saved, and made again
+    # one deleted in Studio is noticed when the set is saved, and made again (the destination's title came back
+    # above: synced first, so nothing but the save's own check can notice the entry is gone)
+    app.show_sync(sy)
+    n0 = puts()
+    app.show_sync(sy)
+    assert puts() == n0, 'in step: a sync writes nothing'
     evy = sets()[sy]['events'][did]['id']
     BROADCASTS.pop(evy)
     v = app.save_show(STAGE, {'id': sy, 'name': 'ไม่มีชื่อ', 'dests': [did], 'ahead': True, 'start': bkk(sets()[sy]['start_at'])})
@@ -695,6 +700,9 @@ def main():
     until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
     bt = rec(did)['yt_broadcast']['id']
     until(lambda: THUMBS.get(bt) == PNG, what='the thumbnail on the broadcast made at backstage')
+    # ... and one set while the set is in backstage goes on that broadcast at once
+    app.show_thumb(STAGE, sy, {'did': did, 'data': base64.b64encode(PNG + b'2').decode()})
+    until(lambda: THUMBS.get(bt) == PNG + b'2', what='the thumbnail set in backstage, on the broadcast')
     app.show_stop(STAGE, sy)
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
     app.delete_show(STAGE, sy)
