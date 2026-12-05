@@ -218,6 +218,10 @@ def main():
     assert app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า 2', 'dests': [yt, fb], 'title': 'ไลฟ์ ข่าว เช้า',
                                  'caption': 'บรรทัดแรก\nบรรทัด สอง', 'end': bkk(time.time() + 3600)})['end_at']
     assert 'หยุดทั้งชุดก่อน' in refused(lambda: app.delete_show(STAGE, sid), ClipError)
+    # in backstage the start time decides "Go Live by itself": a new one is refused, never dropped quietly
+    assert 'แก้ได้แค่' in (refused(lambda: app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า 2', 'dests': [yt, fb], 'title': 'ไลฟ์ ข่าว เช้า',
+                                                                'caption': 'บรรทัดแรก\nบรรทัด สอง', 'start': bkk(time.time() + 3600), 'golive': 'auto'}), BadRequest) or '')
+    assert show(sid)['golive'] == 'manual' and show(sid)['start_at'] is None
     # a destination of a set on air cannot be taken into another set's start
     s2 = app.save_show(STAGE, {'name': 'อีกชุด', 'dests': [fb, tk]})['id']
     assert 'กำลังส่งอยู่นอกชุด' in refused(lambda: app.show_start(STAGE, s2), ClipError) and not running(tk)
@@ -531,11 +535,60 @@ def main():
         app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
     app.show_stop(STAGE, gx)
     settle(yt, fb)
+    # one Go Live at a time (a second click, or the schedule with a click)
+    app.SHOW_GOING.add(gx)
+    try:
+        assert 'กำลัง Go Live' in (refused(lambda: app.show_golive(STAGE, gx), ClipError) or '')
+    finally:
+        app.SHOW_GOING.discard(gx)
+    # backstage never opens while what is made ahead is being written (it would make a second broadcast, another link)
+    app.SHOW_SYNCING.add(gx)
+    try:
+        assert 'รอสักครู่' in (refused(lambda: app.show_start(STAGE, gx), ClipError) or '')
+    finally:
+        app.SHOW_SYNCING.discard(gx)
+    # the platforms are asked off the loop: a slow answer never holds back stop-together and end times
+    go(gx)
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    real_member2, real_ready2 = app.show_member, app.yt_ready
+    app.show_member = lambda stage, i: ({**real_member2(stage, i), 'kind': 'ytapi'} if i == fb else real_member2(stage, i))
+    app.yt_ready = lambda d: (time.sleep(3), (True, 'ok'))[1]
+    app.SHOW_READY.pop(gx, None)
+    try:
+        t1 = time.time()
+        app.show_tick()
+        assert time.time() - t1 < 1.5, f'the loop waited {time.time() - t1:.1f} s on a platform'
+        time.sleep(3.5)
+    finally:
+        app.show_member, app.yt_ready = real_member2, real_ready2
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
     # ---- goes live by itself: once every member is through, and its start time (if any) has come ----
     app.save_show(STAGE, {'id': gx, 'name': 'Go Live', 'dests': [yt, fb], 'golive': 'auto'})
     go(gx)
     ticking(time.time(), lambda: show(gx)['state'] == 'live', 'Go Live by itself once ready')
     assert sorted(show(gx)['went']) == sorted([yt, fb])
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    # a set that goes live by itself tries again, by itself, a member that failed on the way - said once, not every try
+    calls = []
+    app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == fb else real_member(stage, i))
+    app.yt_ready = lambda d: (True, 'ok')
+
+    def flaky2(stage, d):
+        calls.append(d['id'])
+        if len(calls) <= 2:
+            raise app.YTError('YouTube ตอบ 503 (backendError)')
+        return 'ออกอากาศบน YouTube แล้ว'
+    app.yt_golive = flaky2
+    try:
+        go(gx)
+        until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+        n_ev = events().count('Go Live ไม่สำเร็จ')
+        ticking(time.time(), lambda: sorted(show(gx)['went']) == sorted([yt, fb]), 'the failed member tried again by itself')
+        assert len(calls) == 3 and events().count('Go Live ไม่สำเร็จ') == n_ev + 1, (calls, events().count('Go Live ไม่สำเร็จ') - n_ev)
+    finally:
+        app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
     app.show_stop(STAGE, gx)
     settle(yt, fb)
     t0 = time.time()

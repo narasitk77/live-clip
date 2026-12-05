@@ -787,7 +787,7 @@ function renderRestream() {
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
     return `<tr><td>${esc(d.name)}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
       <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${
-        d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished')
+        d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished' || d.held)
         ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
         : d.broadcast && d.kind !== 'fbapi' ? '<br><span class="dim">มีไลฟ์ที่ระบบสร้างไว้</span>' : ''}</td>
       <td class="${cls}">${system ? 'ระบบหยุดส่งเอง' : RS[d.status] || esc(d.status)}${info ? `<br><small class="dim">${info}</small>` : ''}
@@ -890,7 +890,8 @@ async function pvOpen(d) {
   const mine = pv = { id: d.id, stage: rsStage(), live: d.broadcast, player: null };
   const url = `${ORIGIN}/fbpreview/${encodeURIComponent(mine.stage)}/${d.id}/live/manifest.mpd`, msg = $('pvMsg');
   $('pvBox').hidden = false; $('pvVideo').hidden = false;
-  $('pvTitle').textContent = `พรีวิวจาก Facebook: "${d.name}" ของเวที ${mine.stage} · ${d.privacy === 'unpublished' ? 'ตั้งเป็นไม่เผยแพร่ (ไม่ขึ้นบนเพจ)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
+  $('pvTitle').textContent = `พรีวิวจาก Facebook: "${d.name}" ของเวที ${mine.stage} · ${d.privacy === 'unpublished' ? 'ตั้งเป็นไม่เผยแพร่ (ไม่ขึ้นบนเพจ)'
+    : d.held ? 'ยังเป็นพรีวิวใน Backstage (ยังไม่มีใครเห็น จนกว่าจะกด Go Live)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
   msg.textContent = 'กำลังเปิดพรีวิว…';
   try {
     await dashLib();
@@ -957,11 +958,13 @@ function renderShows(stage, st, live) {
   $('shList').innerHTML = err + (shows.map((x) => {
     const on = x.state === 'live' || x.state === 'backstage', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
     const back = x.state === 'backstage', air = x.state === 'live', left = members.filter((d) => !x.went.includes(d.id));
+    const plain = members.filter((d) => !RS_API[d.kind]);   // a key destination pushes from backstage on: its platform decides when it airs
     const allReady = on && left.length > 0 && left.every((d) => (x.ready[d.id] || {}).ok);
     const chips = members.map((d) => {
-      const r = x.ready[d.id], went = x.went.includes(d.id);
-      const c = went ? 'st-done' : on && r ? (r.ok ? 'st-done' : 'st-run') : d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
-      const what = went ? 'ออกอากาศแล้ว' : on && r ? (r.ok ? `พร้อม · ${r.why}` : r.why) : RS[d.status] || d.status;
+      const r = x.ready[d.id], went = x.went.includes(d.id), out = went && d.status === 'streaming';
+      const c = out ? 'st-done' : !went && on && r ? (r.ok ? 'st-done' : 'st-run') : d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
+      const what = out ? (d.kind === 'fbapi' && d.privacy !== 'public' ? 'พรีวิว (ซ้อม ไม่เผยแพร่)' : !RS_API[d.kind] ? 'ส่งออกอยู่ (ช่องแบบใส่ key)' : 'ออกอากาศแล้ว')
+        : !went && on && r ? (r.ok ? `พร้อม · ${r.why}` : r.why) : RS[d.status] || d.status;
       const ev = x.events[d.id] && /^https:\/\//.test(x.events[d.id].link || '') && !air
         ? ` <a href="${esc(x.events[d.id].link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์ล่วงหน้า ↗</a>` : '';
       const pvb = on && d.kind === 'fbapi' && d.broadcast ? ` <button data-sh="pv" data-id="${esc(d.id)}">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิว'}</button>` : '';
@@ -979,12 +982,13 @@ function renderShows(stage, st, live) {
       : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${esc(off)}">เข้า Backstage</button>`;
     return `<div class="card${air ? ' onair' : ''}">
       <div class="row"><b>${esc(x.name)}</b>
-        <span class="chip ${air ? 'st-failed' : back ? 'st-run' : x.state === 'waiting' ? 'st-run' : ''}">${air ? '● ' : ''}${SH_STATE[x.state] || esc(x.state)}</span>
+        <span class="chip ${air ? 'st-failed' : back ? 'st-run' : x.state === 'waiting' ? 'st-run' : ''}">${air ? '● ' : ''}${back && plain.length ? 'Backstage (ช่องแบบใส่ key ส่งออกไปแล้ว)' : SH_STATE[x.state] || esc(x.state)}</span>
         <span class="dim">${esc(shWhen(x))} · Go Live ${x.golive === 'auto' ? 'เองเมื่อพร้อม' : 'กดเอง'}</span>
-        <span style="margin-left:auto;white-space:nowrap">${buttons}
+        <span style="margin-left:auto">${buttons}
           <button data-sh="edit" data-id="${esc(x.id)}">แก้</button>${on ? '' : ` <button data-sh="del" data-id="${esc(x.id)}">ลบ</button>`}</span></div>
       <div class="row" style="gap:6px">${chips}</div>
-      ${back ? '<div class="dim">Backstage: ทุกช่องรับภาพแบบพรีวิว ยังไม่มีคนดูเห็น · ดูภาพจากมอนิเตอร์ของเวที หรือ "ดูพรีวิว" ของ Facebook · เมื่อทุกช่องขึ้นว่าพร้อม กด Go Live</div>' : ''}
+      ${back ? `<div class="dim">Backstage: ${plain.length ? `ช่อง API รับภาพแบบพรีวิว ยังไม่มีคนดูเห็น · ช่องแบบใส่ Stream key (${esc(plain.map((d) => d.name).join(', '))}) ส่งออกไปแล้ว แพลตฟอร์มเป็นคนตัดสินว่าออกอากาศเมื่อไร`
+        : 'ทุกช่องรับภาพแบบพรีวิว ยังไม่มีคนดูเห็น'} · ดูภาพจากมอนิเตอร์ของเวที หรือ "ดูพรีวิว" ของ Facebook · เมื่อทุกช่องขึ้นว่าพร้อม กด Go Live</div>` : ''}
       ${cap ? `<div class="dim" style="white-space:pre-line">${esc(cap)}</div>` : ''}
       ${x.sync_error ? `<div class="err">${esc(x.sync_error)}</div>` : ''}
       ${x.text ? `<div class="${!on && /ไม่ได้|ล้มเหลว|เพราะ|ยังเริ่มไม่ได้/.test(x.text) ? 'err' : 'dim'}">${x.at ? esc(rsDay(x.at * 1000)) + ' ' : ''}${esc(x.text)}</div>` : ''}
@@ -1011,6 +1015,7 @@ async function shAction(what, id) {
       if (!confirm([`เข้า Backstage ชุด "${x.name}" (เวที ${rsStage().toUpperCase()})?`, ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), '',
         'ทุกช่องรับภาพแบบพรีวิว ยังไม่ออกอากาศจนกว่าจะกด Go Live' + (x.golive === 'auto' ? ' (ชุดนี้ Go Live เองเมื่อทุกช่องพร้อม' + (x.start_at ? ' และถึงเวลาเริ่ม)' : ')') : ''),
         plain.length ? `ยกเว้นปลายทางแบบใส่ Stream key (${plain.map((d) => d.name).join(', ')}): ส่งออกทันที แพลตฟอร์มเป็นคนตัดสินว่าออกอากาศเมื่อไร` : '',
+        list.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? `YouTube แบบ PUBLIC (${list.filter((d) => d.kind === 'ytapi' && d.privacy === 'public').map((d) => d.name).join(', ')}): รายการ "กำลังจะมาถึง" อยู่บนช่องให้ทุกคนเห็นตั้งแต่เข้า Backstage (เห็นชื่อไลฟ์ ยังไม่เห็นภาพจนกว่าจะกด Go Live)` : '',
         x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 200 ? x.caption.slice(0, 200) + '…' : x.caption}` : '',
         x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : '', 'ช่องไหนจบ ช่องที่เหลือหยุดตาม'].filter(Boolean).join('\n'))) return;
       const r = await rsApi(`show/${id}/start`, { kinds: Object.keys(RS_API) });
@@ -1025,7 +1030,9 @@ async function shAction(what, id) {
         + (x.state === 'backstage' ? 'ยังไม่ได้ออกอากาศ: พรีวิวบน Facebook ถูกลบ รายการล่วงหน้าบน YouTube (ถ้ามี) ยังอยู่' : rsEndLine(list)))) { msg.textContent = NO_CONFIRM; return; }
       await rsApi(`show/${id}/stop`, {});
     } else if (what === 'del') {
-      if (!confirm(`ลบชุดไลฟ์ "${x.name}"?\nปลายทางในชุดไม่ถูกลบ${x.start_at && x.state !== 'idle' ? ' และเวลาเริ่มที่ตั้งไว้จะถูกยกเลิก' : ''}`)) return;
+      const ev = Object.values(x.events).filter((e) => e.id).length;
+      if (!confirm(`ลบชุดไลฟ์ "${x.name}"?\nปลายทางในชุดไม่ถูกลบ${x.start_at && x.state !== 'idle' ? ' และเวลาเริ่มที่ตั้งไว้จะถูกยกเลิก' : ''}`
+        + (ev ? `\nรายการ "กำลังจะมาถึง" บน YouTube ที่สร้างล่วงหน้า ${ev} รายการถูกลบจากช่องด้วย: ลิงก์ที่แชร์ไปแล้วใช้ไม่ได้` : ''))) return;
       await rsApi(`show/${id}/delete`, {});
       if (shEdit === id) shCloseForm();
     } else if (what === 'edit') {
@@ -1037,9 +1044,9 @@ async function shAction(what, id) {
 }
 function shCloseForm() { shEdit = null; $('shForm').hidden = true; $('shFormMsg').textContent = ''; }
 function shOpenForm(x) {
-  const on = !!x && x.state === 'live';
+  const on = !!x && (x.state === 'live' || x.state === 'backstage');
   shEdit = x ? x.id : '';
-  $('shFormTitle').textContent = x ? `แก้ชุดไลฟ์ "${x.name}" ของเวที ${rsStage()}${on ? ' (กำลังส่ง: แก้ได้แค่ชื่อชุดกับเวลาจบ)' : ''}` : `ชุดไลฟ์ใหม่ของเวที ${rsStage()}`;
+  $('shFormTitle').textContent = x ? `แก้ชุดไลฟ์ "${x.name}" ของเวที ${rsStage()}${on ? ' (อยู่ใน Backstage หรือออกอากาศ: แก้ได้แค่ชื่อชุด เวลาจบ และวิธี Go Live)' : ''}` : `ชุดไลฟ์ใหม่ของเวที ${rsStage()}`;
   $('shName').value = x ? x.name : '';
   $('shDests').innerHTML = rsDests().map((d) => `<label class="chip" style="color:var(--text)"><input type="checkbox" value="${esc(d.id)}"
       ${x && x.dests.includes(d.id) ? 'checked' : ''} ${on ? 'disabled' : ''}> ${esc(d.name)} <span class="dim">${esc(rsKeyInfo(d))}</span></label>`).join('')
@@ -1047,7 +1054,7 @@ function shOpenForm(x) {
   $('shTitle').value = x ? x.title : ''; $('shCaption').value = x ? x.caption : '';
   $('shStart').value = bkkInput(x && x.start_at); $('shEnd').value = bkkInput(x && x.end_at);
   $('shGolive').value = (x && x.golive) || 'manual'; $('shAhead').checked = !!(x && x.ahead);
-  shPerVals = {};
+  shPerVals = {}; shPerFiles = {};
   for (const [i, v] of Object.entries((x && x.per) || {})) shPerVals[i] = { ...v };
   shPerRender(x);
   for (const k of ['shTitle', 'shCaption', 'shStart', 'shAhead']) $(k).disabled = on;
@@ -1057,6 +1064,7 @@ function shOpenForm(x) {
   $('shName').focus();
 }
 let shPerVals = {};   // what was typed per member, kept across a change of the picked members
+let shPerFiles = {};  // the thumbnail file chosen per member (a file input cannot be filled again after a redraw)
 function shPerKeep() {
   $('shPer').querySelectorAll('[data-per]').forEach((box) => {
     const v = shPerVals[box.dataset.per] = shPerVals[box.dataset.per] || {};
@@ -1068,16 +1076,19 @@ function shPerRender(x) {
   const sid = shEdit, picked = [...$('shDests').querySelectorAll('input:checked')].map((i) => rsDests().find((d) => d.id === i.value)).filter(Boolean);
   const cur = shList().find((y) => y.id === sid);
   $('shPer').innerHTML = picked.map((d) => {
-    const v = shPerVals[d.id] || {}, has = !!(v.title || v.caption), yt = d.kind === 'ytapi';
+    const v = shPerVals[d.id] || {}, has = !!(v.title || v.caption || shPerFiles[d.id]), yt = d.kind === 'ytapi';
     const thumb = yt && cur && cur.thumbs.includes(d.id) ? `<img src="${ORIGIN}/show-thumb/${esc(sid)}/${esc(d.id)}?t=${Date.now()}" alt="" style="height:54px;border-radius:4px"> <label><input type="checkbox" data-k="nothumb"> ลบภาพปก</label>` : '';
     return `<details class="card" data-per="${esc(d.id)}" ${has ? 'open' : ''}><summary>ตั้งแยกสำหรับ "${esc(d.name)}"${has ? ' (ตั้งไว้)' : ''}${yt ? ' · ภาพปก' : ''}</summary>
       <div class="row"><span>ชื่อไลฟ์</span> <input class="name" data-k="title" maxlength="100" value="${esc(v.title || '')}" placeholder="เว้นว่าง = ใช้ของชุด" ${on ? 'disabled' : ''}></div>
       <div class="row" style="align-items:flex-start"><span>แคปชั่น</span> <textarea data-k="caption" rows="3" style="flex:1;min-width:180px" placeholder="เว้นว่าง = ใช้ของชุด" ${on ? 'disabled' : ''}>${esc(v.caption || '')}</textarea></div>
-      ${yt ? `<div class="row"><span>ภาพปก</span> <input type="file" data-k="thumb" accept="image/jpeg,image/png"> ${thumb}
+      ${yt ? `<div class="row"><span>ภาพปก</span> <input type="file" data-k="thumb" accept="image/jpeg,image/png">${shPerFiles[d.id] ? ` <b>เลือกไว้: ${esc(shPerFiles[d.id].name)}</b>` : ''} ${thumb}
         <span class="dim">JPEG/PNG ไม่เกิน 2 MB แนะนำ 1280x720 · ขึ้นบน YouTube ทันทีถ้าสร้างล่วงหน้าแล้ว ไม่งั้นตอนเข้า Backstage</span></div>` : ''}
       ${d.kind === 'fbapi' ? '<div class="dim">Facebook ไม่มี API ให้ตั้งภาพปกของไลฟ์ ตั้งเองใน Meta Business Suite ได้หลังจบ</div>' : ''}
     </details>`;
   }).join('');
+  $('shPer').querySelectorAll('[data-k="thumb"]').forEach((el) => {
+    el.onchange = () => { const did = el.closest('[data-per]').dataset.per; if (el.files[0]) shPerFiles[did] = el.files[0]; else delete shPerFiles[did]; };
+  });
 }
 function shNote() {
   const picked = [...$('shDests').querySelectorAll('input:checked')].map((i) => rsDests().find((d) => d.id === i.value)).filter(Boolean);
@@ -1108,10 +1119,14 @@ $('shSave').onclick = async () => {
   const ids = [...$('shDests').querySelectorAll('input:checked')].map((i) => i.value);
   const per = Object.fromEntries(ids.filter((i) => shPerVals[i] && (shPerVals[i].title || shPerVals[i].caption)).map((i) => [i, shPerVals[i]]));
   const files = [...$('shPer').querySelectorAll('[data-per]')].map((box) => ({ did: box.dataset.per,
-    file: (box.querySelector('[data-k="thumb"]') || {}).files?.[0], drop: !!(box.querySelector('[data-k="nothumb"]') || {}).checked }))
+    file: shPerFiles[box.dataset.per], drop: !!(box.querySelector('[data-k="nothumb"]') || {}).checked }))
     .filter((f) => ids.includes(f.did) && (f.file || f.drop));
   const big = files.find((f) => f.file && f.file.size > 2 * 1024 * 1024);
   if (big) { msg.textContent = `ภาพปกใหญ่เกิน 2 MB (${Math.round(big.file.size / 1024)} KB) ย่อก่อน`; return; }
+  // what was made ahead and this save takes away (ahead unticked, a YouTube member taken out): its shared link dies
+  const cur = shList().find((y) => y.id === shEdit);
+  const gone = cur ? Object.entries(cur.events).filter(([i, e]) => e.id && (!$('shAhead').checked || !ids.includes(i))).length : 0;
+  if (gone && !confirm(`รายการ "กำลังจะมาถึง" บน YouTube ที่สร้างล่วงหน้า ${gone} รายการจะถูกลบจากช่อง: ลิงก์ที่แชร์ไปแล้วใช้ไม่ได้\nบันทึกเลย?`)) { msg.textContent = 'ยังไม่ได้บันทึก: ไม่ได้กดยืนยัน'; return; }
   // made ahead with a public member: the upcoming entry is on the channel, for everyone, the moment this is saved
   const pub = $('shAhead').checked && !$('shAhead').disabled ? ids.map((i) => rsDests().find((d) => d.id === i)).filter((d) => d && d.kind === 'ytapi' && d.privacy === 'public') : [];
   if (pub.length && !confirm(`สร้างรายการ PUBLIC "กำลังจะมาถึง" บน YouTube ทันทีที่บันทึก (${pub.map((d) => d.name).join(', ')})\nคนดูเห็นและกดรับการแจ้งเตือนได้ตั้งแต่ตอนนี้\nบันทึกเลย?`)) { msg.textContent = 'ยังไม่ได้บันทึก: ไม่ได้กดยืนยัน'; return; }
@@ -1123,10 +1138,11 @@ $('shSave').onclick = async () => {
     for (const f of files) {
       try {
         const data = f.drop ? '' : await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = () => no(new Error('อ่านไฟล์ภาพไม่ได้')); r.readAsDataURL(f.file); });
-        await rsApi(`show/${v.id}/thumb`, { did: f.did, data });
+        const r = await rsApi(`show/${v.id}/thumb`, { did: f.did, data });
+        if (r && r.note) errs.push(r.note);
       } catch (e) { errs.push(`ภาพปก: ${e.message}`); }
     }
-    if (errs.length) { shEdit = v.id; msg.textContent = 'บันทึกชุดแล้ว แต่ ' + errs.join(' · '); await loadState(); return; }
+    if (errs.length) { shEdit = v.id; shPerFiles = {}; msg.textContent = 'บันทึกชุดแล้ว · ' + errs.join(' · '); await loadState(); return; }
     shCloseForm();
     await loadState();
   } catch (e) { msg.textContent = e.message; } finally { btn.disabled = false; }

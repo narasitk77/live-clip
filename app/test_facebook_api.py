@@ -738,13 +738,14 @@ def main():
     until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
     lp = rec(did)['fb_live']['id']
     assert LIVES[lp]['asked'] == 'UNPUBLISHED' and LIVES[lp]['status'] == 'UNPUBLISHED', ('backstage is never public', LIVES[lp])
+    assert view(did)['held'], 'the page says it is still a preview, though the destination is public'
     app.FB_PUBLIC = False
     got = app.show_golive(STAGE, sx)
     assert not got['ok'] and 'FACEBOOK_API_PUBLIC' in got['results'][0]['error'] and LIVES[lp]['status'] == 'UNPUBLISHED', got
     app.FB_PUBLIC = True
     got = app.show_golive(STAGE, sx)
     assert got['ok'] and LIVES[lp]['status'] == 'LIVE' and LIVES[lp].get('published_by_go_live') and sets()[sx]['state'] == 'live', (got, LIVES[lp])
-    assert rec(did)['fb_live'].get('link', '').startswith('https://www.facebook.com/'), rec(did)
+    assert rec(did)['fb_live'].get('link', '').startswith('https://www.facebook.com/') and not view(did)['held'], rec(did)
     until(lambda: app.RESTREAM_RUN[(STAGE, did)]['sent'] > 0, what='a picture going out')
     app.show_stop(STAGE, sx)
     until(lambda: not running(did), what='the stop')

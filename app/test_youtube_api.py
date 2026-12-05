@@ -211,7 +211,8 @@ class Google(BaseHTTPRequestHandler):
                 return self.cut()
             b = BROADCASTS.get(q.get('id'))
             return self.reply(200, {'items': [{'id': q['id'], 'status': {'lifeCycleStatus': b['life'], 'privacyStatus': b['privacy']},
-                                               'contentDetails': {'boundStreamId': b['stream']}}] if b else []})
+                                               'contentDetails': {'boundStreamId': b['stream'],
+                                                                  'enableAutoStart': (b.get('auto') or {}).get('enableAutoStart', True)}}] if b else []})
         if path == 'liveBroadcasts/bind':
             if G['fail_bind']:
                 G['fail_bind'] -= 1
@@ -597,6 +598,106 @@ def main():
     app.delete_show(STAGE, sx)
     settle()
     assert ev2 not in BROADCASTS and not app.yt_load_orphans() and not app.show_thumb_path(sx, did).exists(), app.yt_load_orphans()
+    puts = lambda: len([c for c in CALLS if c[0] == 'PUT'])     # noqa: E731
+    # a made-ahead entry with no title anywhere keeps the title it was made with (its start, not the clock: a clock title
+    # would differ at every sync - a write a minute on the real channel, the quota gone in hours)
+    keep_title, keep_time = rec(did).get('title'), app.time
+    app.set_dest(STAGE, did, title='')
+
+    class Later:
+        off = 0
+        def __getattr__(self, k): return getattr(time, k)
+        def time(self): return time.time() + self.off
+    app.time = later = Later()
+    try:
+        sy = app.save_show(STAGE, {'name': 'ไม่มีชื่อ', 'dests': [did], 'ahead': True, 'start': bkk(time.time() + 86400)})['id']
+        n0 = puts()
+        for _ in range(3):
+            later.off += 61
+            app.show_tick()
+        assert puts() == n0, 'nothing changed: nothing is written'
+    finally:
+        app.time = keep_time
+        app.set_dest(STAGE, did, title=keep_title)
+    # one deleted in Studio is noticed when the set is saved, and made again
+    evy = sets()[sy]['events'][did]['id']
+    BROADCASTS.pop(evy)
+    v = app.save_show(STAGE, {'id': sy, 'name': 'ไม่มีชื่อ', 'dests': [did], 'ahead': True, 'start': bkk(sets()[sy]['start_at'])})
+    assert v['events'][did]['id'] not in (None, evy) and BROADCASTS[v['events'][did]['id']]['life'] == 'created', v['events']
+    # a lost insert never matches an id a set holds (a set's members share its title and start)
+    assert v['events'][did]['id'] in app.yt_recorded()
+    app.delete_show(STAGE, sy)
+    settle()
+    # YouTube makes the entry with another privacy: deleted, no link left, and not made again at every sync
+    G['force_privacy'] = 'unlisted'
+    n = G['n']
+    v = app.save_show(STAGE, {'name': 'ผิดความเป็นส่วนตัว', 'dests': [did], 'ahead': True, 'start': bkk(time.time() + 7200)})
+    settle()
+    sy = v['id']
+    assert v['events'][did]['id'] is None and 'unlisted' in (v['sync_error'] or '') and f'B{n + 1}' not in BROADCASTS, v
+    app.show_sync(sy)
+    assert G['n'] == n + 1 and 'unlisted' in (sets()[sy]['sync_error'] or ''), 'not made again, still said'
+    G['force_privacy'] = None
+    app.delete_show(STAGE, sy)
+    settle()
+    # changed to Public after the set was saved: the clock never turns its entry PUBLIC (nobody confirmed that)
+    app.YT_PUBLIC = True
+    v = app.save_show(STAGE, {'name': 'จะเป็น public', 'dests': [did], 'ahead': True, 'start': bkk(time.time() + 7200)})
+    sy, evp = v['id'], v['events'][did]['id']
+    app.save_restream_dest(STAGE, {'id': did, 'kind': 'ytapi', 'name': rec(did)['name'], 'privacy': 'public'})
+    app.show_sync(sy)
+    assert BROADCASTS[evp]['privacy'] == 'private' and 'หลังบันทึกชุด' in (sets()[sy]['sync_error'] or ''), sets()[sy]
+    app.save_show(STAGE, {'id': sy, 'name': 'จะเป็น public', 'dests': [did], 'ahead': True, 'start': bkk(sets()[sy]['start_at'])})
+    assert BROADCASTS[evp]['privacy'] == 'public' and not sets()[sy]['sync_error'], 'saved again (the page asked first): public'
+    app.save_restream_dest(STAGE, {'id': did, 'kind': 'ytapi', 'name': rec(did)['name'], 'privacy': 'private'})
+    app.YT_PUBLIC = False
+    app.delete_show(STAGE, sy)
+    settle()
+    # a set whose YouTube member never went on air (only its key member "went") has not used its entry: kept for the
+    # next try, not deleted from the channel
+    kd = app.save_restream_dest(STAGE, {'name': 'Key', 'server': 'rtmps://a.rtmps.youtube.com:443/live2', 'key': 'plain-key'})['id']
+    (tmp / 'plan.json').write_text(json.dumps({'yt-key-S1': ['hang'], 'plain-key': ['hang']}))
+    v = app.save_show(STAGE, {'name': 'ชุดผสม', 'dests': [did, kd], 'ahead': True, 'start': bkk(time.time() + 3600)})
+    sy, evk = v['id'], v['events'][did]['id']
+    app.show_start(STAGE, sy, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming' and view(kd)['status'] == 'streaming', what='both in backstage')
+    G['active'] = False
+    real_ready = app.yt_ready
+    app.yt_ready = lambda d: (True, 'ok')       # (past the check, YouTube then refuses the transition)
+    try:
+        got = app.show_golive(STAGE, sy)
+    finally:
+        app.yt_ready = real_ready
+        G['active'] = True
+    assert not got['ok'] and sets()[sy]['went'] == [kd], got
+    app.show_stop(STAGE, sy)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN and (STAGE, kd) not in app.RESTREAM_RUN, what='the stop')
+    app.show_sync(sy)
+    settle()
+    assert evk in BROADCASTS and BROADCASTS[evk]['life'] == 'ready' and sets()[sy]['events'][did]['id'] == evk, 'kept for the next try'
+    app.delete_show(STAGE, sy)
+    settle()
+    app.delete_restream_dest(STAGE, kd)
+    # backstage never takes on an old broadcast that aired (its end failed): ended, and a held one of its own is made
+    plan('yt-key-S1', 'hang')
+    BROADCASTS['B60'] = {'life': 'live', 'privacy': 'private', 'stream': 'S1', 'auto': {'enableAutoStart': True}}
+    app.set_dest(STAGE, did, yt_broadcast={'id': 'B60', 'at': time.time()})
+    sy = app.save_show(STAGE, {'name': 'ต่อจากรายการก่อน', 'dests': [did]})['id']
+    app.show_start(STAGE, sy, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    assert BROADCASTS['B60']['life'] == 'complete' and rec(did)['yt_broadcast']['id'] != 'B60', ('not on air before Go Live', rec(did))
+    assert BROADCASTS[rec(did)['yt_broadcast']['id']]['auto']['enableAutoStart'] is False
+    app.show_stop(STAGE, sy)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    # a member made at backstage (not ahead) gets its thumbnail on the broadcast made for it, once it exists
+    app.show_thumb(STAGE, sy, {'did': did, 'data': base64.b64encode(PNG).decode()})
+    app.show_start(STAGE, sy, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    bt = rec(did)['yt_broadcast']['id']
+    until(lambda: THUMBS.get(bt) == PNG, what='the thumbnail on the broadcast made at backstage')
+    app.show_stop(STAGE, sy)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    app.delete_show(STAGE, sy)
 
     # ---- a leftover whose end failed: reused if it is what was asked (and the "end it" bar goes), ended if not ----
     BROADCASTS['B50'] = {'life': 'live', 'privacy': 'unlisted', 'stream': 'S1'}
