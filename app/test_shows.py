@@ -506,6 +506,10 @@ def main():
     # one that fails on the way is said, the others stay on air, and Go Live again tries only what is left
     go(gx)
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    # the page sees each member's readiness, asked again every few seconds while one is not in yet
+    until(lambda: (app.show_tick(), set(show(gx)['ready']) == {yt, fb} and all(v['ok'] for v in show(gx)['ready'].values()))[1],
+          timeout=12, what='every member shown ready')
+    assert show(gx)['state'] == 'backstage', 'it goes live by hand: readiness alone does not put it on air'
     real_member, real_ready, real_go = app.show_member, app.yt_ready, app.yt_golive
     calls = []
     app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == fb else real_member(stage, i))

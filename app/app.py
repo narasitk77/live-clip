@@ -2022,6 +2022,7 @@ SHOWS = DATA / 'shows.json'        # every stage's sets in one file (the restrea
 SHOW_THUMBS = DATA / 'show-thumbs'  # <set>-<destination>: a YouTube member's thumbnail, as uploaded
 SHOW_LEAD = 5 * 60                 # a start time opens backstage this long before it (so it can go live on the minute)
 SHOW_READY_EVERY = 10              # how often a set in backstage asks the platforms whether each member's picture is in
+SHOW_READY_FAST = 3                # ... while one of them is not in yet (the page waits on it to press Go Live)
 SHOW_SYNC_EVERY = 60               # how often a set whose YouTube entries made ahead could not be written tries again
 SHOW_THUMB_MAX = 2 * 1024 * 1024   # bytes: YouTube's limit for a thumbnail sent in one request
 SHOW_READY = {}                    # set id -> {destination id: {'ok', 'why', 'at'}} (LOCK): for the page
@@ -2680,8 +2681,8 @@ def show_tick(now=None):
                     # its time came while it was in backstage or on air (opened by hand before it): this run IS that round
                     set_show(sid, fired=True, waited=None)
                     set_warning(f'show:{sid}', None)
-                if x.get('phase') == 'backstage':
-                    show_tick_backstage(x, now)
+                if x.get('phase') == 'backstage' or set(x.get('dests') or []) - set(x.get('went') or {}):
+                    show_tick_backstage(x, now)     # (on air with a member still to go: the page's "Go Live the rest" waits on it)
                 with RESTREAM_LOCK:
                     x = next((y for y in load_shows() if y['id'] == sid), None)    # decided and stopped under one lock
                     if not x or not x.get('live'):
@@ -2738,7 +2739,9 @@ def show_tick_backstage(x, now):
     sid, stage, name = x['id'], x['stage'], x.get('name')
     with LOCK:
         seen = SHOW_READY.get(sid) or {}
-    if now - min([v.get('at') or 0 for v in seen.values()] or [0]) >= SHOW_READY_EVERY or len(seen) < len(x.get('dests') or []):
+    real = time.time()      # (a cache of what the platforms said: real time, whatever clock the schedule runs on)
+    every = SHOW_READY_EVERY if seen and all(v.get('ok') for v in seen.values()) else SHOW_READY_FAST
+    if real - min([v.get('at') or 0 for v in seen.values()] or [0]) >= every or set(seen) != set(x.get('dests') or []):
         ready = {}
         for i in x.get('dests') or []:
             with RESTREAM_LOCK:
@@ -2759,10 +2762,11 @@ def show_tick_backstage(x, now):
                     ok, why = True, 'ส่งถึงปลายทางแล้ว (ช่องแบบใส่ key)'
             except YTError as e:
                 ok, why = False, f'ถามแพลตฟอร์มไม่ได้ ({e})'
-            ready[i] = {'ok': ok, 'why': why, 'at': now}
+            ready[i] = {'ok': ok, 'why': why, 'at': real}
         with LOCK:
             SHOW_READY[sid] = ready
-    if x.get('golive') != 'auto' or (x.get('start_at') and now < x['start_at']) or now - (x.get('golive_tried') or 0) < SHOW_RETRY:
+    if (x.get('phase') != 'backstage' or x.get('golive') != 'auto' or (x.get('start_at') and now < x['start_at'])
+            or now - (x.get('golive_tried') or 0) < SHOW_RETRY):
         return
     set_show(sid, golive_tried=now)
     try:
