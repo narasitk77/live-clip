@@ -1,8 +1,9 @@
 """Self-check for the YouTube API destination (a destination that makes its own YouTube live on a
 connected channel). Runs a fake Google (OAuth + YouTube Data API), a fake ffmpeg and a fake MediaMTX:
 no network. Run: python test_youtube_api.py"""
-import json, os, sys, tempfile, threading, time
+import base64, json, os, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -105,8 +106,8 @@ threading.Thread(target=app.restream_watch_loop, daemon=True).start()
 # ---- fake Google: OAuth token endpoint + the parts of the YouTube Data API the app uses ----
 G = {'token_ok': True, 'force_privacy': None, 'n': 0, 'fail_insert': 0, 'fail_transition': False, 'fail_channels': False,
      'fail_bind': 0, 'slow_insert': 0, 'lose_insert': False, 'late_insert': False, 'cut_get': 0,
-     'channel': 'UCk1v3FzlMu3r34LYgoHpH2w', 'api_401': False, 'made_504': False}
-STREAMS, BROADCASTS, CALLS = {}, {'OTHER': {'life': 'live', 'privacy': 'public', 'stream': 'THEIRS'}}, []
+     'channel': 'UCk1v3FzlMu3r34LYgoHpH2w', 'api_401': False, 'made_504': False, 'active': True}
+STREAMS, BROADCASTS, CALLS, THUMBS = {}, {'OTHER': {'life': 'live', 'privacy': 'public', 'stream': 'THEIRS'}}, [], {}
 
 
 class Google(BaseHTTPRequestHandler):
@@ -146,6 +147,12 @@ class Google(BaseHTTPRequestHandler):
             return self.reply(401, {'error': {'code': 401, 'message': 'no token'}})
         if G['api_401']:
             return self.reply(401, {'error': {'code': 401, 'message': 'Invalid Credentials', 'errors': [{'reason': 'authError'}]}})
+        if u.path == '/upload/youtube/v3/thumbnails/set':     # thumbnails.set: the image is the body
+            CALLS.append(('THUMB', q.get('videoId'), self.headers.get('Content-Type')))
+            if q.get('videoId') not in BROADCASTS:
+                return self.reply(404, {'error': {'code': 404, 'message': 'video not found', 'errors': [{'reason': 'videoNotFound'}]}})
+            THUMBS[q['videoId']] = body
+            return self.reply(200, {'items': [{'default': {'url': 'https://i.ytimg.com/x.jpg'}}]})
         path, method = u.path.replace('/youtube/v3/', ''), self.command
         data = json.loads(body) if body else {}
         CALLS.append((method, path, q.get('id'), data))
@@ -161,7 +168,8 @@ class Google(BaseHTTPRequestHandler):
         if path == 'liveStreams' and method == 'GET':
             sid = q.get('id')
             items = [{'id': sid, 'cdn': {'ingestionInfo': {'rtmpsIngestionAddress': 'rtmps://a.rtmps.youtube.com/live2',
-                                                         'streamName': f'yt-key-{sid}'}}}] if sid in STREAMS else []
+                                                         'streamName': f'yt-key-{sid}'}},
+                      'status': {'streamStatus': 'active' if G['active'] else 'ready', 'healthStatus': {'status': 'good'}}}] if sid in STREAMS else []
             return self.reply(200, {'items': items})
         if path == 'liveStreams' and method == 'DELETE':
             STREAMS.pop(q['id'], None)
@@ -212,6 +220,23 @@ class Google(BaseHTTPRequestHandler):
             if BROADCASTS[q['id']]['life'] == 'created':
                 BROADCASTS[q['id']]['life'] = 'ready'
             return self.reply(200, {'id': q['id']})
+        if path == 'liveBroadcasts' and method == 'PUT':      # update: the parts sent; what is left out is kept
+            b = BROADCASTS.get(data.get('id'))
+            if not b:
+                return self.reply(404, {'error': {'code': 404, 'message': 'broadcast not found', 'errors': [{'reason': 'liveBroadcastNotFound'}]}})
+            sn, stt = data.get('snippet') or {}, data.get('status') or {}
+            b.update({k: v for k, v in (('title', sn.get('title')), ('description', sn.get('description')),
+                                        ('start', (sn.get('scheduledStartTime') or '').replace('Z', '.000Z') or None),
+                                        ('privacy', stt.get('privacyStatus'))) if v is not None})
+            return self.reply(200, {'id': data['id'], 'status': {'privacyStatus': b['privacy']}})
+        if path == 'liveBroadcasts/transition' and q.get('broadcastStatus') == 'live':
+            b = BROADCASTS[q['id']]
+            if (b.get('auto') or {}).get('monitorStream', {}).get('enableMonitorStream', True) and b['life'] != 'testing':
+                return self.reply(403, {'error': {'code': 403, 'message': 'Invalid transition', 'errors': [{'reason': 'invalidTransition'}]}})
+            if not G['active']:
+                return self.reply(403, {'error': {'code': 403, 'message': 'stream inactive', 'errors': [{'reason': 'errorStreamInactive'}]}})
+            b['life'] = 'live'
+            return self.reply(200, {'id': q['id'], 'status': {'lifeCycleStatus': 'liveStarting'}})
         if path == 'liveBroadcasts/transition':
             if G['fail_transition']:
                 return self.reply(503, {'error': {'code': 503, 'message': 'backend error', 'errors': [{'reason': 'backendError'}]}})
@@ -225,7 +250,7 @@ class Google(BaseHTTPRequestHandler):
             return self.reply(204)
         return self.reply(404, {'error': {'code': 404, 'message': 'unknown ' + path}})
 
-    do_GET = do_POST = do_DELETE = handle_any
+    do_GET = do_POST = do_DELETE = do_PUT = handle_any
 
     def log_message(self, *a):
         pass
@@ -235,6 +260,17 @@ google = ThreadingHTTPServer(('127.0.0.1', 0), Google)
 threading.Thread(target=google.serve_forever, daemon=True).start()
 app.YT_OAUTH = f'http://127.0.0.1:{google.server_port}/token'
 app.YT_BASE = f'http://127.0.0.1:{google.server_port}/youtube/v3'
+app.YT_UPLOAD = f'http://127.0.0.1:{google.server_port}/upload/youtube/v3'
+app.SHOW_LEAD = 0
+PNG = b'\x89PNG\r\n\x1a\n' + b'x' * 64
+
+
+def sets():
+    return {x['id']: x for x in app.restream_state([STAGE])['stages'][STAGE]['shows']}
+
+
+def bkk(t):
+    return datetime.fromtimestamp(t, app.BKK).strftime('%Y-%m-%dT%H:%M')
 STAGE = 'relay1'
 
 
@@ -497,6 +533,70 @@ def main():
     assert 'caption' not in rec(did) and rec(did).get('title') != 'ชื่อจากชุด', 'the destination keeps its own'
     app.stop_restream(STAGE, [did])
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+
+    # ---- a live set's backstage: the broadcast is held (no auto start, no monitor stream), Go Live is one transition
+    # straight to live, refused while YouTube does not see the picture ----
+    sx = app.save_show(STAGE, {'name': 'ชุด YT', 'dests': [did], 'title': 'ชื่อชุด', 'caption': 'แคปชั่นชุด'})['id']
+    plan('yt-key-S1', 'hang')
+    G['active'] = False
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    bh = rec(did)['yt_broadcast']['id']
+    assert BROADCASTS[bh]['auto']['enableAutoStart'] is False and BROADCASTS[bh]['auto']['monitorStream'] == {'enableMonitorStream': False}
+    assert (BROADCASTS[bh]['life'], BROADCASTS[bh]['title'], BROADCASTS[bh]['description']) == ('ready', 'ชื่อชุด', 'แคปชั่นชุด'), BROADCASTS[bh]
+    assert 'YouTube ยังไม่เห็นภาพ' in (refused(lambda: app.show_golive(STAGE, sx), ClipError) or '') and BROADCASTS[bh]['life'] == 'ready'
+    G['active'] = True
+    got = app.show_golive(STAGE, sx)
+    assert got['ok'] and BROADCASTS[bh]['life'] == 'live' and sets()[sx]['state'] == 'live', (got, BROADCASTS[bh])
+    app.show_stop(STAGE, sx)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    assert BROADCASTS[bh]['life'] == 'complete' and rec(did).get('yt_broadcast') is None
+    # ---- made ahead: an upcoming broadcast on the channel from the moment the set is saved, kept in step with it ----
+    t0 = time.time()
+    v = app.save_show(STAGE, {'id': sx, 'name': 'ชุด YT', 'dests': [did], 'title': 'ชื่อล่วงหน้า', 'caption': 'แคปชั่นล่วงหน้า',
+                              'ahead': True, 'start': bkk(t0 + 3600)})
+    ev = v['events'][did]['id']
+    b = BROADCASTS[ev]
+    assert (b['life'], b['title'], b['description'], b['privacy']) == ('created', 'ชื่อล่วงหน้า', 'แคปชั่นล่วงหน้า', 'private'), b
+    assert b['auto']['enableAutoStart'] is False and b['start'].startswith(datetime.fromtimestamp(v['start_at'], timezone.utc).strftime('%Y-%m-%dT%H:%M'))
+    assert v['events'][did]['link'] == f'https://youtu.be/{ev}' and not v['sync_error'], v
+    n = G['n']
+    v = app.save_show(STAGE, {'id': sx, 'name': 'ชุด YT', 'dests': [did], 'title': 'ชื่อใหม่', 'caption': 'แคปชั่นใหม่',
+                              'ahead': True, 'start': bkk(t0 + 7200)})
+    assert v['events'][did]['id'] == ev and G['n'] == n and (BROADCASTS[ev]['title'], BROADCASTS[ev]['description']) == ('ชื่อใหม่', 'แคปชั่นใหม่')
+    assert BROADCASTS[ev]['start'].startswith(datetime.fromtimestamp(v['start_at'], timezone.utc).strftime('%Y-%m-%dT%H:%M')), 'the start time moves with it'
+    # its thumbnail goes up as soon as it is given (JPEG/PNG only, 2 MB at most)
+    assert 'JPEG หรือ PNG' in (refused(lambda: app.show_thumb(STAGE, sx, {'did': did, 'data': base64.b64encode(b'GIF89a...').decode()}), BadRequest) or '')
+    keep_max, app.SHOW_THUMB_MAX = app.SHOW_THUMB_MAX, 10
+    assert 'ใหญ่เกิน' in (refused(lambda: app.show_thumb(STAGE, sx, {'did': did, 'data': base64.b64encode(PNG).decode()}), BadRequest) or '')
+    app.SHOW_THUMB_MAX = keep_max
+    app.show_thumb(STAGE, sx, {'did': did, 'data': base64.b64encode(PNG).decode()})
+    assert THUMBS.get(ev) == PNG and sets()[sx]['events'][did]['thumb'] and did in sets()[sx]['thumbs']
+    # backstage takes it on (nothing new made); a Stop before Go Live hands it back - the upcoming entry and its link stay
+    n = G['n']
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    assert rec(did)['yt_broadcast']['id'] == ev and rec(did)['yt_broadcast'].get('keep') and G['n'] == n, rec(did)
+    app.show_stop(STAGE, sx)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    assert ev in BROADCASTS and BROADCASTS[ev]['life'] == 'ready' and rec(did).get('yt_broadcast') is None, BROADCASTS.get(ev)
+    assert 'เก็บรายการ "กำลังจะมาถึง" ไว้' in view(did)['text'] and sets()[sx]['events'][did]['id'] == ev, view(did)
+    # ... and this time on air: once it has ended, the set has used it (the repair forgets it, nothing is deleted)
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    assert app.show_golive(STAGE, sx)['ok'] and BROADCASTS[ev]['life'] == 'live'
+    app.show_stop(STAGE, sx)
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    app.show_sync(sx)
+    settle()
+    assert BROADCASTS[ev]['life'] == 'complete' and sets()[sx]['events'] == {}, sets()[sx]['events']
+    # a set deleted with an entry made ahead that never aired: deleted from the channel, not left "upcoming" for ever
+    v = app.save_show(STAGE, {'id': sx, 'name': 'ชุด YT', 'dests': [did], 'ahead': True, 'start': bkk(t0 + 10800)})
+    ev2 = v['events'][did]['id']
+    assert ev2 != ev and BROADCASTS[ev2]['life'] == 'created'
+    app.delete_show(STAGE, sx)
+    settle()
+    assert ev2 not in BROADCASTS and not app.yt_load_orphans() and not app.show_thumb_path(sx, did).exists(), app.yt_load_orphans()
 
     # ---- a leftover whose end failed: reused if it is what was asked (and the "end it" bar goes), ended if not ----
     BROADCASTS['B50'] = {'life': 'live', 'privacy': 'unlisted', 'stream': 'S1'}

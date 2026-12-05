@@ -90,6 +90,7 @@ for d in (app.DVR, app.CLIPS, app.SETTINGS, app.REPLAYS, app.RESTREAM, app.YOUTU
     d.mkdir(parents=True, exist_ok=True)
 os.environ['FAKE_DIR'] = str(tmp)
 app.SHOW_RETRY = 0
+app.SHOW_LEAD = 0           # (backstage opening ahead of the start is checked on its own below)
 READY, DELIVERING, BYTES = set(), set(), {}
 
 
@@ -207,7 +208,9 @@ def main():
     got = go(sid, ['ytapi', 'fbapi'])
     assert got['ok'] and [r['ok'] for r in got['results']] == [True, True], got
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
-    assert show(sid)['state'] == 'live' and 'เริ่มทั้งชุด 2 ช่อง' in show(sid)['text']
+    assert show(sid)['state'] == 'backstage' and 'เข้า Backstage ทั้งชุด 2 ช่อง' in show(sid)['text'], show(sid)
+    # backstage: every member pushed as held, under the set's caption (a key destination takes none)
+    assert all(app.RESTREAM_RUN[(STAGE, i)]['meta'].get('hold') and app.RESTREAM_RUN[(STAGE, i)]['meta'].get('set') == sid for i in (yt, fb))
     assert 'caption' not in next(d for d in app.load_dests(STAGE) if d['id'] == yt), 'a key destination takes no caption from here'
     assert 'กำลังส่งอยู่แล้ว' in refused(lambda: app.show_start(STAGE, sid), ClipError)
     # while on air: only its name and end can change, and it cannot be deleted
@@ -219,7 +222,12 @@ def main():
     s2 = app.save_show(STAGE, {'name': 'อีกชุด', 'dests': [fb, tk]})['id']
     assert 'กำลังส่งอยู่นอกชุด' in refused(lambda: app.show_start(STAGE, s2), ClipError) and not running(tk)
     app.show_tick()
-    assert show(sid)['state'] == 'live', 'nothing ended: nothing stops'
+    assert show(sid)['state'] == 'backstage', 'nothing ended: nothing stops (and a set that goes live by hand stays in backstage)'
+    # ---- Go Live: every member at once (key destinations are out already: their platform decides) ----
+    assert 'ไม่ได้ส่งอยู่' in (refused(lambda: app.show_golive(STAGE, s2), ClipError) or '') or 'Backstage' in (refused(lambda: app.show_golive(STAGE, s2), ClipError) or '')
+    got = app.show_golive(STAGE, sid)
+    assert got['ok'] and show(sid)['state'] == 'live' and sorted(show(sid)['went']) == sorted([yt, fb]) and 'ออกอากาศทั้งชุดแล้ว' in got['text'], got
+    assert app.show_golive(STAGE, sid)['text'] == 'ออกอากาศครบทุกช่องแล้ว'
 
     # ---- stop together: Stop on ONE member's row stops the other ----
     app.stop_restream(STAGE, [yt])
@@ -237,7 +245,7 @@ def main():
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
     until(lambda: view(yt).get('retries'), what='a drop on YouTube')
     app.show_tick()
-    assert show(sid)['state'] == 'live' and running(fb), 'a drop that reconnects is not an end'
+    assert show(sid)['state'] == 'backstage' and running(fb), 'a drop that reconnects is not an end'
     plan('key-fb', 'refuse')
     [r['proc'] for k, r in app.RESTREAM_RUN.items() if k == (STAGE, fb)][0].kill()
     until(lambda: not running(fb), timeout=8, what='Facebook to give up')
@@ -349,7 +357,7 @@ def main():
     assert not running(yt) and show(sid)['state'] == 'scheduled'
     ticking(start + 1, lambda: running(yt) and running(fb), 'the scheduled start')
     x = show(sid)
-    assert x['state'] == 'live' and 'ตามเวลาที่ตั้งไว้' in x['text'], x
+    assert x['state'] == 'backstage' and 'ตามเวลาที่ตั้งไว้' in x['text'], x
     app.show_tick(start + 5)
     assert running(yt), 'started once: a later tick does not start or stop it'
     app.show_tick(end + 1)
@@ -384,19 +392,19 @@ def main():
     x = app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า', 'dests': [yt, fb], 'start': bkk(t0 + 240), 'end': bkk(t0 + 900)})
     start = x['start_at']
     READY.discard(STAGE); DELIVERING.discard(STAGE)
-    n = events().count('ยังเริ่มไม่ได้')
+    n = events().count('ยังเข้าไม่ได้')
     app.show_tick(start + 1)
     app.show_tick(start + 2)
     x = show(sid)
     raw = next(y for y in app.load_shows() if y['id'] == sid)
     assert app.show_state(raw, start + 2) == 'waiting' and 'ไม่มีสัญญาณ' in x['text'], x       # (the page's state uses the real clock)
-    assert events().count('ยังเริ่มไม่ได้') == n + 1, ('said once, not on every try', events()[-300:])
+    assert events().count('ยังเข้าไม่ได้') == n + 1, ('said once, not on every try', events()[-300:])
     assert f'show:{sid}' in app.WARNINGS, 'said in the yellow bar too: nobody may be watching'
     for i in range(6):      # the sender reconnecting: "no signal" and "no picture" by turns - the log says it once a round
         (READY.add if i % 2 == 0 else READY.discard)(STAGE)
         app.show_tick(start + 3 + i)
     READY.discard(STAGE)
-    assert events().count('ยังเริ่มไม่ได้') == n + 1, events()[-400:]
+    assert events().count('ยังเข้าไม่ได้') == n + 1, events()[-400:]
     # an edit while it waits clears the bar - and a reason that still holds puts it back on the next try
     app.save_show(STAGE, {'id': sid, 'name': 'ข่าวเช้า (แก้)', 'dests': [yt, fb], 'start': bkk(start), 'end': bkk(x['end_at'])})
     assert f'show:{sid}' not in app.WARNINGS
@@ -404,7 +412,7 @@ def main():
     assert f'show:{sid}' in app.WARNINGS, 'still cannot start: said again'
     READY.add(STAGE); DELIVERING.add(STAGE)
     ticking(start + 30, lambda: running(yt) and running(fb), 'the start once the signal came')
-    assert show(sid)['state'] == 'live' and f'show:{sid}' not in app.WARNINGS
+    assert show(sid)['state'] == 'backstage' and f'show:{sid}' not in app.WARNINGS
     app.show_stop(STAGE, sid)
     settle(yt, fb)
     # a hand start while it waits takes the "still cannot start" bar away and counts as the round
@@ -483,6 +491,100 @@ def main():
     app.delete_show('xstage', a['id'])
     app.delete_show(STAGE, b['id'])
     app.set_warning(f'show:{a["id"]}', None)
+
+    # ---- backstage, then Go Live: refused whole while a member is not through to its platform ----
+    READY.add(STAGE); DELIVERING.add(STAGE)
+    plan('key-yt', 'hang'); plan('key-fb', 'slow')
+    gx = app.save_show(STAGE, {'name': 'Go Live', 'dests': [yt, fb]})['id']
+    go(gx)
+    until(lambda: view(yt)['status'] == 'streaming', what='YouTube in backstage')
+    assert 'ยังไม่พร้อม Go Live' in (refused(lambda: app.show_golive(STAGE, gx), ClipError) or '') and show(gx)['state'] == 'backstage'
+    assert not show(gx)['went'], 'nothing went on air: refused whole'
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    plan('key-fb', 'hang')
+    # one that fails on the way is said, the others stay on air, and Go Live again tries only what is left
+    go(gx)
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    real_member, real_ready, real_go = app.show_member, app.yt_ready, app.yt_golive
+    calls = []
+    app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == fb else real_member(stage, i))
+    app.yt_ready = lambda d: (True, 'ok')
+
+    def flaky(stage, d):
+        calls.append(d['id'])
+        if len(calls) == 1:
+            raise app.YTError('YouTube ตอบ 503 (backendError)')
+        return 'ออกอากาศบน YouTube แล้ว'
+    app.yt_golive = flaky
+    try:
+        got = app.show_golive(STAGE, gx)
+        assert not got['ok'] and show(gx)['state'] == 'live' and show(gx)['went'] == [yt] and 'กด Go Live อีกครั้ง' in got['text'], got
+        assert f'show:{gx}' in app.WARNINGS, 'a member that did not go on air is said in the yellow bar'
+        got = app.show_golive(STAGE, gx)
+        assert got['ok'] and calls == [fb, fb] and sorted(show(gx)['went']) == sorted([yt, fb]), (got, calls)
+    finally:
+        app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    # ---- goes live by itself: once every member is through, and its start time (if any) has come ----
+    app.save_show(STAGE, {'id': gx, 'name': 'Go Live', 'dests': [yt, fb], 'golive': 'auto'})
+    go(gx)
+    ticking(time.time(), lambda: show(gx)['state'] == 'live', 'Go Live by itself once ready')
+    assert sorted(show(gx)['went']) == sorted([yt, fb])
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    t0 = time.time()
+    x = app.save_show(STAGE, {'id': gx, 'name': 'Go Live', 'dests': [yt, fb], 'golive': 'auto', 'start': bkk(t0 + 660)})
+    go(gx)                                      # backstage opened by hand, well before the start
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    app.show_tick(x['start_at'] - 30)
+    assert show(gx)['state'] == 'backstage', 'not before its start time'
+    ticking(x['start_at'] + 1, lambda: show(gx)['state'] == 'live', 'Go Live at the start time')
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    # ---- a start time opens backstage SHOW_LEAD before it, so the show can go live on the minute ----
+    app.SHOW_LEAD = 300
+    try:
+        t0 = time.time()
+        x = app.save_show(STAGE, {'id': gx, 'name': 'Go Live', 'dests': [yt, fb], 'golive': 'auto', 'start': bkk(t0 + 1500)})
+        st_ = x['start_at']
+        app.show_tick(st_ - 301)
+        assert not running(yt) and app.show_state(next(y for y in app.load_shows() if y['id'] == gx), st_ - 301) == 'scheduled'
+        assert app.show_state(next(y for y in app.load_shows() if y['id'] == gx), st_ - 299) == 'waiting'
+        ticking(st_ - 299, lambda: running(yt) and running(fb), 'backstage opened ahead of the start')
+        until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+        app.show_tick(st_ - 10)
+        assert show(gx)['state'] == 'backstage', 'in backstage until the start'
+        ticking(st_ + 1, lambda: show(gx)['state'] == 'live', 'on air at the start')
+        app.show_stop(STAGE, gx)
+        settle(yt, fb)
+    finally:
+        app.SHOW_LEAD = 0
+    # ---- a member's own title and caption, where the set gives one ----
+    dests = app.load_dests(STAGE)
+    api = {'id': 'b' * 32, 'name': 'YouTube API 2', 'kind': 'ytapi', 'privacy': 'private', 'channel': 'UCx', 'title': 'เดิม'}
+    app.save_dests(STAGE, dests + [api])
+    v = app.save_show(STAGE, {'id': gx, 'name': 'แยกช่อง', 'dests': [api['id'], yt], 'title': 'ชื่อกลาง', 'caption': 'แคปชั่นกลาง',
+                              'per': {api['id']: {'title': 'ชื่อของ YouTube', 'caption': 'แคปชั่นของ YouTube'}, 'f' * 32: {'title': 'ไม่ใช่สมาชิก'}}})
+    assert v['per'] == {api['id']: {'title': 'ชื่อของ YouTube', 'caption': 'แคปชั่นของ YouTube'}}, v['per']
+    seen, real_yt = [], app.yt_dest
+    app.yt_dest = lambda stage, d, run: (seen.append((d.get('title'), d.get('caption'), d.get('hold'), d.get('set'))), real_yt(stage, d, run))[1]
+    try:
+        go(gx)
+        until(lambda: seen, what='the API member to make its live')
+    finally:
+        app.yt_dest = real_yt
+    assert seen[0] == ('ชื่อของ YouTube', 'แคปชั่นของ YouTube', True, gx), seen
+    assert app.RESTREAM_RUN.get((STAGE, yt)) is None or app.RESTREAM_RUN[(STAGE, yt)]['meta']['caption'] == 'แคปชั่นกลาง'
+    until(lambda: not running(api['id']), what='the API member to fail (not connected here)')
+    app.show_tick()
+    settle(yt)
+    app.delete_show(STAGE, gx)
+    app.save_dests(STAGE, [y for y in app.load_dests(STAGE) if y['id'] != api['id']])
+    # saving: what is checked about the new settings
+    assert 'manual หรือ auto' in (refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'golive': 'soon'}), BadRequest) or '')
+    assert 'ต้องตั้งเวลาเริ่ม' in (refused(lambda: app.save_show(STAGE, {'name': 'x', 'dests': [yt], 'ahead': True}), BadRequest) or '')
 
     # ---- the file cannot be read: said, never "no sets" ----
     good = app.SHOWS.read_text()
