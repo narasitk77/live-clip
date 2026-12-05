@@ -208,6 +208,11 @@ class Facebook(BaseHTTPRequestHandler):
             return self.reply(200, out)
         if G['fail_end']:
             return self.fail(500, 2, 'An unexpected error has occurred. Please retry your request later.', transient=True)
+        if method == 'POST' and q.get('status') == 'LIVE_NOW':      # Go Live on a preview: published
+            if live['status'] not in ('UNPUBLISHED', 'LIVE'):
+                return self.fail(400, 100, 'Invalid parameter')
+            live['status'], live['published_by_go_live'] = 'LIVE', True
+            return self.reply(200, {'id': path})
         if method == 'POST' and q.get('end_live_video') == 'true':
             if live['status'] != 'LIVE':
                 return self.fail(400, 100, 'Invalid parameter')
@@ -236,6 +241,10 @@ def preview_of(lid):
     return f'http://127.0.0.1:{facebook.server_port}/cdn/k{lid}/live-dash/x/{lid}.mpd?oh=sig-{lid}&v={G["preview_ver"]}'
 
 
+def sets():
+    return {x['id']: x for x in app.restream_state([STAGE])['stages'][STAGE]['shows']}
+
+
 def cdn_calls():
     return [c for c in CALLS if c[0] == 'CDN']
 
@@ -243,6 +252,7 @@ def cdn_calls():
 facebook = ThreadingHTTPServer(('127.0.0.1', 0), Facebook)
 threading.Thread(target=facebook.serve_forever, daemon=True).start()
 app.FB_BASE = f'http://127.0.0.1:{facebook.server_port}/v27.0'
+app.SHOW_LEAD = 0
 # the real rule, checked for itself before the fake's address stands in for it: https, a host under fbcdn.net, nothing else
 assert app.FB_PREVIEW_OK.match('https://video.fbkk5-1.fna.fbcdn.net/hvideo-atn/v/live-dash/dash-abr/1.mpd?oh=a')
 for bad in ('http://video.xx.fbcdn.net/a.mpd', 'https://video.fbcdn.net.evil.example/a.mpd', 'https://evilfbcdn.net/a.mpd',
@@ -706,6 +716,47 @@ def main():
     assert 'caption' not in rec(did) and rec(did).get('title') != 'ชื่อจากชุด', 'the destination keeps its own'
     app.stop_restream(STAGE, [did])
     until(lambda: not running(did), what='the stop')
+
+    # ---- a live set's backstage is an unpublished preview whatever the destination's privacy; Go Live publishes a public
+    # one, leaves an unpublished one a preview (a rehearsal) ----
+    sx = app.save_show(STAGE, {'name': 'ชุด FB', 'dests': [did], 'title': 'ชื่อชุด', 'caption': 'แคปชั่นชุด'})['id']
+    plan('hang')
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    lb = rec(did)['fb_live']['id']
+    assert (LIVES[lb]['asked'], LIVES[lb]['title'], LIVES[lb]['description']) == ('UNPUBLISHED', 'ชื่อชุด', 'แคปชั่นชุด'), LIVES[lb]
+    got = app.show_golive(STAGE, sx)
+    assert got['ok'] and 'ซ้อม' in got['results'][0]['note'] and LIVES[lb]['status'] == 'UNPUBLISHED', (got, LIVES[lb])
+    app.show_stop(STAGE, sx)
+    until(lambda: not running(did), what='the stop')
+    assert lb not in LIVES, 'a preview that never went out is deleted'
+    # public: needs the server's permission; backstage is still a preview, and only Go Live puts it out
+    app.FB_PUBLIC = True
+    app.save_restream_dest(STAGE, {'id': did, 'kind': 'fbapi', 'name': 'FB', 'privacy': 'public'})
+    plan('hang')
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    lp = rec(did)['fb_live']['id']
+    assert LIVES[lp]['asked'] == 'UNPUBLISHED' and LIVES[lp]['status'] == 'UNPUBLISHED', ('backstage is never public', LIVES[lp])
+    assert view(did)['held'], 'the page says it is still a preview, though the destination is public'
+    app.FB_PUBLIC = False
+    got = app.show_golive(STAGE, sx)
+    assert not got['ok'] and 'FACEBOOK_API_PUBLIC' in got['results'][0]['error'] and LIVES[lp]['status'] == 'UNPUBLISHED', got
+    app.FB_PUBLIC = True
+    got = app.show_golive(STAGE, sx)
+    assert got['ok'] and LIVES[lp]['status'] == 'LIVE' and LIVES[lp].get('published_by_go_live') and sets()[sx]['state'] == 'live', (got, LIVES[lp])
+    assert rec(did)['fb_live'].get('link', '').startswith('https://www.facebook.com/') and not view(did)['held'], rec(did)
+    until(lambda: app.RESTREAM_RUN[(STAGE, did)]['sent'] > 0, what='a picture going out')
+    app.show_stop(STAGE, sx)
+    until(lambda: not running(did), what='the stop')
+    assert LIVES[lp]['status'] == 'VOD', 'on air: ended, its recording stays on the Page'
+    app.save_restream_dest(STAGE, {'id': did, 'kind': 'fbapi', 'name': 'FB', 'privacy': 'unpublished'})
+    app.FB_PUBLIC = False
+    app.delete_show(STAGE, sx)
+    # a thumbnail through the API is YouTube's only (Facebook has none for a live)
+    s2 = app.save_show(STAGE, {'name': 'ชุด FB2', 'dests': [did]})['id']
+    assert 'YouTube API' in (refused(lambda: app.show_thumb(STAGE, s2, {'did': did, 'data': 'iVBORw0KGgo='}), BadRequest) or '')
+    app.delete_show(STAGE, s2)
 
     # ---- a missed end is found and ended; one that fails stays yellow until it works ----
     LIVES['L90'] = {'status': 'UNPUBLISHED', 'title': 't', 'made': time.time(), 'aired': False}
