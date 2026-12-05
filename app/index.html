@@ -33,6 +33,8 @@
   button, input, select, textarea { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:5px 10px }
   button { cursor:pointer } button:hover { border-color:var(--accent) } button:disabled { opacity:.45; cursor:default }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600 }
+  button.golive { background:var(--live); border-color:var(--live); color:#fff; font-weight:700; padding:7px 18px }
+  .card.onair { border-color:var(--live) }
   input[type=number] { width:80px } input.name { flex:1; min-width:180px }
   .clock { font-variant-numeric:tabular-nums; font-size:18px; font-weight:600 }
   .dim { color:var(--dim) }
@@ -229,6 +231,12 @@
             <div class="row" style="align-items:flex-start"><span>แคปชั่น</span> <textarea id="shCaption" rows="4" style="flex:1;min-width:180px" placeholder="ข้อความใต้ไลฟ์บน YouTube และ Facebook (เว้นว่างได้)"></textarea></div>
             <div class="row"><span>เริ่มเอง</span> <input type="datetime-local" id="shStart"> <span>จบเอง</span> <input type="datetime-local" id="shEnd">
               <button id="shClear" title="ล้างเวลาทั้งสองช่อง">ไม่ตั้งเวลา</button></div>
+            <div class="row"><span>Go Live</span> <select id="shGolive">
+              <option value="manual">กดเองหลังดูใน Backstage</option>
+              <option value="auto">เองทันทีที่ทุกช่องพร้อม (และถึงเวลาเริ่ม ถ้าตั้งไว้)</option></select></div>
+            <div class="row"><label><input type="checkbox" id="shAhead"> สร้างรายการ "กำลังจะมาถึง" บน YouTube ล่วงหน้า
+              <span class="dim">(ได้ลิงก์แชร์ทันทีที่บันทึก · ต้องตั้งเวลาเริ่ม · Facebook ทำล่วงหน้าไม่ได้)</span></label></div>
+            <div id="shPer"></div>
             <div id="shNote" class="dim"></div>
             <div class="row"><button class="primary" id="shSave">บันทึกชุด</button> <button id="shCancel">ยกเลิก</button> <span id="shFormMsg" class="err"></span></div>
           </div>
@@ -930,10 +938,10 @@ function pvCheck() {
 }
 // ---- live sets ("ชุดไลฟ์"): several destinations of a stage under one title and caption, started and stopped as one ----
 // The server runs them (start and end times, "stop together"): this only draws them and sends what a person asks.
-const SH_STATE = { live: 'กำลังส่ง', waiting: 'ถึงเวลาแล้ว รอเริ่ม', scheduled: 'ตั้งเวลาไว้', idle: 'พร้อม' };
+const SH_STATE = { live: 'ออกอากาศอยู่', backstage: 'Backstage (ยังไม่ออกอากาศ)', waiting: 'ถึงเวลาแล้ว กำลังเข้า Backstage', scheduled: 'ตั้งเวลาไว้', idle: 'พร้อม' };
 let shEdit = null;    // id of the set being edited, '' for a new one, null = form closed
 const shList = (st) => ((st || (state && state.restream && state.restream.stages[rsStage()])) || {}).shows || [];
-const shOf = (st, id) => shList(st).find((x) => x.state === 'live' && x.dests.includes(id));
+const shOf = (st, id) => shList(st).find((x) => (x.state === 'live' || x.state === 'backstage') && x.dests.includes(id));
 // a datetime-local value in Thai time whatever the browser's own zone (Thailand has no DST): the server reads it so
 const bkkInput = (t) => t ? new Date(t * 1000 + 7 * 3600 * 1000).toISOString().slice(0, 16) : '';
 function shWhen(x) {
@@ -947,10 +955,17 @@ function renderShows(stage, st, live) {
   if (shEdit && !rs.show_error && !shows.some((x) => x.id === shEdit)) shCloseForm();   // deleted meanwhile; an unreadable file is not a deletion
   const err = rs.show_error ? `<div class="err">${esc(rs.show_error)} · แจ้งผู้ดูแล</div>` : '';
   $('shList').innerHTML = err + (shows.map((x) => {
-    const on = x.state === 'live', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
+    const on = x.state === 'live' || x.state === 'backstage', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
+    const back = x.state === 'backstage', air = x.state === 'live', left = members.filter((d) => !x.went.includes(d.id));
+    const allReady = on && left.length > 0 && left.every((d) => (x.ready[d.id] || {}).ok);
     const chips = members.map((d) => {
-      const c = d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
-      return `<span class="chip ${c}">${esc(d.name)} · ${RS[d.status] || esc(d.status)}</span>`;
+      const r = x.ready[d.id], went = x.went.includes(d.id);
+      const c = went ? 'st-done' : on && r ? (r.ok ? 'st-done' : 'st-run') : d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
+      const what = went ? 'ออกอากาศแล้ว' : on && r ? (r.ok ? `พร้อม · ${r.why}` : r.why) : RS[d.status] || d.status;
+      const ev = x.events[d.id] && /^https:\/\//.test(x.events[d.id].link || '') && !air
+        ? ` <a href="${esc(x.events[d.id].link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์ล่วงหน้า ↗</a>` : '';
+      const pvb = on && d.kind === 'fbapi' && d.broadcast ? ` <button data-sh="pv" data-id="${esc(d.id)}">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิว'}</button>` : '';
+      return `<span class="chip ${c}">${esc(d.name)} · ${esc(what)}${ev}${pvb}</span>`;
     }).join(' ') + (st.error ? ' <span class="chip st-failed">อ่านรายการปลายทางของเวทีนี้ไม่ได้</span>'
       : x.missing.length ? ` <span class="chip st-failed">ปลายทางถูกลบไปแล้ว ${x.missing.length} ช่อง: แก้ชุด</span>` : '');
     const cap = [x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 100 ? x.caption.slice(0, 100) + '…' : x.caption}` : ''].filter(Boolean).join(' · ');
@@ -958,19 +973,32 @@ function renderShows(stage, st, live) {
       : x.missing.length ? 'มีปลายทางในชุดถูกลบไปแล้ว แก้ชุดก่อน' : x.end_at && x.end_at <= state.now ? 'เวลาจบที่ตั้งไว้ผ่านไปแล้ว แก้เวลาจบก่อน'
       : !live ? 'เวทียังไม่มีสัญญาณ (ตั้งเวลาเริ่มไว้ได้ ระบบรอสัญญาณเอง)' : '';
     const can = !off;
-    return `<div class="card">
+    const goOff = !allReady ? 'รอให้ทุกช่องขึ้นว่า "พร้อม" (แพลตฟอร์มเห็นภาพแล้ว)' : stateStale ? 'สถานะไม่อัปเดต' : '';
+    const buttons = air ? `${left.length ? `<button class="primary" data-sh="golive" data-id="${esc(x.id)}" ${goOff ? 'disabled' : ''} title="${esc(goOff)}">Go Live ช่องที่เหลือ</button> ` : ''}<button data-sh="stop" data-id="${esc(x.id)}">จบรายการ</button>`
+      : back ? `<button class="golive" data-sh="golive" data-id="${esc(x.id)}" ${goOff ? 'disabled' : ''} title="${esc(goOff)}">Go Live</button> <button data-sh="stop" data-id="${esc(x.id)}">ออกจาก Backstage</button>`
+      : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${esc(off)}">เข้า Backstage</button>`;
+    return `<div class="card${air ? ' onair' : ''}">
       <div class="row"><b>${esc(x.name)}</b>
-        <span class="chip ${on ? 'st-done' : x.state === 'waiting' ? 'st-run' : ''}">${SH_STATE[x.state] || esc(x.state)}</span>
-        <span class="dim">${esc(shWhen(x))}</span>
-        <span style="margin-left:auto;white-space:nowrap">${on ? `<button data-sh="stop" data-id="${esc(x.id)}">หยุดทั้งชุด</button>`
-          : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${esc(off)}">เริ่มทั้งชุด</button>`}
+        <span class="chip ${air ? 'st-failed' : back ? 'st-run' : x.state === 'waiting' ? 'st-run' : ''}">${air ? '● ' : ''}${SH_STATE[x.state] || esc(x.state)}</span>
+        <span class="dim">${esc(shWhen(x))} · Go Live ${x.golive === 'auto' ? 'เองเมื่อพร้อม' : 'กดเอง'}</span>
+        <span style="margin-left:auto;white-space:nowrap">${buttons}
           <button data-sh="edit" data-id="${esc(x.id)}">แก้</button>${on ? '' : ` <button data-sh="del" data-id="${esc(x.id)}">ลบ</button>`}</span></div>
       <div class="row" style="gap:6px">${chips}</div>
+      ${back ? '<div class="dim">Backstage: ทุกช่องรับภาพแบบพรีวิว ยังไม่มีคนดูเห็น · ดูภาพจากมอนิเตอร์ของเวที หรือ "ดูพรีวิว" ของ Facebook · เมื่อทุกช่องขึ้นว่าพร้อม กด Go Live</div>' : ''}
       ${cap ? `<div class="dim" style="white-space:pre-line">${esc(cap)}</div>` : ''}
+      ${x.sync_error ? `<div class="err">${esc(x.sync_error)}</div>` : ''}
       ${x.text ? `<div class="${!on && /ไม่ได้|ล้มเหลว|เพราะ|ยังเริ่มไม่ได้/.test(x.text) ? 'err' : 'dim'}">${x.at ? esc(rsDay(x.at * 1000)) + ' ' : ''}${esc(x.text)}</div>` : ''}
     </div>`;
   }).join('') || (rs.show_error ? '' : '<div class="dim">ยังไม่มีชุดไลฟ์ของเวทีนี้ กด "+ สร้างชุดไลฟ์" แล้วเลือกปลายทาง เช่น YouTube API กับ Facebook API</div>'));
-  $('shList').querySelectorAll('[data-sh]').forEach((b) => b.onclick = () => shAction(b.dataset.sh, b.dataset.id));
+  $('shList').querySelectorAll('[data-sh]').forEach((b) => b.onclick = () => (b.dataset.sh === 'pv'
+    ? (() => { const d = rsDests().find((y) => y.id === b.dataset.id); if (!d) return; if (pv && pv.id === d.id) pvClose(); else pvOpen(d); renderRestream(); })()
+    : shAction(b.dataset.sh, b.dataset.id)));
+}
+// what Go Live does on each member, in words for the confirm
+function shGoLine(d) {
+  if (d.kind === 'ytapi') return `• ${d.name}: YouTube ${(d.privacy || 'private').toUpperCase()} ` + ({ public: '(ทุกคนเห็น แจ้งผู้ติดตาม)', unlisted: '(คนมีลิงก์ดูได้)' }[d.privacy] || '(เฉพาะคนที่ได้รับเชิญ)');
+  if (d.kind === 'fbapi') return `• ${d.name}: Facebook ` + (d.privacy === 'public' ? 'เผยแพร่บนเพจ (ทุกคนเห็น แจ้งผู้ติดตาม)' : 'ไม่เผยแพร่: ยังเป็นพรีวิว (ซ้อม ไม่มีใครเห็น)');
+  return `• ${d.name}: ช่องแบบใส่ Stream key (ออกอากาศตามที่ตั้งบนแพลตฟอร์ม)`;
 }
 async function shAction(what, id) {
   const x = shList().find((y) => y.id === id), msg = $('shMsg');
@@ -979,15 +1007,22 @@ async function shAction(what, id) {
   const list = x.dests.map((i) => rsDests().find((d) => d.id === i)).filter(Boolean);
   try {
     if (what === 'start') {
-      const extra = [`ชุด "${x.name}": ทุกช่องเริ่มพร้อมกัน ช่องไหนจบ ช่องที่เหลือหยุดตาม`,
+      const plain = list.filter((d) => !RS_API[d.kind]);
+      if (!confirm([`เข้า Backstage ชุด "${x.name}" (เวที ${rsStage().toUpperCase()})?`, ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), '',
+        'ทุกช่องรับภาพแบบพรีวิว ยังไม่ออกอากาศจนกว่าจะกด Go Live' + (x.golive === 'auto' ? ' (ชุดนี้ Go Live เองเมื่อทุกช่องพร้อม' + (x.start_at ? ' และถึงเวลาเริ่ม)' : ')') : ''),
+        plain.length ? `ยกเว้นปลายทางแบบใส่ Stream key (${plain.map((d) => d.name).join(', ')}): ส่งออกทันที แพลตฟอร์มเป็นคนตัดสินว่าออกอากาศเมื่อไร` : '',
         x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 200 ? x.caption.slice(0, 200) + '…' : x.caption}` : '',
-        list.some((d) => !RS_API[d.kind]) && (x.title || x.caption) ? 'ปลายทางแบบใส่ Stream key ใช้ชื่อและแคปชั่นที่ตั้งไว้บนแพลตฟอร์มเอง' : '',
-        x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : ''].filter(Boolean);
-      if (!rsConfirmStart(list, extra)) return;
+        x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : '', 'ช่องไหนจบ ช่องที่เหลือหยุดตาม'].filter(Boolean).join('\n'))) return;
       const r = await rsApi(`show/${id}/start`, { kinds: Object.keys(RS_API) });
       msg.textContent = r.ok ? '' : r.text;
+    } else if (what === 'golive') {
+      const todo = list.filter((d) => !x.went.includes(d.id));
+      if (!confirm([`Go Live ชุด "${x.name}" ตอนนี้?`, ...todo.map(shGoLine), '', 'ทุกช่องออกอากาศพร้อมกัน'].join('\n'))) { msg.textContent = 'ยังไม่ได้ Go Live: ไม่ได้กดยืนยัน'; return; }
+      const r = await rsApi(`show/${id}/golive`, {});
+      msg.textContent = r.ok ? '' : r.text;
     } else if (what === 'stop') {
-      if (!confirm(`หยุดทั้งชุด "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nทุกช่องในชุดหยุดพร้อมกัน\n${rsEndLine(list)}`)) { msg.textContent = NO_CONFIRM; return; }
+      if (!confirm(`${x.state === 'backstage' ? 'ออกจาก Backstage' : 'จบรายการ'} ชุด "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nทุกช่องในชุดหยุดพร้อมกัน\n`
+        + (x.state === 'backstage' ? 'ยังไม่ได้ออกอากาศ: พรีวิวบน Facebook ถูกลบ รายการล่วงหน้าบน YouTube (ถ้ามี) ยังอยู่' : rsEndLine(list)))) { msg.textContent = NO_CONFIRM; return; }
       await rsApi(`show/${id}/stop`, {});
     } else if (what === 'del') {
       if (!confirm(`ลบชุดไลฟ์ "${x.name}"?\nปลายทางในชุดไม่ถูกลบ${x.start_at && x.state !== 'idle' ? ' และเวลาเริ่มที่ตั้งไว้จะถูกยกเลิก' : ''}`)) return;
@@ -1011,20 +1046,48 @@ function shOpenForm(x) {
     || '<span class="dim">เวทีนี้ยังไม่มีปลายทาง เพิ่มปลายทางด้านล่างก่อน</span>';
   $('shTitle').value = x ? x.title : ''; $('shCaption').value = x ? x.caption : '';
   $('shStart').value = bkkInput(x && x.start_at); $('shEnd').value = bkkInput(x && x.end_at);
-  for (const k of ['shTitle', 'shCaption', 'shStart']) $(k).disabled = on;
+  $('shGolive').value = (x && x.golive) || 'manual'; $('shAhead').checked = !!(x && x.ahead);
+  shPerVals = {};
+  for (const [i, v] of Object.entries((x && x.per) || {})) shPerVals[i] = { ...v };
+  shPerRender(x);
+  for (const k of ['shTitle', 'shCaption', 'shStart', 'shAhead']) $(k).disabled = on;
   $('shFormMsg').textContent = '';
   $('shForm').hidden = false;
   shNote();
   $('shName').focus();
+}
+let shPerVals = {};   // what was typed per member, kept across a change of the picked members
+function shPerKeep() {
+  $('shPer').querySelectorAll('[data-per]').forEach((box) => {
+    const v = shPerVals[box.dataset.per] = shPerVals[box.dataset.per] || {};
+    box.querySelectorAll('[data-k="title"],[data-k="caption"]').forEach((el) => { v[el.dataset.k] = el.value; });
+  });
+}
+function shPerRender(x) {
+  const on = !!x && x.state === 'live' || !!x && x.state === 'backstage';
+  const sid = shEdit, picked = [...$('shDests').querySelectorAll('input:checked')].map((i) => rsDests().find((d) => d.id === i.value)).filter(Boolean);
+  const cur = shList().find((y) => y.id === sid);
+  $('shPer').innerHTML = picked.map((d) => {
+    const v = shPerVals[d.id] || {}, has = !!(v.title || v.caption), yt = d.kind === 'ytapi';
+    const thumb = yt && cur && cur.thumbs.includes(d.id) ? `<img src="${ORIGIN}/show-thumb/${esc(sid)}/${esc(d.id)}?t=${Date.now()}" alt="" style="height:54px;border-radius:4px"> <label><input type="checkbox" data-k="nothumb"> ลบภาพปก</label>` : '';
+    return `<details class="card" data-per="${esc(d.id)}" ${has ? 'open' : ''}><summary>ตั้งแยกสำหรับ "${esc(d.name)}"${has ? ' (ตั้งไว้)' : ''}${yt ? ' · ภาพปก' : ''}</summary>
+      <div class="row"><span>ชื่อไลฟ์</span> <input class="name" data-k="title" maxlength="100" value="${esc(v.title || '')}" placeholder="เว้นว่าง = ใช้ของชุด" ${on ? 'disabled' : ''}></div>
+      <div class="row" style="align-items:flex-start"><span>แคปชั่น</span> <textarea data-k="caption" rows="3" style="flex:1;min-width:180px" placeholder="เว้นว่าง = ใช้ของชุด" ${on ? 'disabled' : ''}>${esc(v.caption || '')}</textarea></div>
+      ${yt ? `<div class="row"><span>ภาพปก</span> <input type="file" data-k="thumb" accept="image/jpeg,image/png"> ${thumb}
+        <span class="dim">JPEG/PNG ไม่เกิน 2 MB แนะนำ 1280x720 · ขึ้นบน YouTube ทันทีถ้าสร้างล่วงหน้าแล้ว ไม่งั้นตอนเข้า Backstage</span></div>` : ''}
+      ${d.kind === 'fbapi' ? '<div class="dim">Facebook ไม่มี API ให้ตั้งภาพปกของไลฟ์ ตั้งเองใน Meta Business Suite ได้หลังจบ</div>' : ''}
+    </details>`;
+  }).join('');
 }
 function shNote() {
   const picked = [...$('shDests').querySelectorAll('input:checked')].map((i) => rsDests().find((d) => d.id === i.value)).filter(Boolean);
   const plain = picked.filter((d) => !RS_API[d.kind]).length, fb = picked.some((d) => d.kind === 'fbapi' || /facebook\.com/.test(d.server || ''));
   const bytes = new TextEncoder().encode($('shCaption').value).length;
   $('shNote').textContent = [
-    'ชื่อไลฟ์และแคปชั่นใช้ตอนระบบสร้างไลฟ์บน YouTube API / Facebook API ทุกครั้งที่เริ่มชุด',
+    'ชื่อไลฟ์และแคปชั่นใช้ตอนระบบสร้างไลฟ์บน YouTube API / Facebook API (ตั้งแยกต่อช่องได้ด้านบน)',
+    `ตั้งเวลาเริ่มไว้: ระบบเข้า Backstage เองก่อนเวลา ${(shList()[0] || {}).lead_min || 5} นาที แล้ว Go Live ตามตัวเลือกด้านบน`,
     plain ? `ปลายทางแบบใส่ Stream key ${plain} ช่อง: ใช้ชื่อและแคปชั่นที่ตั้งไว้บนแพลตฟอร์มเอง (ระบบตั้งให้ไม่ได้)` : '',
-    `เวลาเป็นเวลาไทย · ถึงเวลาเริ่มแล้วเวทียังไม่มีสัญญาณ ระบบรอและลองใหม่เองจนถึงเวลาจบ (ไม่ตั้งเวลาจบ = รอไม่เกิน ${(state.restream || {}).show_wait_min || 120} นาที) · ไม่ต้องเปิดหน้านี้ค้างไว้`,
+    `เวลาเป็นเวลาไทย · ถึงเวลาแล้วเวทียังไม่มีสัญญาณ ระบบรอและลองใหม่เองจนถึงเวลาจบ (ไม่ตั้งเวลาจบ = รอไม่เกิน ${(state.restream || {}).show_wait_min || 120} นาที) · ไม่ต้องเปิดหน้านี้ค้างไว้`,
     fb ? 'Facebook ตัดไลฟ์ที่ยาวเกิน 8 ชั่วโมง' : '',
     bytes > 4000 ? `แคปชั่น ${bytes} ไบต์ (YouTube รับไม่เกิน 5000 ไบต์)` : '',
   ].filter(Boolean).join(' · ');
@@ -1032,7 +1095,7 @@ function shNote() {
 $('shAdd').onclick = () => shOpenForm(null);
 $('shCancel').onclick = shCloseForm;
 $('shClear').onclick = () => { if (!$('shStart').disabled) $('shStart').value = ''; $('shEnd').value = ''; };
-$('shDests').onchange = shNote;
+$('shDests').onchange = () => { shPerKeep(); shPerRender(shList().find((y) => y.id === shEdit)); shNote(); };
 $('shCaption').oninput = shNote;
 $('shSave').onclick = async () => {
   const msg = $('shFormMsg'), btn = $('shSave');
@@ -1041,10 +1104,29 @@ $('shSave').onclick = async () => {
   const half = ['shStart', 'shEnd'].find((k) => !$(k).disabled && $(k).validity && $(k).validity.badInput);
   if (half) { msg.textContent = `กรอก${half === 'shStart' ? 'เวลาเริ่ม' : 'เวลาจบ'}ไม่ครบ (ต้องมีทั้งวันที่และเวลา) หรือกด "ไม่ตั้งเวลา"`; return; }
   if (btn.disabled) return;
+  shPerKeep();
+  const ids = [...$('shDests').querySelectorAll('input:checked')].map((i) => i.value);
+  const per = Object.fromEntries(ids.filter((i) => shPerVals[i] && (shPerVals[i].title || shPerVals[i].caption)).map((i) => [i, shPerVals[i]]));
+  const files = [...$('shPer').querySelectorAll('[data-per]')].map((box) => ({ did: box.dataset.per,
+    file: (box.querySelector('[data-k="thumb"]') || {}).files?.[0], drop: !!(box.querySelector('[data-k="nothumb"]') || {}).checked }))
+    .filter((f) => ids.includes(f.did) && (f.file || f.drop));
+  const big = files.find((f) => f.file && f.file.size > 2 * 1024 * 1024);
+  if (big) { msg.textContent = `ภาพปกใหญ่เกิน 2 MB (${Math.round(big.file.size / 1024)} KB) ย่อก่อน`; return; }
+  // made ahead with a public member: the upcoming entry is on the channel, for everyone, the moment this is saved
+  const pub = $('shAhead').checked && !$('shAhead').disabled ? ids.map((i) => rsDests().find((d) => d.id === i)).filter((d) => d && d.kind === 'ytapi' && d.privacy === 'public') : [];
+  if (pub.length && !confirm(`สร้างรายการ PUBLIC "กำลังจะมาถึง" บน YouTube ทันทีที่บันทึก (${pub.map((d) => d.name).join(', ')})\nคนดูเห็นและกดรับการแจ้งเตือนได้ตั้งแต่ตอนนี้\nบันทึกเลย?`)) { msg.textContent = 'ยังไม่ได้บันทึก: ไม่ได้กดยืนยัน'; return; }
   btn.disabled = true;
   try {
-    await rsApi('show', { id: shEdit || undefined, name: $('shName').value, dests: [...$('shDests').querySelectorAll('input:checked')].map((i) => i.value),
-      title: $('shTitle').value, caption: $('shCaption').value, start: $('shStart').value, end: $('shEnd').value });
+    const v = await rsApi('show', { id: shEdit || undefined, name: $('shName').value, dests: ids, title: $('shTitle').value, caption: $('shCaption').value,
+      start: $('shStart').value, end: $('shEnd').value, golive: $('shGolive').value, ahead: $('shAhead').checked, per });
+    const errs = [];
+    for (const f of files) {
+      try {
+        const data = f.drop ? '' : await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = () => no(new Error('อ่านไฟล์ภาพไม่ได้')); r.readAsDataURL(f.file); });
+        await rsApi(`show/${v.id}/thumb`, { did: f.did, data });
+      } catch (e) { errs.push(`ภาพปก: ${e.message}`); }
+    }
+    if (errs.length) { shEdit = v.id; msg.textContent = 'บันทึกชุดแล้ว แต่ ' + errs.join(' · '); await loadState(); return; }
     shCloseForm();
     await loadState();
   } catch (e) { msg.textContent = e.message; } finally { btn.disabled = false; }
