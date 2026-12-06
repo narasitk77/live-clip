@@ -891,7 +891,7 @@ async function pvOpen(d) {
   const url = `${ORIGIN}/fbpreview/${encodeURIComponent(mine.stage)}/${d.id}/live/manifest.mpd`, msg = $('pvMsg');
   $('pvBox').hidden = false; $('pvVideo').hidden = false;
   $('pvTitle').textContent = `พรีวิวจาก Facebook: "${d.name}" ของเวที ${mine.stage} · ${d.privacy === 'unpublished' ? 'ตั้งเป็นไม่เผยแพร่ (ไม่ขึ้นบนเพจ)'
-    : d.held ? 'ยังเป็นพรีวิวใน Backstage (ยังไม่มีใครเห็น จนกว่าจะกด Go Live)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
+    : d.held ? 'ยังเป็นพรีวิวใน Backstage (ยังไม่มีผู้ชม จนกว่าจะ Go Live)' : 'ตั้งเป็น PUBLIC: คนทั่วไปเห็นไลฟ์นี้บน Facebook'}`;
   msg.textContent = 'กำลังเปิดพรีวิว…';
   try {
     await dashLib();
@@ -1008,7 +1008,7 @@ function renderShows(stage, st, live) {
 // what Go Live does on each member, in words for the confirm
 function shGoLine(d) {
   if (d.kind === 'ytapi') return `• ${d.name}: YouTube ${(d.privacy || 'private').toUpperCase()} ` + ({ public: '(ทุกคนเห็น แจ้งผู้ติดตาม)', unlisted: '(คนมีลิงก์ดูได้)' }[d.privacy] || '(เฉพาะคนที่ได้รับเชิญ)');
-  if (d.kind === 'fbapi') return `• ${d.name}: Facebook ` + (d.privacy === 'public' ? 'เผยแพร่บนเพจ (ทุกคนเห็น แจ้งผู้ติดตาม)' : 'ไม่เผยแพร่: ยังเป็นพรีวิว (ซ้อม ไม่มีใครเห็น)');
+  if (d.kind === 'fbapi') return `• ${d.name}: Facebook ` + (d.privacy === 'public' ? 'เผยแพร่บนเพจ (ทุกคนเห็น แจ้งผู้ติดตาม)' : 'ไม่เผยแพร่: ยังเป็นพรีวิว (ซ้อม ไม่มีผู้ชม)');
   return `• ${d.name}: ช่องแบบใส่ Stream key (ออกอากาศตามที่ตั้งบนแพลตฟอร์ม)`;
 }
 async function shAction(what, id) {
@@ -1022,7 +1022,7 @@ async function shAction(what, id) {
       if (!confirm([`เข้า Backstage ชุด "${x.name}" (เวที ${rsStage().toUpperCase()})?`, ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), '',
         'ทุกช่องรับภาพแบบพรีวิว ยังไม่ออกอากาศจนกว่าจะกด Go Live' + (x.golive === 'auto' ? ' (ชุดนี้ Go Live เองเมื่อทุกช่องพร้อม' + (x.start_at ? ' และถึงเวลาเริ่ม)' : ')') : ''),
         plain.length ? `ยกเว้นปลายทางแบบใส่ Stream key (${plain.map((d) => d.name).join(', ')}): ส่งออกทันที แพลตฟอร์มเป็นคนตัดสินว่าออกอากาศเมื่อไร` : '',
-        list.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? `YouTube แบบ PUBLIC (${list.filter((d) => d.kind === 'ytapi' && d.privacy === 'public').map((d) => d.name).join(', ')}): รายการ "กำลังจะมาถึง" อยู่บนช่องให้ทุกคนเห็นตั้งแต่เข้า Backstage (เห็นชื่อไลฟ์ ยังไม่เห็นภาพจนกว่าจะกด Go Live)` : '',
+        list.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? `YouTube แบบ PUBLIC (${list.filter((d) => d.kind === 'ytapi' && d.privacy === 'public').map((d) => d.name).join(', ')}): รายการ "กำลังจะมาถึง" อยู่บนช่องให้ทุกคนเห็นตั้งแต่เข้า Backstage (เห็นชื่อไลฟ์ ยังไม่เห็นภาพจนกว่าจะ Go Live)` : '',
         x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 200 ? x.caption.slice(0, 200) + '…' : x.caption}` : '',
         x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : '', 'ช่องไหนจบ ช่องที่เหลือหยุดตาม'].filter(Boolean).join('\n'))) return;
       const r = await rsApi(`show/${id}/start`, { kinds: Object.keys(RS_API) });
@@ -1033,7 +1033,7 @@ async function shAction(what, id) {
       if (!confirm([`Go Live ชุด "${x.name}" ตอนนี้?`, ...todo.map(shGoLine), '',
         reh.length === todo.length ? 'ทุกช่องเป็นการซ้อม: ไม่มีอะไรออกอากาศจริง' : reh.length ? 'ช่องอื่นออกอากาศพร้อมกัน · Facebook ที่ไม่เผยแพร่ยังเป็นพรีวิว (ซ้อม)' : 'ทุกช่องออกอากาศพร้อมกัน'].join('\n'))) { msg.textContent = 'ยังไม่ได้ Go Live: ไม่ได้กดยืนยัน'; return; }
       const r = await rsApi(`show/${id}/golive`, {});
-      msg.textContent = r.ok ? '' : r.text;
+      msg.textContent = r.ok && !(r.results || []).some((y) => y.unconfirmed) ? '' : r.text;   // (YouTube not confirmed live yet: said)
     } else if (what === 'stop') {
       if (!confirm(`${x.state === 'backstage' ? 'ออกจาก Backstage' : 'จบรายการ'} ชุด "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nทุกช่องในชุดหยุดพร้อมกัน\n`
         + (x.state === 'backstage' ? 'ยังไม่ได้ออกอากาศ: พรีวิวบน Facebook ถูกลบ รายการล่วงหน้าบน YouTube (ถ้ามี) ยังอยู่' : rsEndLine(list)))) { msg.textContent = NO_CONFIRM; return; }

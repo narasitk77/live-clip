@@ -1973,6 +1973,14 @@ def resume_restreams():
     away = time.time() - alive.stat().st_mtime if alive.exists() else None
     fresh = bool(RESTREAM_PIN) and away is not None and away <= RECONNECT_MIN * 60
     sample_stages()   # so a resumed push starts from what MediaMTX says, not from "never asked"
+    try:
+        # a live set's members push held (backstage). The hold lives on the run, not on the destination, so it is carried
+        # on here: a reconnect still re-holds a broadcast someone set to Auto-start meanwhile (yt_broadcast)
+        with RESTREAM_LOCK:
+            in_sets = {(y.get('stage'), i): y['id'] for y in load_shows() if y.get('live') for i in y.get('dests') or []}
+    except (OSError, ValueError):
+        log.exception('restream: the live sets cannot be read: resumed members are not held again on a reconnect')
+        in_sets = {}        # (show_tick says a bad shows file loud)
     for f in sorted(RESTREAM.glob('*.json')):
         stage = f.stem
         if not NAME_RE.match(stage):
@@ -1999,7 +2007,7 @@ def resume_restreams():
                     rs_event(stage, d.get('name'), text)
                     continue
                 with RESTREAM_LOCK:
-                    run = RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest)
+                    run = RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest, {'hold': True, 'set': in_sets[(stage, did)]} if (stage, did) in in_sets else None)
                     run['yt_resumed'] = d.get('kind') in API_KINDS   # carries on its live, never makes a new one
                 rs_event(stage, d.get('name'), f'แอปเริ่มใหม่ (หยุดไป {away:.0f} วินาที) ส่งต่อให้เอง')
                 threading.Thread(target=run_push, args=(stage, did), daemon=True,
@@ -2025,6 +2033,8 @@ SHOW_THUMBS = DATA / 'show-thumbs'  # <set>-<destination>: a YouTube member's th
 SHOW_LEAD = 5 * 60                 # a start time opens backstage this long before it (so it can go live on the minute)
 SHOW_READY_EVERY = 10              # how often a set in backstage asks the platforms whether each member's picture is in
 SHOW_READY_FAST = 3                # ... while one of them is not in yet (the page waits on it to press Go Live)
+SHOW_HOLD_EVERY = 30               # ... and this often whether each held YouTube broadcast is still held (someone may turn
+                                   # Auto-start on in Studio mid-backstage: with the picture arriving it would air)
 SHOW_SYNC_EVERY = 60               # how often a set whose YouTube entries made ahead could not be written tries again
 SHOW_THUMB_MAX = 2 * 1024 * 1024   # bytes: YouTube's limit for a thumbnail sent in one request
 SHOW_READY = {}                    # set id -> {destination id: {'ok', 'why', 'at'}} (LOCK): for the page
@@ -2089,6 +2099,21 @@ def show_caption(text):
         raise BadRequest(f'แคปชั่นยาวเกินไป ({len(text.encode())} ไบต์) YouTube รับได้ไม่เกิน {SHOW_CAPTION_MAX} ไบต์ '
                          '(ภาษาไทยราว 1,600 ตัวอักษร)')
     return text
+
+
+def show_warning_clear_if(sid, marker):
+    """The set's alert line goes if it is still the one about marker (another alert written since stays)."""
+    with LOCK:
+        cur = WARNINGS.get(f'show:{sid}') or ''
+    if marker in cur:
+        set_warning(f'show:{sid}', None)
+
+
+def show_hold_clear(sid, ids):
+    """The members' own alert lines (a held broadcast that aired by itself, or could not be held): cleared once their
+    claim is over (counted by Go Live, held again, the set ended or deleted, a new round)."""
+    for i in ids:
+        set_warning(f'show:{sid}:{i}', None)
 
 
 def show_alarm(sid, msg):
@@ -2256,6 +2281,7 @@ def delete_show(stage, sid):
         except FileNotFoundError:
             pass
     set_warning(f'show:{sid}', None)
+    show_hold_clear(sid, x.get('dests') or [])
 
 
 def show_start(stage, sid, known=None, by='user'):
@@ -2322,7 +2348,7 @@ def show_start(stage, sid, known=None, by='user'):
                             + (' · Go Live เองเมื่อทุกช่องพร้อม' + (' และถึงเวลาเริ่ม' if x.get('start_at') else '')
                                if x.get('golive') == 'auto' else ' · ยังไม่ออกอากาศ กด Go Live เมื่อพร้อม'))
                     set_show(sid, live=True, started_at=now, at=now, text=text, fired=fired, waited=None, phase='backstage',
-                             went={}, rehearsed=[], golive_waited=None)
+                             went={}, rehearsed=[], golive_unsure=[], golive_unconf=[], golive_waited=None)
                 rs_event(stage, f'ชุด {x.get("name")}', text)
         except BaseException:
             # whatever went wrong after members started (a write that failed, anything unforeseen): none of them may
@@ -2336,6 +2362,7 @@ def show_start(stage, sid, known=None, by='user'):
             show_alarm(sid, f'ชุดไลฟ์ "{x.get("name")}" เวที {stage}: {text}')
         elif not bad:
             set_warning(f'show:{sid}', None)
+            show_hold_clear(sid, ids)
         return {'results': results, 'ok': not bad, 'text': text}
     finally:
         with RESTREAM_LOCK:
@@ -2406,7 +2433,8 @@ def show_golive_once(stage, sid, by='user'):
             text = (yt_golive(stage, d, mark) if d.get('kind') == 'ytapi' else fb_golive(stage, d, mark) if d.get('kind') == 'fbapi'
                     else 'ปลายทางแบบใส่ Stream key ออกอากาศตามที่ตั้งไว้บนแพลตฟอร์ม')
             # what Facebook answered decides it: an unpublished preview stays a preview (done, nothing went out)
-            results[i] = {'id': i, 'ok': True, 'note': text, 'rehearsal': text == FB_REHEARSAL}
+            results[i] = {'id': i, 'ok': True, 'note': text, 'rehearsal': text == FB_REHEARSAL,
+                          'unconfirmed': text.startswith(YT_UNCONFIRMED)}
         except YTError as e:
             # no answer (or a 5xx) once the transition / publish went out: it may have happened - a press again finds
             # out ("อยู่แล้ว"). Before that (a read failed), nothing was asked of the platform: a plain "not yet"
@@ -2421,7 +2449,7 @@ def show_golive_once(stage, sid, by='user'):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(YT_TIMEOUT * 3)
+        t.join(YT_TIMEOUT * 4 + YT_LIVE_WAIT)     # (yt_golive's own worst case: three calls, the wait for live, one more ask)
     now = time.time()
     out = [results.get(i) or ({'id': i, 'ok': False, 'unsure': True,
                                'error': 'ยังไม่ได้คำตอบจากแพลตฟอร์มในเวลา: อาจออกอากาศไปแล้ว กด Go Live อีกครั้งเพื่อตรวจ'} if i in sent else
@@ -2436,12 +2464,18 @@ def show_golive_once(stage, sid, by='user'):
     names = {i: (show_member(stage, i) or {}).get('name') or i[:8] for i in x.get('dests') or []}
     # the headline is the whole set's (an earlier press counts): a retry of the one left never says "nothing aired"
     # while another member is on air, nor "the whole set" while one is a rehearsal
-    aired = [i for i in went if i not in rehearsed]
+    # a transition YouTube took but has not shown live yet is counted (went), and said as waiting - never as on air
+    unconf = [r for r in out if r.get('unconfirmed')]
+    waiting = {r['id'] for r in unconf} | {i for i in x.get('golive_unconf') or [] if i in went and i not in recs and yt_cycle(stage, i) != 'live'}
+    aired = [i for i in went if i not in rehearsed and i not in waiting]
     quote = lambda ids: ', '.join(f'"{names.get(i) or i[:8]}"' for i in ids)     # noqa: E731
     text = ' · '.join(filter(None, [
-        ('ออกอากาศทั้งชุดแล้ว' if not bad and not rehearsed else f'ออกอากาศ {len(aired)} จาก {len(x.get("dests") or [])} ช่อง' if aired
-         else '' if any(r.get('unsure') for r in bad) else 'ยังไม่มีช่องไหนออกอากาศจริง'),     # (no answer: it may have)
-        f'ซ้อม (Facebook ไม่เผยแพร่ ไม่มีใครเห็น): {quote(sorted(rehearsed))}' if rehearsed else '',
+        ('ออกอากาศทั้งชุดแล้ว' if not bad and not rehearsed and not waiting else f'ออกอากาศ {len(aired)} จาก {len(x.get("dests") or [])} ช่อง'
+         if aired else '' if waiting or any(r.get('unsure') for r in bad) else 'ยังไม่มีช่องไหนออกอากาศจริง'),     # (no answer: it may have)
+        f'ซ้อม (Facebook ไม่เผยแพร่ ไม่มีผู้ชม): {quote(sorted(rehearsed))}' if rehearsed else '',
+        (YT_WAITING + ': ' + '; '.join([f'"{names[r["id"]]}" {r["note"]}' for r in unconf]
+                                        + [f'"{names.get(i) or i[:8]}" (ยังไม่ขึ้นว่า live)' for i in sorted(waiting - {r['id'] for r in unconf})]))
+        if waiting else '',
         ('ยังไม่ออก: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if not r.get('unsure'))) if any(not r.get('unsure') for r in bad) else '',
         ('ไม่รู้ผล: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if r.get('unsure'))) if any(r.get('unsure') for r in bad) else '',
         'กด Go Live อีกครั้งเพื่อลองช่องที่เหลือ' if bad else '']))
@@ -2460,15 +2494,21 @@ def show_golive_once(stage, sid, by='user'):
         if left:
             text = f'ชุดถูกหยุดระหว่าง Go Live ({text}) · ระบบจบไลฟ์ที่อาจขึ้นไปแล้วให้'
         elif cur:
-            set_show(sid, went=went, rehearsed=sorted(rehearsed), phase='live' if went else 'backstage', at=now, text=text[:600],
-                     golive_waited=None, golive_failed=failed)
+            # golive_unsure: members whose transition may have gone through unanswered - a hold check that then finds
+            # them on air must not blame Auto-start (this Go Live's own "no result" alert is the true one)
+            unsure = {r['id'] for r in out if r.get('unsure')} | {i for i in cur.get('golive_unsure') or [] if i not in sent and i not in went}
+            set_show(sid, went=went, rehearsed=sorted(rehearsed), golive_unsure=sorted(unsure), golive_unconf=sorted(waiting),
+                     phase='live' if went else 'backstage', at=now, text=text[:600], golive_waited=None, golive_failed=failed)
         if not repeat:      # (an auto Go Live failing the same way every few seconds is said once)
             for r in out:
                 rs_event(stage, names[r['id']], ('Go Live: ' + r['note']) if r['ok']
                          else ('Go Live ไม่รู้ผล: ' if r.get('unsure') else 'Go Live ไม่สำเร็จ: ') + r['error'])
             rs_event(stage, f'ชุด {x.get("name")}', text + (' (ตามเวลาที่ตั้งไว้)' if by == 'schedule' else ''))
-    if (bad or left) and not repeat:
+    show_hold_clear(sid, [r['id'] for r in out if r['ok']])     # counted: a member's "aired by itself" alert is done
+    if (bad or left or waiting) and not repeat:
         show_alarm(sid, f'ชุดไลฟ์ "{x.get("name")}" เวที {stage}: {text}')
+    elif not bad and not left and not waiting:
+        set_warning(f'show:{sid}', None)        # every member counted and confirmed: an earlier press's alert is over
     if left and maybe:
         show_sync(sid)
     return {'results': out, 'ok': not bad, 'text': text}
@@ -2722,6 +2762,11 @@ def show_end(stage, x, reason, by, now):
              **({'consumed': True} if yt & set(x.get('went') or {}) else {}))
     with LOCK:
         SHOW_READY.pop(x['id'], None)
+        for e in (x.get('events') or {}).values():      # (a made-ahead entry keeps its id into the next round)
+            YT_HOLD_SEEN.pop(e.get('id'), None)
+    show_hold_clear(x['id'], x.get('dests') or [])
+    if not x.get('golive_failed'):                    # (waiting for YouTube's live: over with the round - unless the
+        show_warning_clear_if(x['id'], YT_WAITING)    # same line says another member's failure / no result)
     rs_event(stage, f'ชุด {x.get("name")}', reason)
 
 
@@ -2778,8 +2823,9 @@ def show_tick(now=None):
                 if x.get('start_at') and not x.get('fired') and now >= x['start_at'] - SHOW_LEAD:
                     # its time came while it was in backstage or on air (opened by hand before it): this run IS that round
                     set_show(sid, fired=True, waited=None)
-                    set_warning(f'show:{sid}', None)
-                if x.get('phase') == 'backstage' or set(x.get('dests') or []) - set(x.get('went') or {}):
+                    if x.get('waited'):     # (only the "cannot start yet" bar is this step's: a Go Live's own alert stays)
+                        set_warning(f'show:{sid}', None)
+                if x.get('phase') == 'backstage' or set(x.get('dests') or []) - set(x.get('went') or {}) or x.get('golive_unconf'):
                     # (on air with a member still to go: the page's "Go Live the rest" waits on it). Off the loop: the
                     # platforms may take seconds to answer, and stop-together and end times must not wait on them
                     with RESTREAM_LOCK:
@@ -2857,7 +2903,7 @@ def show_tick_backstage(x, now):
     real = time.time()      # (a cache of what the platforms said: real time, whatever clock the schedule runs on)
     every = SHOW_READY_EVERY if seen and all(v.get('ok') for v in seen.values()) else SHOW_READY_FAST
     if real - min([v.get('at') or 0 for v in seen.values()] or [0]) >= every or set(seen) != set(x.get('dests') or []):
-        ready = {}
+        ready, confirmed = {}, []
         for i in x.get('dests') or []:
             with RESTREAM_LOCK:
                 run, d = RESTREAM_RUN.get((stage, i)), show_member(stage, i)
@@ -2867,10 +2913,17 @@ def show_tick_backstage(x, now):
                     ok, why = False, 'ไม่ได้ส่งอยู่'
                 elif status != 'streaming':
                     ok, why = False, SHOW_RUN_TH.get(status, status or '')
+                elif i in (x.get('went') or {}) and i in (x.get('golive_unconf') or []):
+                    cycle = yt_cycle(stage, i)
+                    ok, why = True, 'ออกอากาศแล้ว' if cycle == 'live' else f'{YT_WAITING} (สถานะ {cycle or "ถามไม่ได้"})'
+                    if cycle == 'live':
+                        confirmed.append(i)
                 elif i in (x.get('went') or {}):
-                    ok, why = True, 'ออกอากาศแล้ว'
+                    ok, why = True, 'ซ้อม (Facebook ไม่เผยแพร่)' if i in (x.get('rehearsed') or []) else 'ออกอากาศแล้ว'
                 elif d.get('kind') == 'ytapi':
                     ok, why = yt_ready(d)
+                    if sid not in SHOW_GOING and not show_on_air(x):     # (a Go Live under way changes it itself)
+                        why = yt_hold_watch(stage, sid, d, real) or why
                 elif d.get('kind') == 'fbapi':
                     ok, why = fb_ready(d)
                 else:
@@ -2880,6 +2933,16 @@ def show_tick_backstage(x, now):
             ready[i] = {'ok': ok, 'why': why, 'at': real}
         with LOCK:
             SHOW_READY[sid] = ready
+        if confirmed:
+            with RESTREAM_LOCK:
+                cur = next((y for y in load_shows() if y['id'] == sid), None) or {}
+                still = [i for i in cur.get('golive_unconf') or [] if i not in confirmed]
+                if cur.get('live'):
+                    set_show(sid, golive_unconf=still)
+            for i in confirmed:
+                rs_event(stage, (show_member(stage, i) or {}).get('name'), 'YouTube ยืนยันแล้ว: ออกอากาศ (live)')
+            if not still and not cur.get('golive_failed'):      # (the same line also says a failure that still holds)
+                show_warning_clear_if(sid, YT_WAITING)
     # (in backstage, or on air with a member that failed on the way: a set that goes live by itself tries that one again)
     if x.get('golive') != 'auto' or (x.get('start_at') and now < x['start_at']) or now - (x.get('golive_tried') or 0) < SHOW_RETRY:
         return
@@ -2933,6 +2996,9 @@ YT_REPAIR = threading.Lock()       # one repair pass at a time (the janitor star
 YT_ENDING = set()                  # (stage, id) a repair is settling right now (RESTREAM_LOCK): no start meanwhile
 YT_STARTS = [0]                    # the last start time handed to an insert (s, YT_LOCK): each one gets its own second
 YT_INFLIGHT = set()                # start times of inserts a push is still resolving (RESTREAM_LOCK): the repair keeps off
+YT_HOLD_SEEN = {}                  # broadcast id -> (when its hold was last checked in backstage, what was said) (LOCK)
+YT_LIVE_WAIT = 20                  # Go Live waits this long for YouTube to say "live" (liveStarting takes ~10 s) before
+YT_LIVE_POLL = 2                   # it says "on air", asking this often
 
 
 class YTError(Exception):
@@ -3257,6 +3323,9 @@ def yt_broadcast(stage, d, must_exist=False):
         # anything else would put the preview on air; an ordinary push never takes on a held one (it would never air)
         fits = (cycle in ('created', 'ready') and held and old == d.get('ahead_bid', old)) if d.get('hold') else (cycle in YT_AIRED or not held)
         if cycle in YT_LIVE and (must_exist or (st.get('privacyStatus') == privacy and fits)):
+            if d.get('hold') and cycle in ('created', 'ready') and show_backstage(d.get('set')):
+                # a reconnect in backstage: still held? (Auto-start turned on meanwhile would air it as the picture returns)
+                yt_hold_ahead(stage, d, old, items[0].get('contentDetails') or {}, during=True)
             # (a reconnect keeps a privacy someone changed in Studio mid-show: that was their call)
             if (items[0].get('contentDetails') or {}).get('boundStreamId') != stream['id']:
                 # a bind that failed before, or a stream remade since: never push into a broadcast not fed by it
@@ -3287,7 +3356,7 @@ def yt_broadcast(stage, d, must_exist=False):
         # keep: never aired, its end hands it back to the set (the upcoming entry stays) instead of deleting it
         yt_update(stage, d, lambda r: r.update(yt_broadcast={'id': ahead, 'at': time.time(), 'keep': True}))
         yt_call('POST', 'liveBroadcasts/bind', {'id': ahead, 'streamId': stream['id'], 'part': 'id,contentDetails'})
-        rs_event(stage, d.get('name'), f'ใช้ไลฟ์ล่วงหน้าบน YouTube ({privacy}) https://youtu.be/{ahead} ยังไม่ออกอากาศจนกว่าจะกด Go Live')
+        rs_event(stage, d.get('name'), f'ใช้ไลฟ์ล่วงหน้าบน YouTube ({privacy}) https://youtu.be/{ahead} ยังไม่ออกอากาศจนกว่าจะ Go Live')
         return ahead, stream
     title = yt_title(stage, d)
     pending = {'title': title, 'start': yt_start_time(), 'at': time.time()}
@@ -3475,18 +3544,21 @@ def yt_held(cd):
     return cd.get('enableAutoStart') is False and not (cd.get('monitorStream') or {}).get('enableMonitorStream')
 
 
-def yt_hold_ahead(stage, d, bid, cd):
-    """A made-ahead entry someone set to Auto-start (or monitor stream) in YouTube Studio is held again before its
-    stream is bound: bound with Auto-start on, YouTube puts it on air the moment the picture arrives - in backstage,
-    before Go Live, in public for a public destination. An update of contentDetails resets what it leaves out, so
-    what a Studio user may have set is sent back as it was. Refused when it does not stay held."""
+def yt_hold_ahead(stage, d, bid, cd, during=False):
+    """A held broadcast (a live set's backstage, or one made ahead) found set to Auto-start (or monitor stream) - by
+    someone in YouTube Studio, say - is held again: bound with Auto-start on, YouTube puts it on air the moment the
+    picture arrives, before Go Live (in public for a public destination). Checked before a made-ahead entry's stream
+    is bound, on a reconnect in backstage, and every SHOW_HOLD_EVERY in backstage (during=True). An update of
+    contentDetails resets what it leaves out, so what a Studio user may set is sent back as it was. Refused when it
+    does not stay held."""
     if yt_held(cd):
         return
 
-    def why(c):     # which of the two Studio settings is on, and what it would do
-        return (('Auto-start', 'ส่งไปจะออกอากาศทันทีที่ภาพเข้า ก่อนกด Go Live') if c.get('enableAutoStart') is not False
+    def why(c):     # which of the two settings is on, and what it would do
+        return (('Auto-start', 'จะออกอากาศเองทันทีที่ภาพเข้า ก่อน Go Live') if c.get('enableAutoStart') is not False
                 else ('monitor stream', 'Go Live จะไม่ผ่าน: YouTube จะบังคับขั้น testing ก่อน'))
     what, harm = why(cd)
+    when = 'ระหว่าง Backstage' if during else 'ก่อนส่งภาพ'
     try:
         yt_call('PUT', 'liveBroadcasts', {'part': 'id,contentDetails'},
                 {'id': bid, 'contentDetails': {**{k: cd[k] for k in YT_CD_KEEP if k in cd}, 'enableAutoStart': False,
@@ -3496,14 +3568,101 @@ def yt_hold_ahead(stage, d, bid, cd):
     except YTError as e:
         if yt_unsure(e):
             raise           # (no answer: the push tries again, and finds out)
-        raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio และปิดให้ไม่สำเร็จ ({e}) '
-                        f'จึงไม่ส่ง ({harm}) · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+        err = YTRefused(f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio) '
+                        f'และปิดให้ไม่สำเร็จ ({e}): ถ้าส่งภาพ {harm} · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+        err.what = what
+        raise err
     if not (items and yt_held(items[0].get('contentDetails') or {})):
         what, harm = why((items[0].get('contentDetails') or {}) if items else cd)
-        raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio และปิดให้ไม่สำเร็จ '
-                        f'จึงไม่ส่ง ({harm}) · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
-    rs_event(stage, d.get('name'), f'ไลฟ์ล่วงหน้า https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio: ปิดให้แล้วก่อนส่งภาพ (ไม่งั้น {harm.replace("ส่งไป", "")})')
+        err = YTRefused(f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio) '
+                        f'และปิดให้ไม่สำเร็จ: ถ้าส่งภาพ {harm} · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+        err.what = what
+        raise err
+    rs_event(stage, d.get('name'), f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio): '
+                                   f'ปิดให้แล้ว (ไม่งั้น {harm})')
 
+
+def show_on_air(x):
+    """Has the set put something out in public? A member that went and is not a rehearsal (an unpublished Facebook
+    preview "goes" too, and turns the phase to live, while nothing is out)."""
+    return bool(set(x.get('went') or {}) - set(x.get('rehearsed') or []))
+
+
+def show_backstage(sid):
+    """Is set sid still before air (nothing out in public yet; or not known)? A held broadcast is held again only then:
+    once the set is on air, a YouTube member still to go is the operator's (they may bring it up from Studio). A shows
+    file that cannot be read counts as before air (the conservative side)."""
+    if not sid:
+        return True
+    try:
+        with RESTREAM_LOCK:
+            x = next((y for y in load_shows() if y['id'] == sid), None)
+    except (OSError, ValueError):
+        return True
+    return not x or not show_on_air(x)
+
+
+YT_SAID_TESTING = 'YouTube ย้ายไลฟ์'     # (the start of the hold check's "moved to testing" text)
+YT_SAID_STUDIO = 'ออกอากาศแล้วจาก YouTube Studio'     # (... and of "then live from Studio": it stays that, check after check)
+
+
+def yt_hold_watch(stage, sid, d, now):
+    """In backstage, every SHOW_HOLD_EVERY: is this member's held broadcast still held? Held again when someone set it
+    to Auto-start meanwhile; one that went on air by itself before Go Live, moved to testing, was ended or deleted
+    outside, or cannot be held again, is said loud (event + the member's alert line). -> what the page should show
+    for it instead of its readiness reason, or None. Every answer is weighed against the set as it is now (under the
+    lock Go Live and the end write with): a Go Live under way or done for this member, an answer it lost, a set on
+    air or over - not this check's to say. A question YouTube does not answer is asked again at the next check."""
+    bid = (d.get('yt_broadcast') or {}).get('id')
+    if not bid:
+        return None
+    with LOCK:
+        at, said = YT_HOLD_SEEN.get(bid, (0, None))
+    if now - at < SHOW_HOLD_EVERY:
+        return said
+    try:
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status,contentDetails', 'id': bid}).get('items') or []
+        cycle = items[0]['status'].get('lifeCycleStatus') if items else None
+        now_said = None
+        link = f'https://youtu.be/{bid}'
+        try:
+            if cycle in ('created', 'ready'):
+                yt_hold_ahead(stage, d, bid, items[0].get('contentDetails') or {}, during=True)
+            elif cycle in ('liveStarting', 'live'):
+                # (no state in the text: liveStarting then live is one event, said once)
+                now_said = (f'{YT_SAID_STUDIO} (ต่อจากขั้นทดสอบ) ก่อน Go Live ที่นี่ {link} · '
+                            'กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ'
+                            if (said or '').startswith((YT_SAID_TESTING, YT_SAID_STUDIO)) else
+                            f'ออกอากาศไปเองแล้วก่อน Go Live {link} · อาจมีคนเปิด Auto-start ใน YouTube Studio: '
+                            'กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ')
+            elif cycle in ('testStarting', 'testing'):
+                now_said = (f'{YT_SAID_TESTING} {link} ไปขั้นทดสอบ (testing: เห็นเฉพาะเจ้าของช่อง ยังไม่มีผู้ชม · '
+                            'อาจมีคนเปิด monitor stream ใน YouTube Studio): Go Live จากที่นี่ทำไม่ได้ในสถานะนี้ · '
+                            'สั่ง live ใน YouTube Studio หรือออกจาก Backstage เพื่อจบ')
+            else:       # complete / revoked / not on the channel any more: not "held" (its alert must not go quietly)
+                now_said = (f'ไลฟ์บน YouTube {link} ' + (f'จบไปแล้ว (สถานะ {cycle})' if cycle else 'ไม่อยู่ในช่องแล้ว')
+                            + ' (เช่น มีคนจบหรือลบใน YouTube Studio): Go Live ช่องนี้ไม่ได้ · ออกจาก Backstage แล้วเข้าใหม่')
+        except YTRefused as e:
+            # (monitor stream alone cannot air it: its text says Go Live would fail, and nothing more)
+            now_said = str(e) + (' · ระหว่างนี้อาจออกอากาศเองได้ทุกเมื่อ ออกจาก Backstage ถ้ายังไม่พร้อม'
+                                 if getattr(e, 'what', '') == 'Auto-start' else '')
+    except YTError as e:
+        log.warning('hold check of %s: %s', bid, e)
+        now_said = said     # (quota: asked again at the next check, not at every readiness turn)
+    with RESTREAM_LOCK:
+        cur = next((y for y in load_shows() if y['id'] == sid), None) or {}
+        moved_on = (sid in SHOW_GOING or not cur.get('live') or show_on_air(cur) or d['id'] in (cur.get('went') or {})
+                    or d['id'] in (cur.get('golive_unsure') or []))
+        with LOCK:
+            YT_HOLD_SEEN[bid] = (now, said if moved_on else now_said)
+    if moved_on:
+        return said
+    if now_said and now_said != said:
+        rs_event(stage, d.get('name'), now_said)
+        show_alarm(f'{sid}:{d["id"]}', f'ชุดไลฟ์ เวที {stage} "{d.get("name")}": {now_said}')
+    elif said and not now_said:
+        show_hold_clear(sid, [d['id']])          # held again: its alert is over
+    return now_said
 
 def yt_ready(d):
     """Does YouTube see this destination's picture right now? -> (True/False, reason). Its stream's status:
@@ -3517,6 +3676,22 @@ def yt_ready(d):
     if st.get('streamStatus') != 'active':
         return False, f'YouTube ยังไม่เห็นภาพ (stream {st.get("streamStatus") or "ไม่พบ"})'
     return True, 'YouTube รับภาพแล้ว' + (f' (สัญญาณ {health})' if health and health not in ('good', 'ok') else '')
+
+
+YT_UNCONFIRMED = 'สั่ง Go Live แล้ว (YouTube รับคำสั่ง) แต่ยังไม่ขึ้นว่า live'
+YT_WAITING = 'รอ YouTube ยืนยันว่าขึ้นแล้ว'      # (the set's line and alert while a member is in golive_unconf)
+
+
+def yt_cycle(stage, did):
+    """The lifeCycleStatus of a member's broadcast now, or None when it cannot be told."""
+    bid = ((show_member(stage, did) or {}).get('yt_broadcast') or {}).get('id')
+    if not bid:
+        return None
+    try:
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status', 'id': bid}).get('items') or []
+    except YTError:
+        return None
+    return items[0]['status'].get('lifeCycleStatus') if items else None
 
 
 def yt_golive(stage, d, sent=lambda: None):
@@ -3536,15 +3711,26 @@ def yt_golive(stage, d, sent=lambda: None):
     if not ok:
         raise YTError(why)
     sent()
-    yt_call('POST', 'liveBroadcasts/transition', {'broadcastStatus': 'live', 'id': bid, 'part': 'id,status'})
-    return f'ออกอากาศบน YouTube แล้ว https://youtu.be/{bid}'
+    got = yt_call('POST', 'liveBroadcasts/transition', {'broadcastStatus': 'live', 'id': bid, 'part': 'id,status'})
+    cycle, until = (got.get('status') or {}).get('lifeCycleStatus'), time.time() + YT_LIVE_WAIT
+    try:
+        while cycle != 'live' and time.time() < until:
+            time.sleep(min(YT_LIVE_POLL, max(0, until - time.time())))
+            items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status', 'id': bid}).get('items') or []
+            cycle = items[0]['status']['lifeCycleStatus'] if items else None
+    except YTError as e:
+        cycle = f'ถามไม่ได้ ({e})'
+    if cycle == 'live':
+        return f'ออกอากาศบน YouTube แล้ว https://youtu.be/{bid}'
+    # accepted but not shown live within YT_LIVE_WAIT: counted (YouTube took the transition), said as waiting (YT_UNCONFIRMED)
+    return f'{YT_UNCONFIRMED} ภายใน {YT_LIVE_WAIT} วินาที (สถานะ {cycle or "ไม่พบ"}) ตรวจใน YouTube Studio https://youtu.be/{bid}'
 
 
 def yt_dest(stage, d, run):
     """What run_push pushes to for a ytapi destination: the same broadcast across reconnects."""
     bid, stream = yt_broadcast(stage, d, must_exist=bool(run['yt'] or run.get('yt_resumed')))
     first, run['yt'] = run['yt'] is None, bid
-    if first and d.get('set') and not d.get('ahead_bid') and show_thumb_sig(d['set'], d['id']):
+    if first and d.get('set') and not d.get('ahead_bid') and not run.get('yt_resumed') and show_thumb_sig(d['set'], d['id']):
         # a live set's member made now (not ahead): its thumbnail goes on THIS broadcast, once it exists (off the push)
         threading.Thread(target=show_thumb_now, args=(stage, d.get('name'), bid, show_thumb_path(d['set'], d['id'])),
                          daemon=True, name=f'thumb-{bid}').start()

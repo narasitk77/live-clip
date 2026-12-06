@@ -560,6 +560,9 @@ def main():
     try:
         got = app.show_golive(STAGE, gx)
         assert not got['ok'] and show(gx)['went'] == [fb] and show(gx)['rehearsed'] == [fb], (got, show(gx))
+        app.SHOW_READY.pop(gx, None)        # the readiness the page reads calls the rehearsal a rehearsal, not "on air"
+        app.show_tick_backstage(next(y for y in app.load_shows() if y['id'] == gx), time.time())
+        assert app.SHOW_READY[gx][fb]['why'].startswith('ซ้อม'), app.SHOW_READY[gx]
         assert 'ยังไม่มีช่องไหนออกอากาศจริง' in got['text'] and 'ซ้อม' in got['text'], got['text']
         got = app.show_golive(STAGE, gx)
         assert got['ok'] and 'ทั้งชุด' not in got['text'] and 'ออกอากาศ 1 จาก 2 ช่อง' in got['text'] and 'ซ้อม' in got['text'], got['text']
@@ -568,7 +571,32 @@ def main():
         app.show_member, app.yt_ready, app.yt_golive, app.fb_ready, app.fb_golive = real_member, real_ready, real_go, real_fbr, real_fbg
     app.show_stop(STAGE, gx)
     settle(yt, fb)
-    assert show(gx)['rehearsed'] == [fb] and go(gx) and not show(gx)['rehearsed'], 'a new round forgets the last one\'s rehearsals'
+    # a member YouTube took but has not shown live stays "waiting" in a later press's line - never "the whole set"
+    go(gx)
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    calls = []
+    app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i in (yt, fb) else real_member(stage, i))
+    app.yt_ready = lambda d: (True, 'ok')
+
+    def flaky4(stage, d, sent=lambda: None):
+        calls.append(d['id'])
+        if d['id'] == yt:
+            return app.YT_UNCONFIRMED + ' ภายใน 20 วินาที (สถานะ liveStarting)'
+        if calls.count(fb) == 1:
+            raise app.YTError('YouTube ตอบ 403 (errorStreamInactive)')
+        return 'ออกอากาศบน YouTube แล้ว'
+    app.yt_golive = flaky4
+    try:
+        got = app.show_golive(STAGE, gx)
+        assert not got['ok'] and show(gx)['went'] == [yt] and 'รอ YouTube ยืนยัน' in got['text'], (got, show(gx))
+        got = app.show_golive(STAGE, gx)
+        assert got['ok'] and 'ทั้งชุด' not in got['text'] and 'รอ YouTube ยืนยัน' in got['text'], got['text']
+    finally:
+        app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    assert not (app.WARNINGS.get(f'show:{gx}') or '').count('รอ YouTube ยืนยัน'), 'over with the round'
+    assert go(gx) and not show(gx)['rehearsed'], 'a new round forgets the last one\'s rehearsals'
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
     # the set is left while a transition went out and no answer came: it may be on air with no push behind it - the
     # round counts as used (its sync hands what aired to the repair), not "nothing aired"
