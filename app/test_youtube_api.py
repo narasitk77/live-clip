@@ -640,10 +640,12 @@ def main():
     # ... once the set is on air (a YouTube member still to go), it is the operator's: neither said nor held again
     app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}:{did}', None); app.SHOW_READY.pop(sx, None)
     app.set_show(sx, phase='live')
+    BROADCASTS[bh]['life'] = 'ready'                           # (still to go: someone may bring it up from Studio)
     BROADCASTS[bh]['auto'] = {**BROADCASTS[bh]['auto'], 'enableAutoStart': True}
     app.show_tick_backstage(raw(), time.time())
     assert not app.WARNINGS.get(f'show:{sx}:{did}') and BROADCASTS[bh]['auto']['enableAutoStart'] is True, (app.WARNINGS.get(f'show:{sx}:{did}'), BROADCASTS[bh])
     BROADCASTS[bh]['auto'] = {**BROADCASTS[bh]['auto'], 'enableAutoStart': False}
+    BROADCASTS[bh]['life'] = 'live'
     app.set_show(sx, phase='backstage')
     # ... but on air because a Go Live is putting it there (a press while this check runs) is not "by itself"
     app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}:{did}', None); app.SHOW_READY.pop(sx, None)
