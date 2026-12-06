@@ -34,7 +34,7 @@ setenv() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else prin
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 setenv PUBLIC_HOST "$HOST"
 setenv SRT_PUBLIC_HOST "$HOST"
-setenv IMAGE_TAG sha-9b3f9b4   # + live sets: held YouTube broadcast re-checked in backstage and on reconnect, Go Live waits for YouTube live (6 Dec 2026); mediamtx/ unchanged since sha-17b28b5
+setenv IMAGE_TAG sha-375b43b   # + live sets: a member waiting for YouTube live shown as waiting, set line updated on confirmation (6 Dec 2026); mediamtx/ unchanged since sha-17b28b5
 setenv COMPOSE_FILE docker-compose.cloud.yml:docker-compose.rtmp.yml
 for v in MAIN_PUBLISH_PASS XSTAGE_PUBLISH_PASS RELAY_PUBLISH_PASS; do
   [ -n "$(val "$v")" ] || setenv "$v" "$(gen 32)"
