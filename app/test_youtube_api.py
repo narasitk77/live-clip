@@ -653,6 +653,10 @@ def main():
     app.show_tick_backstage(raw(), time.time())
     why = app.SHOW_READY[sx][did]['why']
     assert 'จาก YouTube Studio' in why and 'Auto-start' not in why, why
+    n_said = said()
+    app.YT_HOLD_SEEN[bh] = (0, app.YT_HOLD_SEEN[bh][1]); app.SHOW_READY.pop(sx, None)     # ... and at the next check too
+    app.show_tick_backstage(raw(), time.time())
+    assert 'จาก YouTube Studio' in app.SHOW_READY[sx][did]['why'] and said() == n_said, app.SHOW_READY[sx]
     BROADCASTS[bh]['life'] = 'complete'                        # ended in Studio: said, not taken for "held again"
     app.YT_HOLD_SEEN[bh] = (0, app.YT_HOLD_SEEN[bh][1]); app.SHOW_READY.pop(sx, None)
     app.show_tick_backstage(raw(), time.time())
@@ -797,6 +801,11 @@ def main():
     assert 'รอ YouTube ยืนยัน' in (app.WARNINGS.get(f'show:{sx}') or ''), 'said loud, not only in the event log'
     assert raw()['golive_unconf'] == [did], raw().get('golive_unconf')
     BROADCASTS[ev]['life'] = 'live'                            # YouTube gets there: the next readiness turn sees it
+    app.set_show(sx, golive_failed='x-other:YouTube ตอบ 403')     # (the same alert line also says another member's failure)
+    app.SHOW_READY.pop(sx, None)
+    app.show_tick_backstage(raw(), time.time())
+    assert raw()['golive_unconf'] == [] and 'รอ YouTube ยืนยัน' in (app.WARNINGS.get(f'show:{sx}') or ''), 'a failure that holds is not wiped'
+    app.set_show(sx, golive_failed=None, golive_unconf=[did])
     app.SHOW_READY.pop(sx, None)
     app.show_tick_backstage(raw(), time.time())
     assert raw()['golive_unconf'] == [] and not app.WARNINGS.get(f'show:{sx}'), (raw().get('golive_unconf'), app.WARNINGS.get(f'show:{sx}'))

@@ -2765,7 +2765,8 @@ def show_end(stage, x, reason, by, now):
         for e in (x.get('events') or {}).values():      # (a made-ahead entry keeps its id into the next round)
             YT_HOLD_SEEN.pop(e.get('id'), None)
     show_hold_clear(x['id'], x.get('dests') or [])
-    show_warning_clear_if(x['id'], YT_WAITING)       # (waiting for YouTube's live: over with the round)
+    if not x.get('golive_failed'):                    # (waiting for YouTube's live: over with the round - unless the
+        show_warning_clear_if(x['id'], YT_WAITING)    # same line says another member's failure / no result)
     rs_event(stage, f'ชุด {x.get("name")}', reason)
 
 
@@ -2940,7 +2941,7 @@ def show_tick_backstage(x, now):
                     set_show(sid, golive_unconf=still)
             for i in confirmed:
                 rs_event(stage, (show_member(stage, i) or {}).get('name'), 'YouTube ยืนยันแล้ว: ออกอากาศ (live)')
-            if not still:
+            if not still and not cur.get('golive_failed'):      # (the same line also says a failure that still holds)
                 show_warning_clear_if(sid, YT_WAITING)
     # (in backstage, or on air with a member that failed on the way: a set that goes live by itself tries that one again)
     if x.get('golive') != 'auto' or (x.get('start_at') and now < x['start_at']) or now - (x.get('golive_tried') or 0) < SHOW_RETRY:
@@ -3602,6 +3603,7 @@ def show_backstage(sid):
 
 
 YT_SAID_TESTING = 'YouTube ย้ายไลฟ์'     # (the start of the hold check's "moved to testing" text)
+YT_SAID_STUDIO = 'ออกอากาศแล้วจาก YouTube Studio'     # (... and of "then live from Studio": it stays that, check after check)
 
 
 def yt_hold_watch(stage, sid, d, now):
@@ -3628,9 +3630,9 @@ def yt_hold_watch(stage, sid, d, now):
                 yt_hold_ahead(stage, d, bid, items[0].get('contentDetails') or {}, during=True)
             elif cycle in ('liveStarting', 'live'):
                 # (no state in the text: liveStarting then live is one event, said once)
-                now_said = (f'ออกอากาศแล้วจาก YouTube Studio (ต่อจากขั้นทดสอบ) ก่อน Go Live ที่นี่ {link} · '
+                now_said = (f'{YT_SAID_STUDIO} (ต่อจากขั้นทดสอบ) ก่อน Go Live ที่นี่ {link} · '
                             'กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ'
-                            if (said or '').startswith(YT_SAID_TESTING) else
+                            if (said or '').startswith((YT_SAID_TESTING, YT_SAID_STUDIO)) else
                             f'ออกอากาศไปเองแล้วก่อน Go Live {link} · อาจมีคนเปิด Auto-start ใน YouTube Studio: '
                             'กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ')
             elif cycle in ('testStarting', 'testing'):
