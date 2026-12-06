@@ -209,6 +209,7 @@ def main():
     assert got['ok'] and [r['ok'] for r in got['results']] == [True, True], got
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
     assert show(sid)['state'] == 'backstage' and 'เข้า Backstage ทั้งชุด 2 ช่อง' in show(sid)['text'], show(sid)
+    assert sum('ชุดไลฟ์ "ข่าวเช้า" กดเข้า Backstage' in e['text'] for e in app.rs_log(STAGE)) == 2, [e['text'] for e in app.rs_log(STAGE)][-4:]
     # backstage: every member pushed as held, under the set's caption (a key destination takes none)
     assert all(app.RESTREAM_RUN[(STAGE, i)]['meta'].get('hold') and app.RESTREAM_RUN[(STAGE, i)]['meta'].get('set') == sid for i in (yt, fb))
     assert 'caption' not in next(d for d in app.load_dests(STAGE) if d['id'] == yt), 'a key destination takes no caption from here'
@@ -359,9 +360,13 @@ def main():
     start, end = x['start_at'], x['end_at']
     app.show_tick(start - 1)
     assert not running(yt) and show(sid)['state'] == 'scheduled'
+    t_tick = time.time()
     ticking(start + 1, lambda: running(yt) and running(fb), 'the scheduled start')
     x = show(sid)
     assert x['state'] == 'backstage' and 'ตามเวลาที่ตั้งไว้' in x['text'], x
+    # nobody pressed anything: the event log says the set's start time started it, not "pressed"
+    started = [e['text'] for e in app.rs_log(STAGE) if e['at'] >= t_tick and 'เริ่มส่ง' in e['text']]
+    assert started and all('ตามเวลาที่ตั้งไว้' in t and 'กด' not in t for t in started), started
     app.show_tick(start + 5)
     assert running(yt), 'started once: a later tick does not start or stop it'
     app.show_tick(end + 1)

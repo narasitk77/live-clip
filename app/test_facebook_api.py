@@ -725,8 +725,13 @@ def main():
     until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
     lb = rec(did)['fb_live']['id']
     assert (LIVES[lb]['asked'], LIVES[lb]['title'], LIVES[lb]['description']) == ('UNPUBLISHED', 'ชื่อชุด', 'แคปชั่นชุด'), LIVES[lb]
+    # ready says what is known: the picture reaches Facebook (Facebook does not say whether it sees it)
+    ok, why = app.fb_ready(rec(did))
+    assert ok and why.startswith('ส่งภาพถึง Facebook แล้ว') and 'รับภาพแล้ว' not in why, why
     got = app.show_golive(STAGE, sx)
     assert got['ok'] and 'ซ้อม' in got['results'][0]['note'] and LIVES[lb]['status'] == 'UNPUBLISHED', (got, LIVES[lb])
+    # ... and the set's own line does not say it aired: a rehearsal is a rehearsal
+    assert 'ออกอากาศทั้งชุด' not in got['text'] and 'ยังไม่มีช่องไหนออกอากาศจริง' in got['text'] and 'ซ้อม' in got['text'], got['text']
     app.show_stop(STAGE, sx)
     until(lambda: not running(did), what='the stop')
     assert lb not in LIVES, 'a preview that never went out is deleted'

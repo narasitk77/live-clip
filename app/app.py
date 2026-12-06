@@ -1772,11 +1772,12 @@ def run_push(stage, did):
                 log.exception('restream %s/%s: could not record that it ended (%s)', stage, did[:8], final[0])
 
 
-def start_restream(stage, ids, known=None, meta=None, metas=None):
+def start_restream(stage, ids, known=None, meta=None, metas=None, why='กดเริ่มส่ง'):
     """[{id, ok, error}] per destination: one bad destination never holds back the others, and a
     refusal is written on the destination so the next poll still shows it. known: the kinds the page that
     asked knows how to describe (None = the server itself asks, e.g. Relay). meta: title/caption for this run,
-    the same for every destination; metas: per destination id (a live set: each member's caption, backstage)."""
+    the same for every destination; metas: per destination id (a live set: each member's caption, backstage).
+    why: the event-log line of each start (who started it: a person, a set's start time, Relay)."""
     if not RESTREAM_PIN:
         # the server's own callers (a live set's start time) are held by the same switch as the page: with it off,
         # nothing on the page could stop what they started
@@ -1801,7 +1802,7 @@ def start_restream(stage, ids, known=None, meta=None, metas=None):
     out = []
     for did in ids:
         try:
-            out.append({'id': did, 'ok': True, 'note': start_one(stage, did, known, (metas or {}).get(did, meta))})
+            out.append({'id': did, 'ok': True, 'note': start_one(stage, did, known, (metas or {}).get(did, meta), why)})
         except (ClipError, BadRequest) as e:
             out.append({'id': did, 'ok': False, 'error': str(e)})
             with RESTREAM_LOCK:
@@ -1813,7 +1814,7 @@ def start_restream(stage, ids, known=None, meta=None, metas=None):
     return out
 
 
-def start_one(stage, did, known=None, meta=None):
+def start_one(stage, did, known=None, meta=None, why='กดเริ่มส่ง'):
     def running():
         run = RESTREAM_RUN.get((stage, did))
         if run and run['stop'].is_set():
@@ -1850,7 +1851,7 @@ def start_one(stage, did, known=None, meta=None):
         if not d:
             raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
         RESTREAM_RUN[(stage, did)] = new_run(stage, d, dest, meta)
-        rs_event(stage, d.get('name'), 'กดเริ่มส่ง')
+        rs_event(stage, d.get('name'), why)
         try:
             threading.Thread(target=run_push, args=(stage, did), daemon=True,
                              name=f'restream-{stage}-{did[:8]}').start()
@@ -2301,7 +2302,8 @@ def show_start(stage, sid, known=None, by='user'):
              for i in ids}
     try:
         try:
-            results = start_restream(stage, ids, known, metas=metas)   # (raises when the stage cannot be sent at all: nothing started)
+            results = start_restream(stage, ids, known, metas=metas,   # (raises when the stage cannot be sent at all: nothing started)
+                                     why=f'เริ่มส่ง: ชุดไลฟ์ "{x.get("name")}" ' + ('ตามเวลาที่ตั้งไว้' if by == 'schedule' else 'กดเข้า Backstage'))
             bad = [r for r in results if not r.get('ok')]
             now = time.time()
             # a hand start once its time has come IS that round: a later Stop is not undone by the schedule
@@ -2400,9 +2402,13 @@ def show_golive_once(stage, sid, by='user'):
         try:
             text = (yt_golive(stage, d) if d.get('kind') == 'ytapi' else fb_golive(stage, d) if d.get('kind') == 'fbapi'
                     else 'ปลายทางแบบใส่ Stream key ออกอากาศตามที่ตั้งไว้บนแพลตฟอร์ม')
-            results[i] = {'id': i, 'ok': True, 'note': text}
+            # an unpublished Facebook destination stays a preview (fb_golive): done, but nothing went out
+            results[i] = {'id': i, 'ok': True, 'note': text,
+                          'rehearsal': d.get('kind') == 'fbapi' and (d.get('privacy') or 'unpublished') != 'public'}
         except YTError as e:
-            results[i] = {'id': i, 'ok': False, 'error': str(e)}
+            # no answer (or a 5xx): the transition / publish may have happened - a press again finds out ("อยู่แล้ว")
+            results[i] = {'id': i, 'ok': False, 'unsure': yt_unsure(e),
+                          'error': f'ไม่ได้คำตอบที่ชัดเจน ({e}): อาจออกอากาศไปแล้ว กด Go Live อีกครั้งเพื่อตรวจ' if yt_unsure(e) else str(e)}
         except Exception as e:  # noqa: BLE001 - one member's surprise must not hide the others' results
             log.exception('show %s: go live of %s', sid[:8], i[:8])
             results[i] = {'id': i, 'ok': False, 'error': f'{type(e).__name__}: {e}'}
@@ -2413,14 +2419,23 @@ def show_golive_once(stage, sid, by='user'):
     for t in threads:
         t.join(YT_TIMEOUT * 3)
     now = time.time()
-    out = [results.get(i) or {'id': i, 'ok': False, 'error': 'ไม่ได้คำตอบจากแพลตฟอร์มในเวลา ลองกด Go Live อีกครั้ง'} for i in recs]
+    out = [results.get(i) or {'id': i, 'ok': False, 'unsure': True,
+                              'error': 'ยังไม่ได้คำตอบจากแพลตฟอร์มในเวลา: อาจออกอากาศไปแล้ว กด Go Live อีกครั้งเพื่อตรวจ'} for i in recs]
     for r in out:
         if r['ok']:
             went[r['id']] = now
     bad = [r for r in out if not r['ok']]
     names = {i: d.get('name') for i, d in recs.items()}
-    text = ('ออกอากาศทั้งชุดแล้ว' if not bad else f'ออกอากาศ {len(out) - len(bad)} จาก {len(out)} ช่อง · ยังไม่ออก: '
-            + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad) + ' · กด Go Live อีกครั้งเพื่อลองช่องที่เหลือ')
+    aired = [r for r in out if r['ok'] and not r.get('rehearsal')]
+    rehearsed = [r for r in out if r['ok'] and r.get('rehearsal')]
+    quote = lambda rs: ', '.join(f'"{names[r["id"]]}"' for r in rs)     # noqa: E731
+    text = ' · '.join(filter(None, [
+        ('ออกอากาศทั้งชุดแล้ว' if not bad and not rehearsed else f'ออกอากาศ {len(aired)} จาก {len(out)} ช่อง' if aired
+         else 'ยังไม่มีช่องไหนออกอากาศจริง'),
+        f'ซ้อม (Facebook ไม่เผยแพร่ ไม่มีใครเห็น): {quote(rehearsed)}' if rehearsed else '',
+        ('ยังไม่ออก: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if not r.get('unsure'))) if any(not r.get('unsure') for r in bad) else '',
+        ('ไม่รู้ผล: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if r.get('unsure'))) if any(r.get('unsure') for r in bad) else '',
+        'กด Go Live อีกครั้งเพื่อลองช่องที่เหลือ' if bad else '']))
     with RESTREAM_LOCK:
         cur = next((y for y in load_shows() if y['id'] == sid), None)
         left = bool(cur) and not (cur.get('live') and cur.get('started_at') == x.get('started_at'))
@@ -3248,7 +3263,7 @@ def yt_broadcast(stage, d, must_exist=False):
     ahead = d.get('ahead_bid')
     if ahead:
         # a live set's broadcast made ahead (an upcoming entry, its link shared already): taken on, never made again
-        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status', 'id': ahead}).get('items') or []
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status,contentDetails', 'id': ahead}).get('items') or []
         st = items[0]['status'] if items else {}
         if st.get('lifeCycleStatus') not in ('created', 'ready'):
             raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{ahead} '
@@ -3257,6 +3272,7 @@ def yt_broadcast(stage, d, must_exist=False):
         if st.get('privacyStatus') != privacy:
             raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{ahead} เป็น {st.get("privacyStatus")} แต่ปลายทางตั้งเป็น {privacy} '
                             'จึงไม่ส่ง · แก้ชุดแล้วบันทึกใหม่ให้ตรงกัน')
+        yt_hold_ahead(stage, d, ahead, items[0].get('contentDetails') or {})
         # keep: never aired, its end hands it back to the set (the upcoming entry stays) instead of deleting it
         yt_update(stage, d, lambda r: r.update(yt_broadcast={'id': ahead, 'at': time.time(), 'keep': True}))
         yt_call('POST', 'liveBroadcasts/bind', {'id': ahead, 'streamId': stream['id'], 'part': 'id,contentDetails'})
@@ -3437,6 +3453,32 @@ def yt_contents(hold):
     return {'enableAutoStart': not hold, 'enableAutoStop': False, 'enableDvr': True, 'latencyPreference': 'normal',
             'monitorStream': {'enableMonitorStream': False}} if hold else \
         {'enableAutoStart': True, 'enableAutoStop': False, 'enableDvr': True, 'latencyPreference': 'normal'}
+
+
+YT_CD_KEEP = ('enableAutoStop', 'enableDvr', 'enableEmbed', 'recordFromStart', 'enableClosedCaptions',
+              'closedCaptionsType', 'latencyPreference', 'projection')     # contentDetails a Studio user may set: sent back
+
+
+def yt_held(cd):
+    return cd.get('enableAutoStart') is False and not (cd.get('monitorStream') or {}).get('enableMonitorStream')
+
+
+def yt_hold_ahead(stage, d, bid, cd):
+    """A made-ahead entry someone set to Auto-start (or monitor stream) in YouTube Studio is held again before its
+    stream is bound: bound with Auto-start on, YouTube puts it on air the moment the picture arrives - in backstage,
+    before Go Live, in public for a public destination. An update of contentDetails resets what it leaves out, so
+    what a Studio user may have set is sent back as it was. Refused when it does not stay held."""
+    if yt_held(cd):
+        return
+    yt_call('PUT', 'liveBroadcasts', {'part': 'id,contentDetails'},
+            {'id': bid, 'contentDetails': {**{k: cd[k] for k in YT_CD_KEEP if k in cd}, 'enableAutoStart': False,
+                                           'monitorStream': {'enableMonitorStream': False}}})
+    items = yt_call('GET', 'liveBroadcasts', {'part': 'id,contentDetails', 'id': bid}).get('items') or []
+    if not (items and yt_held(items[0].get('contentDetails') or {})):
+        raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{bid} ถูกเปิด Auto-start ไว้ใน YouTube Studio และปิดให้ไม่สำเร็จ '
+                        'จึงไม่ส่ง (ส่งไปจะออกอากาศทันทีที่ภาพเข้า ก่อนกด Go Live) · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+    rs_event(stage, d.get('name'), f'ไลฟ์ล่วงหน้า https://youtu.be/{bid} ถูกเปิด Auto-start ไว้ใน YouTube Studio: ปิดให้แล้วก่อนส่งภาพ '
+                                   '(ไม่งั้นจะออกอากาศทันทีที่ภาพเข้า ก่อนกด Go Live)')
 
 
 def yt_ready(d):
@@ -3899,14 +3941,16 @@ def fb_golive(stage, d):
 
 
 def fb_ready(d):
-    """Does Facebook have this destination's preview right now? -> (True/False, reason)."""
+    """Is this destination's preview there on Facebook? -> (True/False, reason). Asked only while its push is
+    streaming (the picture is reaching Facebook's ingest); Facebook does not say whether it sees the picture
+    (its stream health stays empty), so the reason says what is known, not more."""
     lid = (d.get('fb_live') or {}).get('id')
     if not lid:
         return False, 'ยังไม่มีไลฟ์บน Facebook'
     got = fb_look(lid, 'status')
     status = (got or {}).get('status')
     if status in ('UNPUBLISHED', 'LIVE'):
-        return True, 'Facebook รับภาพแล้ว' + (' (เผยแพร่อยู่)' if status == 'LIVE' else ' (พรีวิว)')
+        return True, 'ส่งภาพถึง Facebook แล้ว' + (' (เผยแพร่อยู่)' if status == 'LIVE' else ' · ไลฟ์ยังเป็นพรีวิว (ดูภาพจริงได้จากปุ่ม "ดูพรีวิว")')
     return False, f'Facebook บอกสถานะ {status or "ไม่พบไลฟ์"}'
 
 
@@ -5016,7 +5060,7 @@ def relay_auto_out(run, link):
         t0, err, res = time.time(), 'เวทียังไม่มีสัญญาณ', None
         while time.time() - t0 < RELAY_OUT_WAIT and not over():
             try:
-                res, err = start_restream(stage, ids), None
+                res, err = start_restream(stage, ids, why='เริ่มส่งเอง: Relay (ภาพที่ดึงมาเข้าเวทีแล้ว)'), None
                 break
             except ClipError as e:      # the stage is not listed yet, or MediaMTX missed one question
                 err = str(e)
