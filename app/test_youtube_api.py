@@ -799,7 +799,7 @@ def main():
     assert got['ok'] and 'ยังไม่ขึ้นว่า live' in note and 'liveStarting' in note and 'ออกอากาศบน YouTube แล้ว' not in note, got
     assert got['results'][0]['unconfirmed'] and 'ทั้งชุด' not in got['text'] and 'รอ YouTube ยืนยัน' in got['text'], got['text']
     assert 'รอ YouTube ยืนยัน' in (app.WARNINGS.get(f'show:{sx}') or ''), 'said loud, not only in the event log'
-    assert raw()['golive_unconf'] == [did], raw().get('golive_unconf')
+    assert raw()['golive_unconf'] == [did] and sets()[sx]['golive_unconf'] == [did], 'the page is told it waits'
     BROADCASTS[ev]['life'] = 'live'                            # YouTube gets there: the next readiness turn sees it
     app.set_show(sx, golive_failed='x-other:YouTube ตอบ 403')     # (the same alert line also says another member's failure)
     app.SHOW_READY.pop(sx, None)
@@ -809,6 +809,7 @@ def main():
     app.SHOW_READY.pop(sx, None)
     app.show_tick_backstage(raw(), time.time())
     assert raw()['golive_unconf'] == [] and not app.WARNINGS.get(f'show:{sx}'), (raw().get('golive_unconf'), app.WARNINGS.get(f'show:{sx}'))
+    assert 'รอ YouTube ยืนยัน' not in raw()['text'] and 'ออกอากาศทั้งชุดแล้ว (YouTube ยืนยันแล้ว)' in raw()['text'], raw()['text']
     assert app.SHOW_READY[sx][did]['why'] == 'ออกอากาศแล้ว', app.SHOW_READY[sx]
     BROADCASTS[ev]['life'] = 'live'                            # (YouTube gets there)
     app.show_stop(STAGE, sx)
