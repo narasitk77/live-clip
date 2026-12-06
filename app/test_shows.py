@@ -560,6 +560,9 @@ def main():
     try:
         got = app.show_golive(STAGE, gx)
         assert not got['ok'] and show(gx)['went'] == [fb] and show(gx)['rehearsed'] == [fb], (got, show(gx))
+        app.SHOW_READY.pop(gx, None)        # the readiness the page reads calls the rehearsal a rehearsal, not "on air"
+        app.show_tick_backstage(next(y for y in app.load_shows() if y['id'] == gx), time.time())
+        assert app.SHOW_READY[gx][fb]['why'].startswith('ซ้อม'), app.SHOW_READY[gx]
         assert 'ยังไม่มีช่องไหนออกอากาศจริง' in got['text'] and 'ซ้อม' in got['text'], got['text']
         got = app.show_golive(STAGE, gx)
         assert got['ok'] and 'ทั้งชุด' not in got['text'] and 'ออกอากาศ 1 จาก 2 ช่อง' in got['text'] and 'ซ้อม' in got['text'], got['text']

@@ -2025,6 +2025,8 @@ SHOW_THUMBS = DATA / 'show-thumbs'  # <set>-<destination>: a YouTube member's th
 SHOW_LEAD = 5 * 60                 # a start time opens backstage this long before it (so it can go live on the minute)
 SHOW_READY_EVERY = 10              # how often a set in backstage asks the platforms whether each member's picture is in
 SHOW_READY_FAST = 3                # ... while one of them is not in yet (the page waits on it to press Go Live)
+SHOW_HOLD_EVERY = 30               # ... and this often whether each held YouTube broadcast is still held (someone may turn
+                                   # Auto-start on in Studio mid-backstage: with the picture arriving it would air)
 SHOW_SYNC_EVERY = 60               # how often a set whose YouTube entries made ahead could not be written tries again
 SHOW_THUMB_MAX = 2 * 1024 * 1024   # bytes: YouTube's limit for a thumbnail sent in one request
 SHOW_READY = {}                    # set id -> {destination id: {'ok', 'why', 'at'}} (LOCK): for the page
@@ -2441,7 +2443,7 @@ def show_golive_once(stage, sid, by='user'):
     text = ' · '.join(filter(None, [
         ('ออกอากาศทั้งชุดแล้ว' if not bad and not rehearsed else f'ออกอากาศ {len(aired)} จาก {len(x.get("dests") or [])} ช่อง' if aired
          else '' if any(r.get('unsure') for r in bad) else 'ยังไม่มีช่องไหนออกอากาศจริง'),     # (no answer: it may have)
-        f'ซ้อม (Facebook ไม่เผยแพร่ ไม่มีใครเห็น): {quote(sorted(rehearsed))}' if rehearsed else '',
+        f'ซ้อม (Facebook ไม่เผยแพร่ ไม่มีผู้ชม): {quote(sorted(rehearsed))}' if rehearsed else '',
         ('ยังไม่ออก: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if not r.get('unsure'))) if any(not r.get('unsure') for r in bad) else '',
         ('ไม่รู้ผล: ' + '; '.join(f'"{names[r["id"]]}" {r["error"]}' for r in bad if r.get('unsure'))) if any(r.get('unsure') for r in bad) else '',
         'กด Go Live อีกครั้งเพื่อลองช่องที่เหลือ' if bad else '']))
@@ -2868,9 +2870,10 @@ def show_tick_backstage(x, now):
                 elif status != 'streaming':
                     ok, why = False, SHOW_RUN_TH.get(status, status or '')
                 elif i in (x.get('went') or {}):
-                    ok, why = True, 'ออกอากาศแล้ว'
+                    ok, why = True, 'ซ้อม (Facebook ไม่เผยแพร่)' if i in (x.get('rehearsed') or []) else 'ออกอากาศแล้ว'
                 elif d.get('kind') == 'ytapi':
                     ok, why = yt_ready(d)
+                    why = yt_hold_watch(stage, sid, d, real) or why
                 elif d.get('kind') == 'fbapi':
                     ok, why = fb_ready(d)
                 else:
@@ -2933,6 +2936,9 @@ YT_REPAIR = threading.Lock()       # one repair pass at a time (the janitor star
 YT_ENDING = set()                  # (stage, id) a repair is settling right now (RESTREAM_LOCK): no start meanwhile
 YT_STARTS = [0]                    # the last start time handed to an insert (s, YT_LOCK): each one gets its own second
 YT_INFLIGHT = set()                # start times of inserts a push is still resolving (RESTREAM_LOCK): the repair keeps off
+YT_HOLD_SEEN = {}                  # broadcast id -> (when its hold was last checked in backstage, what was said) (LOCK)
+YT_LIVE_WAIT = 20                  # Go Live waits this long for YouTube to say "live" (liveStarting takes ~10 s) before
+YT_LIVE_POLL = 2                   # it says "on air", asking this often
 
 
 class YTError(Exception):
@@ -3257,6 +3263,9 @@ def yt_broadcast(stage, d, must_exist=False):
         # anything else would put the preview on air; an ordinary push never takes on a held one (it would never air)
         fits = (cycle in ('created', 'ready') and held and old == d.get('ahead_bid', old)) if d.get('hold') else (cycle in YT_AIRED or not held)
         if cycle in YT_LIVE and (must_exist or (st.get('privacyStatus') == privacy and fits)):
+            if d.get('hold') and cycle in ('created', 'ready'):
+                # a reconnect in backstage: still held? (Auto-start turned on meanwhile would air it as the picture returns)
+                yt_hold_ahead(stage, d, old, items[0].get('contentDetails') or {}, during=True)
             # (a reconnect keeps a privacy someone changed in Studio mid-show: that was their call)
             if (items[0].get('contentDetails') or {}).get('boundStreamId') != stream['id']:
                 # a bind that failed before, or a stream remade since: never push into a broadcast not fed by it
@@ -3287,7 +3296,7 @@ def yt_broadcast(stage, d, must_exist=False):
         # keep: never aired, its end hands it back to the set (the upcoming entry stays) instead of deleting it
         yt_update(stage, d, lambda r: r.update(yt_broadcast={'id': ahead, 'at': time.time(), 'keep': True}))
         yt_call('POST', 'liveBroadcasts/bind', {'id': ahead, 'streamId': stream['id'], 'part': 'id,contentDetails'})
-        rs_event(stage, d.get('name'), f'ใช้ไลฟ์ล่วงหน้าบน YouTube ({privacy}) https://youtu.be/{ahead} ยังไม่ออกอากาศจนกว่าจะกด Go Live')
+        rs_event(stage, d.get('name'), f'ใช้ไลฟ์ล่วงหน้าบน YouTube ({privacy}) https://youtu.be/{ahead} ยังไม่ออกอากาศจนกว่าจะ Go Live')
         return ahead, stream
     title = yt_title(stage, d)
     pending = {'title': title, 'start': yt_start_time(), 'at': time.time()}
@@ -3475,18 +3484,21 @@ def yt_held(cd):
     return cd.get('enableAutoStart') is False and not (cd.get('monitorStream') or {}).get('enableMonitorStream')
 
 
-def yt_hold_ahead(stage, d, bid, cd):
-    """A made-ahead entry someone set to Auto-start (or monitor stream) in YouTube Studio is held again before its
-    stream is bound: bound with Auto-start on, YouTube puts it on air the moment the picture arrives - in backstage,
-    before Go Live, in public for a public destination. An update of contentDetails resets what it leaves out, so
-    what a Studio user may have set is sent back as it was. Refused when it does not stay held."""
+def yt_hold_ahead(stage, d, bid, cd, during=False):
+    """A held broadcast (a live set's backstage, or one made ahead) found set to Auto-start (or monitor stream) - by
+    someone in YouTube Studio, say - is held again: bound with Auto-start on, YouTube puts it on air the moment the
+    picture arrives, before Go Live (in public for a public destination). Checked before a made-ahead entry's stream
+    is bound, on a reconnect in backstage, and every SHOW_HOLD_EVERY in backstage (during=True). An update of
+    contentDetails resets what it leaves out, so what a Studio user may set is sent back as it was. Refused when it
+    does not stay held."""
     if yt_held(cd):
         return
 
-    def why(c):     # which of the two Studio settings is on, and what it would do
-        return (('Auto-start', 'ส่งไปจะออกอากาศทันทีที่ภาพเข้า ก่อนกด Go Live') if c.get('enableAutoStart') is not False
+    def why(c):     # which of the two settings is on, and what it would do
+        return (('Auto-start', 'จะออกอากาศเองทันทีที่ภาพเข้า ก่อน Go Live') if c.get('enableAutoStart') is not False
                 else ('monitor stream', 'Go Live จะไม่ผ่าน: YouTube จะบังคับขั้น testing ก่อน'))
     what, harm = why(cd)
+    when = 'ระหว่าง Backstage' if during else 'ก่อนส่งภาพ'
     try:
         yt_call('PUT', 'liveBroadcasts', {'part': 'id,contentDetails'},
                 {'id': bid, 'contentDetails': {**{k: cd[k] for k in YT_CD_KEEP if k in cd}, 'enableAutoStart': False,
@@ -3496,13 +3508,49 @@ def yt_hold_ahead(stage, d, bid, cd):
     except YTError as e:
         if yt_unsure(e):
             raise           # (no answer: the push tries again, and finds out)
-        raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio และปิดให้ไม่สำเร็จ ({e}) '
-                        f'จึงไม่ส่ง ({harm}) · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+        raise YTRefused(f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio) '
+                        f'และปิดให้ไม่สำเร็จ ({e}): ถ้าส่งภาพ {harm} · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
     if not (items and yt_held(items[0].get('contentDetails') or {})):
         what, harm = why((items[0].get('contentDetails') or {}) if items else cd)
-        raise YTRefused(f'ไลฟ์ล่วงหน้าบน YouTube https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio และปิดให้ไม่สำเร็จ '
-                        f'จึงไม่ส่ง ({harm}) · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
-    rs_event(stage, d.get('name'), f'ไลฟ์ล่วงหน้า https://youtu.be/{bid} ถูกเปิด {what} ไว้ใน YouTube Studio: ปิดให้แล้วก่อนส่งภาพ (ไม่งั้น {harm.replace("ส่งไป", "")})')
+        raise YTRefused(f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio) '
+                        f'และปิดให้ไม่สำเร็จ: ถ้าส่งภาพ {harm} · ปิด Auto-start และ monitor stream ใน Studio แล้วลองใหม่')
+    rs_event(stage, d.get('name'), f'ไลฟ์บน YouTube https://youtu.be/{bid} พบว่าเปิด {what} อยู่ {when} (เช่น มีคนแก้ใน YouTube Studio): '
+                                   f'ปิดให้แล้ว (ไม่งั้น {harm})')
+
+
+def yt_hold_watch(stage, sid, d, now):
+    """In backstage, every SHOW_HOLD_EVERY: is this member's held broadcast still held? Held again when someone set it
+    to Auto-start meanwhile; one that went on air by itself before Go Live, or that cannot be held again, is said
+    loud (event + the set's alert). -> what the page should show for it instead of its readiness reason, or None.
+    A question YouTube does not answer is asked again at the next turn (it never makes the member "not ready")."""
+    bid = (d.get('yt_broadcast') or {}).get('id')
+    if not bid:
+        return None
+    with LOCK:
+        at, said = YT_HOLD_SEEN.get(bid, (0, None))
+    if now - at < SHOW_HOLD_EVERY:
+        return said
+    try:
+        items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status,contentDetails', 'id': bid}).get('items') or []
+        cycle = items[0]['status'].get('lifeCycleStatus') if items else None
+        now_said = None
+        try:
+            if cycle in ('created', 'ready'):
+                yt_hold_ahead(stage, d, bid, items[0].get('contentDetails') or {}, during=True)
+            elif cycle in YT_AIRED:
+                now_said = (f'ออกอากาศไปเองแล้วก่อน Go Live (YouTube: {cycle}) https://youtu.be/{bid} · '
+                            'อาจมีคนเปิด Auto-start ใน YouTube Studio: กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ')
+        except YTRefused as e:
+            now_said = f'{e} · ระหว่างนี้อาจออกอากาศเองได้ทุกเมื่อ ออกจาก Backstage ถ้ายังไม่พร้อม'
+    except YTError as e:
+        log.warning('hold check of %s: %s', bid, e)
+        return said
+    with LOCK:
+        YT_HOLD_SEEN[bid] = (now, now_said)
+    if now_said and now_said != said:
+        rs_event(stage, d.get('name'), now_said)
+        show_alarm(sid, f'ชุดไลฟ์ เวที {stage} "{d.get("name")}": {now_said}')
+    return now_said
 
 
 def yt_ready(d):
@@ -3536,8 +3584,20 @@ def yt_golive(stage, d, sent=lambda: None):
     if not ok:
         raise YTError(why)
     sent()
-    yt_call('POST', 'liveBroadcasts/transition', {'broadcastStatus': 'live', 'id': bid, 'part': 'id,status'})
-    return f'ออกอากาศบน YouTube แล้ว https://youtu.be/{bid}'
+    got = yt_call('POST', 'liveBroadcasts/transition', {'broadcastStatus': 'live', 'id': bid, 'part': 'id,status'})
+    cycle, until = (got.get('status') or {}).get('lifeCycleStatus'), time.time() + YT_LIVE_WAIT
+    try:
+        while cycle != 'live' and time.time() < until:
+            time.sleep(min(YT_LIVE_POLL, max(0, until - time.time())))
+            items = yt_call('GET', 'liveBroadcasts', {'part': 'id,status', 'id': bid}).get('items') or []
+            cycle = items[0]['status']['lifeCycleStatus'] if items else None
+    except YTError as e:
+        cycle = f'ถามไม่ได้ ({e})'
+    if cycle == 'live':
+        return f'ออกอากาศบน YouTube แล้ว https://youtu.be/{bid}'
+    # ponytail: accepted but not confirmed live within YT_LIVE_WAIT - counted as gone (YouTube took the transition), said in its note
+    return (f'สั่ง Go Live แล้ว (YouTube รับคำสั่ง) แต่ยังไม่ขึ้นว่า live ภายใน {YT_LIVE_WAIT} วินาที (สถานะ {cycle or "ไม่พบ"}) '
+            f'ตรวจใน YouTube Studio https://youtu.be/{bid}')
 
 
 def yt_dest(stage, d, run):
