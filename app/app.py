@@ -2873,7 +2873,8 @@ def show_tick_backstage(x, now):
                     ok, why = True, 'ซ้อม (Facebook ไม่เผยแพร่)' if i in (x.get('rehearsed') or []) else 'ออกอากาศแล้ว'
                 elif d.get('kind') == 'ytapi':
                     ok, why = yt_ready(d)
-                    why = yt_hold_watch(stage, sid, d, real) or why
+                    if sid not in SHOW_GOING:       # (a Go Live under way changes the broadcast itself)
+                        why = yt_hold_watch(stage, sid, d, real) or why
                 elif d.get('kind') == 'fbapi':
                     ok, why = fb_ready(d)
                 else:
@@ -3538,6 +3539,13 @@ def yt_hold_watch(stage, sid, d, now):
             if cycle in ('created', 'ready'):
                 yt_hold_ahead(stage, d, bid, items[0].get('contentDetails') or {}, during=True)
             elif cycle in YT_AIRED:
+                # on air: by itself, unless a Go Live is putting it there right now or has just counted it (the round
+                # this check started from is a snapshot: asked again here, under the lock Go Live writes with)
+                with RESTREAM_LOCK:
+                    cur = next((y for y in load_shows() if y['id'] == sid), None) or {}
+                    by_golive = sid in SHOW_GOING or d['id'] in (cur.get('went') or {}) or not cur.get('live')
+                if by_golive:
+                    return said
                 now_said = (f'ออกอากาศไปเองแล้วก่อน Go Live (YouTube: {cycle}) https://youtu.be/{bid} · '
                             'อาจมีคนเปิด Auto-start ใน YouTube Studio: กด Go Live เพื่อนับว่าออกแล้ว หรือออกจาก Backstage เพื่อจบ')
         except YTRefused as e:

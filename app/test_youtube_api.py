@@ -581,6 +581,19 @@ def main():
     app.SHOW_READY.pop(sx, None)
     app.show_tick_backstage(raw(), time.time())
     assert said() == n_said, 'said once, not at every check'
+    # ... but on air because a Go Live is putting it there (a press while this check runs) is not "by itself"
+    app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}', None); app.SHOW_READY.pop(sx, None)
+    stale = raw()                                              # the snapshot the check started from
+    app.SHOW_GOING.add(sx)
+    try:
+        assert app.yt_hold_watch(STAGE, sx, rec(did), time.time()) is None and not app.WARNINGS.get(f'show:{sx}'), 'a Go Live under way'
+    finally:
+        app.SHOW_GOING.discard(sx)
+    app.set_show(sx, went={did: time.time()})                  # ... or has just counted it
+    app.YT_HOLD_SEEN.clear()
+    app.show_tick_backstage(stale, time.time())
+    assert not app.WARNINGS.get(f'show:{sx}') and 'ออกอากาศไปเอง' not in app.SHOW_READY[sx][did]['why'], (app.WARNINGS.get(f'show:{sx}'), app.SHOW_READY[sx])
+    app.set_show(sx, went={})
     BROADCASTS[bh]['life'] = 'ready'                           # (back to the path below)
     app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}', None)
     G['active'] = True
