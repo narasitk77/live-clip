@@ -106,7 +106,8 @@ threading.Thread(target=app.restream_watch_loop, daemon=True).start()
 # ---- fake Google: OAuth token endpoint + the parts of the YouTube Data API the app uses ----
 G = {'token_ok': True, 'force_privacy': None, 'n': 0, 'fail_insert': 0, 'fail_transition': False, 'fail_channels': False,
      'fail_bind': 0, 'slow_insert': 0, 'lose_insert': False, 'late_insert': False, 'cut_get': 0,
-     'channel': 'UCk1v3FzlMu3r34LYgoHpH2w', 'api_401': False, 'made_504': False, 'active': True}
+     'channel': 'UCk1v3FzlMu3r34LYgoHpH2w', 'api_401': False, 'made_504': False, 'active': True,
+     'airs_on_bind': False, 'ignore_cd_put': False, 'transition_504': False}
 STREAMS, BROADCASTS, CALLS, THUMBS = {}, {'OTHER': {'life': 'live', 'privacy': 'public', 'stream': 'THEIRS'}}, [], {}
 
 
@@ -211,7 +212,7 @@ class Google(BaseHTTPRequestHandler):
                 return self.cut()
             b = BROADCASTS.get(q.get('id'))
             return self.reply(200, {'items': [{'id': q['id'], 'status': {'lifeCycleStatus': b['life'], 'privacyStatus': b['privacy']},
-                                               'contentDetails': {'boundStreamId': b['stream'],
+                                               'contentDetails': {**(b.get('auto') or {}), 'boundStreamId': b['stream'],
                                                                   'enableAutoStart': (b.get('auto') or {}).get('enableAutoStart', True)}}] if b else []})
         if path == 'liveBroadcasts/bind':
             if G['fail_bind']:
@@ -220,6 +221,8 @@ class Google(BaseHTTPRequestHandler):
             BROADCASTS[q['id']]['stream'] = q['streamId']
             if BROADCASTS[q['id']]['life'] == 'created':
                 BROADCASTS[q['id']]['life'] = 'ready'
+            if G['airs_on_bind'] and (BROADCASTS[q['id']].get('auto') or {}).get('enableAutoStart', True) and G['active']:
+                BROADCASTS[q['id']]['life'] = 'live'
             return self.reply(200, {'id': q['id']})
         if path == 'liveBroadcasts' and method == 'PUT':      # update: the parts sent; what is left out is kept
             b = BROADCASTS.get(data.get('id'))
@@ -229,6 +232,10 @@ class Google(BaseHTTPRequestHandler):
             b.update({k: v for k, v in (('title', sn.get('title')), ('description', sn.get('description')),
                                         ('start', (sn.get('scheduledStartTime') or '').replace('Z', '.000Z') or None),
                                         ('privacy', stt.get('privacyStatus'))) if v is not None})
+            if 'broadcastStreamDelayMs' not in ((data.get('contentDetails') or {}).get('monitorStream') or {'broadcastStreamDelayMs': 0}):
+                return self.reply(400, {'error': {'code': 400, 'message': 'broadcastStreamDelayMs required', 'errors': [{'reason': 'required'}]}})
+            if 'contentDetails' in data and not G['ignore_cd_put']:
+                b['auto'] = dict(data['contentDetails'])
             return self.reply(200, {'id': data['id'], 'status': {'privacyStatus': b['privacy']}})
         if path == 'liveBroadcasts/transition' and q.get('broadcastStatus') == 'live':
             b = BROADCASTS[q['id']]
@@ -237,6 +244,9 @@ class Google(BaseHTTPRequestHandler):
             if not G['active']:
                 return self.reply(403, {'error': {'code': 403, 'message': 'stream inactive', 'errors': [{'reason': 'errorStreamInactive'}]}})
             b['life'] = 'live'
+            if G['transition_504']:
+                G['transition_504'] = False
+                return self.reply(504, {'error': {'code': 504, 'message': 'Deadline exceeded', 'errors': [{'reason': 'backendError'}]}})
             return self.reply(200, {'id': q['id'], 'status': {'lifeCycleStatus': 'liveStarting'}})
         if path == 'liveBroadcasts/transition':
             if G['fail_transition']:
@@ -547,8 +557,17 @@ def main():
     assert (BROADCASTS[bh]['life'], BROADCASTS[bh]['title'], BROADCASTS[bh]['description']) == ('ready', 'ชื่อชุด', 'แคปชั่นชุด'), BROADCASTS[bh]
     assert 'YouTube ยังไม่เห็นภาพ' in (refused(lambda: app.show_golive(STAGE, sx), ClipError) or '') and BROADCASTS[bh]['life'] == 'ready'
     G['active'] = True
+    G['cut_get'] = 1                # a read before the transition is cut: nothing was asked of YouTube - "not yet", not "may be on air"
     got = app.show_golive(STAGE, sx)
-    assert got['ok'] and BROADCASTS[bh]['life'] == 'live' and sets()[sx]['state'] == 'live', (got, BROADCASTS[bh])
+    assert not got['ok'] and 'อาจออกอากาศ' not in got['text'] and 'ยังไม่ออก' in got['text'] and BROADCASTS[bh]['life'] == 'ready', got
+    G['transition_504'] = True      # made on YouTube's side, the answer lost: never said as "not on air"
+    got = app.show_golive(STAGE, sx)
+    assert not got['ok'] and BROADCASTS[bh]['life'] == 'live', (got, BROADCASTS[bh])
+    assert 'อาจออกอากาศไปแล้ว' in got['text'] and 'ไม่รู้ผล' in got['text'] and 'ยังไม่ออก' not in got['text'], got['text']
+    assert 'ยังไม่มีช่องไหนออกอากาศ' not in got['text'], 'no answer is not "nothing aired"'
+    assert [e['text'] for e in app.rs_log(STAGE) if e['dest'] == rec(did)['name']][-1].startswith('Go Live ไม่รู้ผล'), 'not "failed": it may be on air'
+    got = app.show_golive(STAGE, sx)       # a press again: YouTube says it is on air, the set counts it
+    assert got['ok'] and 'อยู่แล้ว' in got['results'][0]['note'] and BROADCASTS[bh]['life'] == 'live' and sets()[sx]['state'] == 'live', (got, BROADCASTS[bh])
     app.show_stop(STAGE, sx)
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
     assert BROADCASTS[bh]['life'] == 'complete' and rec(did).get('yt_broadcast') is None
@@ -582,9 +601,37 @@ def main():
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
     assert ev in BROADCASTS and BROADCASTS[ev]['life'] == 'ready' and rec(did).get('yt_broadcast') is None, BROADCASTS.get(ev)
     assert 'เก็บรายการ "กำลังจะมาถึง" ไว้' in view(did)['text'] and sets()[sx]['events'][did]['id'] == ev, view(did)
-    # ... and this time on air: once it has ended, the set has used it (the repair forgets it, nothing is deleted)
+    # someone turns Auto-start (and the monitor stream) on in YouTube Studio, and DVR off: bound like that, YouTube would
+    # put the entry on air the moment the picture arrives - in backstage, before Go Live. First the update does not
+    # stick: refused, never bound
+    BROADCASTS[ev]['auto'] = {**BROADCASTS[ev]['auto'], 'enableAutoStart': True, 'enableDvr': False,
+                              'monitorStream': {'enableMonitorStream': True, 'broadcastStreamDelayMs': 0}}
+    G['airs_on_bind'] = G['ignore_cd_put'] = True
+    binds = sum(1 for c in CALLS if c[1] == 'liveBroadcasts/bind')
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the refused push')
+    assert 'ถูกเปิด Auto-start' in view(did)['text'] and 'ออกอากาศทันทีที่ภาพเข้า' in view(did)['text'] and BROADCASTS[ev]['life'] == 'ready', (view(did), BROADCASTS[ev])
+    assert sum(1 for c in CALLS if c[1] == 'liveBroadcasts/bind') == binds, 'never bound while it would air by itself'
+    app.show_stop(STAGE, sx)
+    until(lambda: sets()[sx]['state'] not in ('backstage', 'live'), what='the set out of backstage')   # (scheduled: it has a start)
+    # ... then it sticks: held again before the bind, what Studio set otherwise sent back as it was, and said
+    G['ignore_cd_put'] = False
     app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
     until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    a = BROADCASTS[ev]['auto']
+    assert BROADCASTS[ev]['life'] == 'ready' and a['enableAutoStart'] is False and a['monitorStream'] == {'enableMonitorStream': False, 'broadcastStreamDelayMs': 0}, BROADCASTS[ev]
+    assert a.get('enableDvr') is False and a.get('latencyPreference') == 'normal' and a.get('enableAutoStop') is False, a
+    assert any('ปิดให้แล้ว' in e['text'] for e in app.rs_log(STAGE)), [e['text'] for e in app.rs_log(STAGE)][-4:]
+    G['airs_on_bind'] = False
+    # only the monitor stream on (Auto-start off): held again, and said for what it is (Go Live would not go through),
+    # not as "it would air by itself"
+    BROADCASTS['B90'] = {'life': 'ready', 'privacy': 'private', 'stream': None,
+                         'auto': {'enableAutoStart': False, 'monitorStream': {'enableMonitorStream': True, 'broadcastStreamDelayMs': 0}}}
+    app.yt_hold_ahead(STAGE, rec(did), 'B90', BROADCASTS['B90']['auto'])
+    last = [e['text'] for e in app.rs_log(STAGE)][-1]
+    assert BROADCASTS['B90']['auto']['monitorStream']['enableMonitorStream'] is False and 'monitor stream' in last and 'Auto-start ไว้' not in last, last
+    BROADCASTS.pop('B90')
+    # ... and this time on air: once it has ended, the set has used it (the repair forgets it, nothing is deleted)
     assert app.show_golive(STAGE, sx)['ok'] and BROADCASTS[ev]['life'] == 'live'
     app.show_stop(STAGE, sx)
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')

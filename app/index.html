@@ -958,12 +958,16 @@ function renderShows(stage, st, live) {
   $('shList').innerHTML = err + (shows.map((x) => {
     const on = x.state === 'live' || x.state === 'backstage', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
     const back = x.state === 'backstage', air = x.state === 'live', left = members.filter((d) => !x.went.includes(d.id));
+    // a member Go Live found to be only a preview (an unpublished Facebook destination: a rehearsal) - as the server
+    // was told by Facebook; on air is only what went out
+    const rehearsal = (d) => (x.rehearsed || []).includes(d.id);
+    const outNow = members.filter((d) => x.went.includes(d.id) && !rehearsal(d)), rehNow = members.filter((d) => x.went.includes(d.id) && rehearsal(d));
     const plain = members.filter((d) => !RS_API[d.kind]);   // a key destination pushes from backstage on: its platform decides when it airs
     const allReady = on && left.length > 0 && left.every((d) => (x.ready[d.id] || {}).ok);
     const chips = members.map((d) => {
       const r = x.ready[d.id], went = x.went.includes(d.id), out = went && d.status === 'streaming';
       const c = out ? 'st-done' : !went && on && r ? (r.ok ? 'st-done' : 'st-run') : d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
-      const what = out ? (d.kind === 'fbapi' && d.privacy !== 'public' ? 'พรีวิว (ซ้อม ไม่เผยแพร่)' : !RS_API[d.kind] ? 'ส่งออกอยู่ (ช่องแบบใส่ key)' : 'ออกอากาศแล้ว')
+      const what = out ? ((x.rehearsed || []).includes(d.id) ? 'พรีวิว (ซ้อม ไม่เผยแพร่)' : !RS_API[d.kind] ? 'ส่งออกอยู่ (ช่องแบบใส่ key)' : 'ออกอากาศแล้ว')
         : !went && on && r ? (r.ok ? `พร้อม · ${r.why}` : r.why) : RS[d.status] || d.status;
       const ev = x.events[d.id] && /^https:\/\//.test(x.events[d.id].link || '') && !air
         ? ` <a href="${esc(x.events[d.id].link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์ล่วงหน้า ↗</a>` : '';
@@ -976,13 +980,16 @@ function renderShows(stage, st, live) {
       : x.missing.length ? 'มีปลายทางในชุดถูกลบไปแล้ว แก้ชุดก่อน' : x.end_at && x.end_at <= state.now ? 'เวลาจบที่ตั้งไว้ผ่านไปแล้ว แก้เวลาจบก่อน'
       : !live ? 'เวทียังไม่มีสัญญาณ (ตั้งเวลาเริ่มไว้ได้ ระบบรอสัญญาณเอง)' : '';
     const can = !off;
-    const goOff = !allReady ? 'รอให้ทุกช่องขึ้นว่า "พร้อม" (แพลตฟอร์มเห็นภาพแล้ว)' : stateStale ? 'สถานะไม่อัปเดต' : '';
+    const goOff = !allReady ? 'รอให้ทุกช่องขึ้นว่า "พร้อม" (ภาพส่งถึงทุกช่องแล้ว)' : stateStale ? 'สถานะไม่อัปเดต' : '';
     const buttons = air ? `${left.length ? `<button class="primary" data-sh="golive" data-id="${esc(x.id)}" ${goOff ? 'disabled' : ''} title="${esc(goOff)}">Go Live ช่องที่เหลือ</button> ` : ''}<button data-sh="stop" data-id="${esc(x.id)}">จบรายการ</button>`
       : back ? `<button class="golive" data-sh="golive" data-id="${esc(x.id)}" ${goOff ? 'disabled' : ''} title="${esc(goOff)}">Go Live</button> <button data-sh="stop" data-id="${esc(x.id)}">ออกจาก Backstage</button>`
       : `<button class="primary" data-sh="start" data-id="${esc(x.id)}" ${can ? '' : 'disabled'} title="${esc(off)}">เข้า Backstage</button>`;
-    return `<div class="card${air ? ' onair' : ''}">
+    const onAir = air && outNow.length > 0;
+    const head = air ? (outNow.length ? `ออกอากาศอยู่${rehNow.length ? ` · ${rehNow.length} ช่องเป็นการซ้อม (ไม่เผยแพร่)` : ''}` : 'ซ้อมอยู่ (ยังไม่มีช่องไหนเผยแพร่)')
+      : back && plain.length ? 'Backstage (ช่องแบบใส่ key ส่งออกไปแล้ว)' : SH_STATE[x.state] || esc(x.state);
+    return `<div class="card${onAir ? ' onair' : ''}">
       <div class="row"><b>${esc(x.name)}</b>
-        <span class="chip ${air ? 'st-failed' : back ? 'st-run' : x.state === 'waiting' ? 'st-run' : ''}">${air ? '● ' : ''}${back && plain.length ? 'Backstage (ช่องแบบใส่ key ส่งออกไปแล้ว)' : SH_STATE[x.state] || esc(x.state)}</span>
+        <span class="chip ${onAir ? 'st-failed' : air || back || x.state === 'waiting' ? 'st-run' : ''}">${onAir ? '● ' : ''}${head}</span>
         <span class="dim">${esc(shWhen(x))} · Go Live ${x.golive === 'auto' ? 'เองเมื่อพร้อม' : 'กดเอง'}</span>
         <span style="margin-left:auto">${buttons}
           <button data-sh="edit" data-id="${esc(x.id)}">แก้</button>${on ? '' : ` <button data-sh="del" data-id="${esc(x.id)}">ลบ</button>`}</span></div>
@@ -1022,7 +1029,9 @@ async function shAction(what, id) {
       msg.textContent = r.ok ? '' : r.text;
     } else if (what === 'golive') {
       const todo = list.filter((d) => !x.went.includes(d.id));
-      if (!confirm([`Go Live ชุด "${x.name}" ตอนนี้?`, ...todo.map(shGoLine), '', 'ทุกช่องออกอากาศพร้อมกัน'].join('\n'))) { msg.textContent = 'ยังไม่ได้ Go Live: ไม่ได้กดยืนยัน'; return; }
+      const reh = todo.filter((d) => d.kind === 'fbapi' && d.privacy !== 'public');
+      if (!confirm([`Go Live ชุด "${x.name}" ตอนนี้?`, ...todo.map(shGoLine), '',
+        reh.length === todo.length ? 'ทุกช่องเป็นการซ้อม: ไม่มีอะไรออกอากาศจริง' : reh.length ? 'ช่องอื่นออกอากาศพร้อมกัน · Facebook ที่ไม่เผยแพร่ยังเป็นพรีวิว (ซ้อม)' : 'ทุกช่องออกอากาศพร้อมกัน'].join('\n'))) { msg.textContent = 'ยังไม่ได้ Go Live: ไม่ได้กดยืนยัน'; return; }
       const r = await rsApi(`show/${id}/golive`, {});
       msg.textContent = r.ok ? '' : r.text;
     } else if (what === 'stop') {

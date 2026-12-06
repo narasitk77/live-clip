@@ -541,6 +541,7 @@ def main():
     until(lambda: view(s3)['out_text'], what='the report')
     assert sorted(app.get_source(s3)['out_started']) == sorted([da, db]), 'what the relay armed is on disk'
     assert 'แพลตฟอร์มรับสัญญาณแล้ว' in view(s3)['out_text'] and 'ออกอากาศ' not in view(s3)['out_text']
+    assert sum('Relay' in e['text'] and e['text'].startswith('เริ่มส่งเอง') for e in app.rs_log(STAGE)) >= 2, 'started by the relay, not "pressed"'
     until(lambda: sum('กำลังจะส่งเวที' in m for m in HOOK) == 1 and any('Go Live' in m for m in HOOK), what='both alerts')
     assert SITTING in ' '.join(HOOK) and f'watch?v={V1}' in ' '.join(HOOK), 'the alert carries the title and the link to check'
     # the operator stops one destination; a drop and a re-pull must not bring it back

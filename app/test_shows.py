@@ -209,6 +209,7 @@ def main():
     assert got['ok'] and [r['ok'] for r in got['results']] == [True, True], got
     until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both members')
     assert show(sid)['state'] == 'backstage' and 'เข้า Backstage ทั้งชุด 2 ช่อง' in show(sid)['text'], show(sid)
+    assert sum('ชุดไลฟ์ "ข่าวเช้า" กดเข้า Backstage' in e['text'] for e in app.rs_log(STAGE)) == 2, [e['text'] for e in app.rs_log(STAGE)][-4:]
     # backstage: every member pushed as held, under the set's caption (a key destination takes none)
     assert all(app.RESTREAM_RUN[(STAGE, i)]['meta'].get('hold') and app.RESTREAM_RUN[(STAGE, i)]['meta'].get('set') == sid for i in (yt, fb))
     assert 'caption' not in next(d for d in app.load_dests(STAGE) if d['id'] == yt), 'a key destination takes no caption from here'
@@ -359,9 +360,13 @@ def main():
     start, end = x['start_at'], x['end_at']
     app.show_tick(start - 1)
     assert not running(yt) and show(sid)['state'] == 'scheduled'
+    t_tick = time.time()
     ticking(start + 1, lambda: running(yt) and running(fb), 'the scheduled start')
     x = show(sid)
     assert x['state'] == 'backstage' and 'ตามเวลาที่ตั้งไว้' in x['text'], x
+    # nobody pressed anything: the event log says the set's start time started it, not "pressed"
+    started = [e['text'] for e in app.rs_log(STAGE) if e['at'] >= t_tick and 'เริ่มส่ง' in e['text']]
+    assert started and all('ตามเวลาที่ตั้งไว้' in t and 'กด' not in t for t in started), started
     app.show_tick(start + 5)
     assert running(yt), 'started once: a later tick does not start or stop it'
     app.show_tick(end + 1)
@@ -519,9 +524,9 @@ def main():
     app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == fb else real_member(stage, i))
     app.yt_ready = lambda d: (True, 'ok')
 
-    def flaky(stage, d):
+    def flaky(stage, d, sent=lambda: None):
         calls.append(d['id'])
-        if len(calls) == 1:
+        if len(calls) <= 2:
             raise app.YTError('YouTube ตอบ 503 (backendError)')
         return 'ออกอากาศบน YouTube แล้ว'
     app.yt_golive = flaky
@@ -529,11 +534,61 @@ def main():
         got = app.show_golive(STAGE, gx)
         assert not got['ok'] and show(gx)['state'] == 'live' and show(gx)['went'] == [yt] and 'กด Go Live อีกครั้ง' in got['text'], got
         assert f'show:{gx}' in app.WARNINGS, 'a member that did not go on air is said in the yellow bar'
+        got = app.show_golive(STAGE, gx)        # the one left fails again: the line is the set's, and one IS on air
+        assert not got['ok'] and 'ยังไม่มีช่องไหน' not in got['text'] and 'ออกอากาศ 1 จาก 2 ช่อง' in got['text'], got['text']
         got = app.show_golive(STAGE, gx)
-        assert got['ok'] and calls == [fb, fb] and sorted(show(gx)['went']) == sorted([yt, fb]), (got, calls)
+        assert got['ok'] and calls == [fb, fb, fb] and sorted(show(gx)['went']) == sorted([yt, fb]), (got, calls)
     finally:
         app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
     app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    go(gx)
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    calls = []
+    app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == yt else
+                                        {**real_member(stage, i), 'kind': 'fbapi', 'privacy': 'unpublished'} if i == fb else real_member(stage, i))
+    real_fbr, real_fbg = app.fb_ready, app.fb_golive
+    app.yt_ready = app.fb_ready = lambda d: (True, 'ok')
+    app.fb_golive = lambda stage, d, sent=lambda: None: app.FB_REHEARSAL
+
+    def flaky3(stage, d, sent=lambda: None):
+        calls.append(d['id'])
+        if len(calls) == 1:
+            raise app.YTError('YouTube ตอบ 403 (quotaExceeded)')
+        return 'ออกอากาศบน YouTube แล้ว'
+    app.yt_golive = flaky3
+    try:
+        got = app.show_golive(STAGE, gx)
+        assert not got['ok'] and show(gx)['went'] == [fb] and show(gx)['rehearsed'] == [fb], (got, show(gx))
+        assert 'ยังไม่มีช่องไหนออกอากาศจริง' in got['text'] and 'ซ้อม' in got['text'], got['text']
+        got = app.show_golive(STAGE, gx)
+        assert got['ok'] and 'ทั้งชุด' not in got['text'] and 'ออกอากาศ 1 จาก 2 ช่อง' in got['text'] and 'ซ้อม' in got['text'], got['text']
+        assert 'ซ้อม' in app.show_golive(STAGE, gx)['text'], 'all through, one a rehearsal: not "every member on air"'
+    finally:
+        app.show_member, app.yt_ready, app.yt_golive, app.fb_ready, app.fb_golive = real_member, real_ready, real_go, real_fbr, real_fbg
+    app.show_stop(STAGE, gx)
+    settle(yt, fb)
+    assert show(gx)['rehearsed'] == [fb] and go(gx) and not show(gx)['rehearsed'], 'a new round forgets the last one\'s rehearsals'
+    until(lambda: view(yt)['status'] == 'streaming' and view(fb)['status'] == 'streaming', what='both in backstage')
+    # the set is left while a transition went out and no answer came: it may be on air with no push behind it - the
+    # round counts as used (its sync hands what aired to the repair), not "nothing aired"
+    app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i in (yt, fb) else real_member(stage, i))
+    app.yt_ready = lambda d: (True, 'ok')
+
+    def hang(stage, d, sent=lambda: None):
+        if d['id'] == yt:
+            raise app.YTError('YouTube ตอบ 403 (quotaExceeded)')
+        sent()
+        app.show_stop(STAGE, gx)
+        raise app.YTNoAnswer('YouTube ไม่ตอบภายในเวลา')
+    app.yt_golive = hang
+    try:
+        got = app.show_golive(STAGE, gx)
+    finally:
+        app.show_member, app.yt_ready, app.yt_golive = real_member, real_ready, real_go
+    raw = next(y for y in app.load_shows() if y['id'] == gx)
+    assert 'ชุดถูกหยุดระหว่าง Go Live' in got['text'] and raw.get('consumed'), (got['text'], raw)
+    app.set_show(gx, consumed=False)
     settle(yt, fb)
     # one Go Live at a time (a second click, or the schedule with a click)
     app.SHOW_GOING.add(gx)
@@ -575,7 +630,7 @@ def main():
     app.show_member = lambda stage, i: ({**real_member(stage, i), 'kind': 'ytapi'} if i == fb else real_member(stage, i))
     app.yt_ready = lambda d: (True, 'ok')
 
-    def flaky2(stage, d):
+    def flaky2(stage, d, sent=lambda: None):
         calls.append(d['id'])
         if len(calls) <= 2:
             raise app.YTError('YouTube ตอบ 503 (backendError)')
