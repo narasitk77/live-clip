@@ -2162,7 +2162,7 @@ def show_view(x, dests, now):
             'state': show_state(x, now), 'text': x.get('text'), 'at': x.get('at'), 'started_at': x.get('started_at'),
             'missing': [i for i in x.get('dests') or [] if i not in by_id], 'golive': x.get('golive') or 'manual',
             'ahead': bool(x.get('ahead')), 'lead_min': SHOW_LEAD // 60, 'went': sorted((x.get('went') or {}).keys()),
-            'rehearsed': sorted(x.get('rehearsed') or []),
+            'rehearsed': sorted(x.get('rehearsed') or []), 'golive_unconf': sorted(x.get('golive_unconf') or []),
             'per': {i: {'title': (v or {}).get('title') or '', 'caption': (v or {}).get('caption') or ''}
                     for i, v in (x.get('per') or {}).items()},
             'events': {i: {'id': e.get('id'), 'link': f'https://youtu.be/{e["id"]}' if e.get('id') else None,
@@ -2938,7 +2938,7 @@ def show_tick_backstage(x, now):
                 cur = next((y for y in load_shows() if y['id'] == sid), None) or {}
                 still = [i for i in cur.get('golive_unconf') or [] if i not in confirmed]
                 if cur.get('live'):
-                    set_show(sid, golive_unconf=still)
+                    set_show(sid, golive_unconf=still, **({'text': show_line_confirmed(cur)[:600]} if not still else {}))
             for i in confirmed:
                 rs_event(stage, (show_member(stage, i) or {}).get('name'), 'YouTube ยืนยันแล้ว: ออกอากาศ (live)')
             if not still and not cur.get('golive_failed'):      # (the same line also says a failure that still holds)
@@ -3680,6 +3680,18 @@ def yt_ready(d):
 
 YT_UNCONFIRMED = 'สั่ง Go Live แล้ว (YouTube รับคำสั่ง) แต่ยังไม่ขึ้นว่า live'
 YT_WAITING = 'รอ YouTube ยืนยันว่าขึ้นแล้ว'      # (the set's line and alert while a member is in golive_unconf)
+
+
+def show_line_confirmed(x):
+    """The set's line once YouTube has confirmed every member it was waiting on: the waiting part goes, the count is
+    the whole set's again (the rest of the line - a rehearsal, a failure that still holds - is kept)."""
+    went, reh, dests = set(x.get('went') or {}), set(x.get('rehearsed') or []), x.get('dests') or []
+    out = [i for i in dests if i in went and i not in reh]
+    rest = [p for p in (x.get('text') or '').split(' · ')
+            if p and not p.startswith(YT_WAITING) and not p.startswith('ออกอากาศ ') and p != 'ออกอากาศทั้งชุดแล้ว']
+    head = ('ออกอากาศทั้งชุดแล้ว' if len(out) == len(dests) and not x.get('golive_failed')
+            else f'ออกอากาศ {len(out)} จาก {len(dests)} ช่อง')
+    return ' · '.join([head + ' (YouTube ยืนยันแล้ว)'] + rest)
 
 
 def yt_cycle(stage, did):
