@@ -735,6 +735,17 @@ def main():
     app.show_stop(STAGE, sx)
     until(lambda: not running(did), what='the stop')
     assert lb not in LIVES, 'a preview that never went out is deleted'
+    # an unpublished destination whose preview someone published in Live Producer: Facebook says LIVE - it IS out,
+    # not a rehearsal (what Facebook answered decides, not the destination's setting)
+    plan('hang')
+    app.show_start(STAGE, sx, ['ytapi', 'fbapi'])
+    until(lambda: view(did)['status'] == 'streaming', what='the backstage push')
+    lp = rec(did)['fb_live']['id']
+    LIVES[lp]['status'] = 'LIVE'
+    got = app.show_golive(STAGE, sx)
+    assert got['ok'] and 'อยู่แล้ว' in got['results'][0]['note'] and 'ซ้อม' not in got['text'] and sets()[sx]['rehearsed'] == [], (got, sets()[sx])
+    app.show_stop(STAGE, sx)
+    until(lambda: not running(did), what='the stop')
     # public: needs the server's permission; backstage is still a preview, and only Go Live puts it out
     app.FB_PUBLIC = True
     app.save_restream_dest(STAGE, {'id': did, 'kind': 'fbapi', 'name': 'FB', 'privacy': 'public'})

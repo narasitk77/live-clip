@@ -958,15 +958,16 @@ function renderShows(stage, st, live) {
   $('shList').innerHTML = err + (shows.map((x) => {
     const on = x.state === 'live' || x.state === 'backstage', members = x.dests.map((i) => dests.find((d) => d.id === i)).filter(Boolean);
     const back = x.state === 'backstage', air = x.state === 'live', left = members.filter((d) => !x.went.includes(d.id));
-    // a Facebook destination that is not public stays a preview after Go Live (a rehearsal): on air is only what went out
-    const rehearsal = (d) => d.kind === 'fbapi' && d.privacy !== 'public';
+    // a member Go Live found to be only a preview (an unpublished Facebook destination: a rehearsal) - as the server
+    // was told by Facebook; on air is only what went out
+    const rehearsal = (d) => (x.rehearsed || []).includes(d.id);
     const outNow = members.filter((d) => x.went.includes(d.id) && !rehearsal(d)), rehNow = members.filter((d) => x.went.includes(d.id) && rehearsal(d));
     const plain = members.filter((d) => !RS_API[d.kind]);   // a key destination pushes from backstage on: its platform decides when it airs
     const allReady = on && left.length > 0 && left.every((d) => (x.ready[d.id] || {}).ok);
     const chips = members.map((d) => {
       const r = x.ready[d.id], went = x.went.includes(d.id), out = went && d.status === 'streaming';
       const c = out ? 'st-done' : !went && on && r ? (r.ok ? 'st-done' : 'st-run') : d.status === 'streaming' ? 'st-done' : ['failed', 'stalled'].includes(d.status) ? 'st-failed' : RS_ON.includes(d.status) ? 'st-run' : '';
-      const what = out ? (d.kind === 'fbapi' && d.privacy !== 'public' ? 'พรีวิว (ซ้อม ไม่เผยแพร่)' : !RS_API[d.kind] ? 'ส่งออกอยู่ (ช่องแบบใส่ key)' : 'ออกอากาศแล้ว')
+      const what = out ? ((x.rehearsed || []).includes(d.id) ? 'พรีวิว (ซ้อม ไม่เผยแพร่)' : !RS_API[d.kind] ? 'ส่งออกอยู่ (ช่องแบบใส่ key)' : 'ออกอากาศแล้ว')
         : !went && on && r ? (r.ok ? `พร้อม · ${r.why}` : r.why) : RS[d.status] || d.status;
       const ev = x.events[d.id] && /^https:\/\//.test(x.events[d.id].link || '') && !air
         ? ` <a href="${esc(x.events[d.id].link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์ล่วงหน้า ↗</a>` : '';
