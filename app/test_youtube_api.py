@@ -517,6 +517,18 @@ def main():
     app.resume_restreams()
     until(lambda: view(did)['status'] == 'streaming', what='the resumed member')
     assert app.RESTREAM_RUN[(STAGE, did)]['meta'].get('hold') and BROADCASTS['B70']['auto']['enableAutoStart'] is False, BROADCASTS['B70']
+    assert app.RESTREAM_RUN[(STAGE, did)]['meta'].get('set') == rs_sid
+    app.stop_restream(STAGE, [did])
+    until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
+    # ... but once its set is on air (another member out in public), Auto-start someone turned on is left alone
+    app.set_show(rs_sid, live=True, phase='live', went={'x-out': time.time()})
+    BROADCASTS['B71'] = {'life': 'ready', 'privacy': 'private', 'stream': 'S1', 'title': 't',
+                         'auto': {'enableAutoStart': True, 'enableAutoStop': False, 'enableDvr': True, 'monitorStream': {'enableMonitorStream': False}}}
+    app.set_dest(STAGE, did, armed=True, yt_broadcast={'id': 'B71', 'at': time.time()}, last=None)
+    (app.RESTREAM / '.alive').touch()
+    app.resume_restreams()
+    until(lambda: view(did)['status'] == 'streaming', what='the resumed member of a set on air')
+    assert BROADCASTS['B71']['auto']['enableAutoStart'] is True, BROADCASTS['B71']
     app.stop_restream(STAGE, [did])
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
     app.set_show(rs_sid, live=False, phase=None)
@@ -636,17 +648,30 @@ def main():
     app.show_tick_backstage(raw(), time.time())
     why = app.SHOW_READY[sx][did]['why']
     assert 'ขั้นทดสอบ' in why and 'ยังไม่มีผู้ชม' in why and 'ออกอากาศไปเอง' not in why, why
+    BROADCASTS[bh]['life'] = 'live'                            # the operator did as told: live from Studio
+    app.YT_HOLD_SEEN[bh] = (0, app.YT_HOLD_SEEN[bh][1]); app.SHOW_READY.pop(sx, None)
+    app.show_tick_backstage(raw(), time.time())
+    why = app.SHOW_READY[sx][did]['why']
+    assert 'จาก YouTube Studio' in why and 'Auto-start' not in why, why
+    BROADCASTS[bh]['life'] = 'complete'                        # ended in Studio: said, not taken for "held again"
+    app.YT_HOLD_SEEN[bh] = (0, app.YT_HOLD_SEEN[bh][1]); app.SHOW_READY.pop(sx, None)
+    app.show_tick_backstage(raw(), time.time())
+    assert 'จบไปแล้ว' in app.SHOW_READY[sx][did]['why'] and 'จบไปแล้ว' in (app.WARNINGS.get(f'show:{sx}:{did}') or ''), app.SHOW_READY[sx]
     BROADCASTS[bh]['life'] = 'live'
     # ... once the set is on air (a YouTube member still to go), it is the operator's: neither said nor held again
     app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}:{did}', None); app.SHOW_READY.pop(sx, None)
-    app.set_show(sx, phase='live')
+    app.set_show(sx, phase='live', went={'x-out': time.time()})     # (another member is out in public)
     BROADCASTS[bh]['life'] = 'ready'                           # (still to go: someone may bring it up from Studio)
     BROADCASTS[bh]['auto'] = {**BROADCASTS[bh]['auto'], 'enableAutoStart': True}
     app.show_tick_backstage(raw(), time.time())
     assert not app.WARNINGS.get(f'show:{sx}:{did}') and BROADCASTS[bh]['auto']['enableAutoStart'] is True, (app.WARNINGS.get(f'show:{sx}:{did}'), BROADCASTS[bh])
-    BROADCASTS[bh]['auto'] = {**BROADCASTS[bh]['auto'], 'enableAutoStart': False}
+    # ... but a Go Live where only a Facebook rehearsal went (phase 'live', nothing out in public) is still before air
+    app.YT_HOLD_SEEN.clear(); app.SHOW_READY.pop(sx, None)
+    app.set_show(sx, went={'x-fb': time.time()}, rehearsed=['x-fb'])
+    app.show_tick_backstage(raw(), time.time())
+    assert BROADCASTS[bh]['auto']['enableAutoStart'] is False, 'held again: a rehearsal is not on air'
     BROADCASTS[bh]['life'] = 'live'
-    app.set_show(sx, phase='backstage')
+    app.set_show(sx, phase='backstage', went={}, rehearsed=[])
     # ... but on air because a Go Live is putting it there (a press while this check runs) is not "by itself"
     app.YT_HOLD_SEEN.clear(); app.set_warning(f'show:{sx}:{did}', None); app.SHOW_READY.pop(sx, None)
     stale = raw()                                              # the snapshot the check started from
@@ -676,6 +701,13 @@ def main():
     app.show_tick_backstage(raw(), time.time())
     assert 'ออกอากาศไปเอง' not in app.SHOW_READY[sx][did]['why'] and not app.WARNINGS.get(f'show:{sx}:{did}'), (app.SHOW_READY[sx], app.WARNINGS.get(f'show:{sx}:{did}'))
     assert 'ไม่รู้ผล' in (app.WARNINGS.get(f'show:{sx}') or ''), 'the Go Live\'s own (true) alert stays'
+    n_asked = asked()
+    app.SHOW_READY.pop(sx, None)
+    app.show_tick_backstage(raw(), time.time())
+    assert asked() == n_asked, 'a quiet answer waits SHOW_HOLD_EVERY too'
+    G['cut_get'] = 1                # a press again whose first question is cut (before any transition): the lost answer stays
+    app.show_golive(STAGE, sx)
+    assert did in (raw().get('golive_unsure') or []), raw().get('golive_unsure')
     got = app.show_golive(STAGE, sx)       # a press again: YouTube says it is on air, the set counts it
     assert got['ok'] and 'อยู่แล้ว' in got['results'][0]['note'] and BROADCASTS[bh]['life'] == 'live' and sets()[sx]['state'] == 'live', (got, BROADCASTS[bh])
     app.show_stop(STAGE, sx)
@@ -763,6 +795,12 @@ def main():
     assert got['ok'] and 'ยังไม่ขึ้นว่า live' in note and 'liveStarting' in note and 'ออกอากาศบน YouTube แล้ว' not in note, got
     assert got['results'][0]['unconfirmed'] and 'ทั้งชุด' not in got['text'] and 'รอ YouTube ยืนยัน' in got['text'], got['text']
     assert 'รอ YouTube ยืนยัน' in (app.WARNINGS.get(f'show:{sx}') or ''), 'said loud, not only in the event log'
+    assert raw()['golive_unconf'] == [did], raw().get('golive_unconf')
+    BROADCASTS[ev]['life'] = 'live'                            # YouTube gets there: the next readiness turn sees it
+    app.SHOW_READY.pop(sx, None)
+    app.show_tick_backstage(raw(), time.time())
+    assert raw()['golive_unconf'] == [] and not app.WARNINGS.get(f'show:{sx}'), (raw().get('golive_unconf'), app.WARNINGS.get(f'show:{sx}'))
+    assert app.SHOW_READY[sx][did]['why'] == 'ออกอากาศแล้ว', app.SHOW_READY[sx]
     BROADCASTS[ev]['life'] = 'live'                            # (YouTube gets there)
     app.show_stop(STAGE, sx)
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
