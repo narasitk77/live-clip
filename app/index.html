@@ -1033,7 +1033,7 @@ async function shAction(what, id) {
       if (!confirm([`Go Live ชุด "${x.name}" ตอนนี้?`, ...todo.map(shGoLine), '',
         reh.length === todo.length ? 'ทุกช่องเป็นการซ้อม: ไม่มีอะไรออกอากาศจริง' : reh.length ? 'ช่องอื่นออกอากาศพร้อมกัน · Facebook ที่ไม่เผยแพร่ยังเป็นพรีวิว (ซ้อม)' : 'ทุกช่องออกอากาศพร้อมกัน'].join('\n'))) { msg.textContent = 'ยังไม่ได้ Go Live: ไม่ได้กดยืนยัน'; return; }
       const r = await rsApi(`show/${id}/golive`, {});
-      msg.textContent = r.ok ? '' : r.text;
+      msg.textContent = r.ok && !(r.results || []).some((y) => y.unconfirmed) ? '' : r.text;   // (YouTube not confirmed live yet: said)
     } else if (what === 'stop') {
       if (!confirm(`${x.state === 'backstage' ? 'ออกจาก Backstage' : 'จบรายการ'} ชุด "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nทุกช่องในชุดหยุดพร้อมกัน\n`
         + (x.state === 'backstage' ? 'ยังไม่ได้ออกอากาศ: พรีวิวบน Facebook ถูกลบ รายการล่วงหน้าบน YouTube (ถ้ามี) ยังอยู่' : rsEndLine(list)))) { msg.textContent = NO_CONFIRM; return; }
