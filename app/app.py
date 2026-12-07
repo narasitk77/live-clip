@@ -7,6 +7,7 @@ Stdlib HTTP server on purpose: a handful of editors, one process. See README.md.
 """
 import base64
 import gzip
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -16,8 +17,10 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -25,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1191,6 +1195,27 @@ PIN_FAILS = []                     # times of wrong PINs (RESTREAM_LOCK)
 RS_ON = ('connecting', 'streaming', 'retrying', 'waiting', 'stopping')
 RTSP_NOTE = ('เครื่องส่งของเวทีมี timestamp ไม่เรียง จึงอ่านสัญญาณแบบสำรอง (RTSP): ภาพไม่ขาด '
              'แต่เสียงที่ปลายทางอาจช้ากว่าภาพ 0.04-0.24 วินาที ควรแก้ที่เครื่องส่ง')
+# ---- a logo on the output, like StreamYard: one logo per stage, a tick per destination ----
+# A destination without the tick is pushed with "-c copy" exactly as before. For the ticked ones the stage is encoded
+# ONCE (x264: ~1.9 of the VM's 4 cores at 1080p25 veryfast, measured) by one encoder per stage into a short rolling HLS
+# on tmpfs, and each ticked destination's own push reads that instead of the stage - so every per-destination rule
+# (start, stop, reconnect, stall, the platform hooks) is the code that runs without a logo. A ticked destination has
+# no other input: when the logo cannot be drawn it stops and says so, it never goes out without it.
+LOGOS = DATA / 'logos'             # <stage>.png as uploaded, .json {corner, size, sha256, ...}, .preview.png (ffmpeg's own render)
+LOGO_TMP = Path(os.environ.get('LOGO_TMP') or ('/dev/shm/live-clip-logo' if os.path.isdir('/dev/shm')
+                                               else os.path.join(tempfile.gettempdir(), 'live-clip-logo')))
+LOGO_MAX_STAGES = int(os.environ.get('LOGO_MAX_STAGES', '1'))   # stages encoded at once: the CPU's limit, not a taste
+LOGO_PRESET = os.environ.get('LOGO_PRESET', 'veryfast')        # superfast: ~1.3 cores, a softer picture
+LOGO_KBPS = int(os.environ.get('LOGO_KBPS', '6000'))
+LOGO_SEG, LOGO_LIST, LOGO_MIN_SEGS = 2, 6, 3   # s per segment; segments listed; listed before a push may read (it starts 3 back)
+LOGO_CONNECT = 30                  # the feed not readable this long after the encoder started: kill it
+LOGO_CALM = 600                    # a feed steady this long clears the "encoder restarted" bar
+LOGO_MAX_BYTES, LOGO_MAX_PX = 1 << 20, 2048
+LOGO_CORNERS = {'tl': 'บนซ้าย', 'tr': 'บนขวา', 'bl': 'ล่างซ้าย', 'br': 'ล่างขวา'}
+LOGO_SIZE = (4, 30)                # % of the picture's width
+LOGO_FFMPEG = ['ffmpeg']           # test_logo.py swaps in a fake
+LOGO_RUN = {}                      # stage -> its logo encoder (RESTREAM_LOCK)
+LOGO_LIVE = {}                     # stage -> (when, jpeg): the last frame of the feed grabbed for the page (LOCK)
 
 
 def check_pin(body):
@@ -1291,6 +1316,7 @@ def dest_view(stage, d, now=None):
          'kind': d.get('kind') or 'rtmp', 'privacy': d.get('privacy') if api else None, 'title': d.get('title') if api else None,
          'broadcast': made.get('id'), 'link': (made.get('link') if fb else f'https://youtu.be/{made["id"]}') if made.get('id') else None,
          'held': bool(fb and made.get('held')),   # a public destination's live still a preview (a set's backstage)
+         'logo': bool(d.get('logo')), 'logo_on': False,   # the saved tick / what the push on air is really carrying
          'channel': d.get('channel_title') if api else None,
          'key_tail': key[-4:] if len(key) >= 12 else '', 'key_saved_at': d.get('key_saved_at'),
          'key_expires': int(expire[1]) if expire else None, 'armed': bool(d.get('armed')),
@@ -1310,6 +1336,7 @@ def dest_view(stage, d, now=None):
             note = ((note + ' · ') if note else '') + (f'timestamp ของเครื่องส่งไม่เรียง {run["ts_warn"]} ครั้งในการเชื่อมต่อนี้ '
                                                        'ภาพที่ปลายทางอาจกระตุก')
         v.update(status=status, text=text, note=note, retries=run['retries'], down_since=run['down_since'],
+                 logo_on=bool(run.get('logo')),
                  since=run['advance_at'] if status == 'stalled' else run['since'],
                  kbps=run['kbps'] if status == 'streaming' else None,
                  air=round(run['air'] + run['sent'], 1), idle=round(idle, 1) if idle is not None else None)
@@ -1348,7 +1375,8 @@ def restream_state(names):
                          for (st, _), r in list(RESTREAM_RUN.items()) if st == stage]
         stages[stage] = {'dests': views, 'log': rs_log(stage), 'error': error,
                          'hook': youtube_state(YOUTUBE, stage, now) is not None,
-                         'shows': [show_view(x, views, now) for x in shows if x.get('stage') == stage]}
+                         'shows': [show_view(x, views, now) for x in shows if x.get('stage') == stage],
+                         'logo': logo_view(stage)}
         for v in views:
             # the yellow bar on every editor's page: nobody watches this card during a show
             head = f'Restream {stage} → {v["name"]}: '
@@ -1371,7 +1399,7 @@ def restream_state(names):
             PIN_FAILS.clear()
             set_warning('rspin', None)
         running = len(RESTREAM_RUN)
-    return {'enabled': bool(RESTREAM_PIN), 'max': RESTREAM_MAX, 'per_stage': RESTREAM_PER_STAGE,
+    return {'enabled': bool(RESTREAM_PIN), 'max': RESTREAM_MAX, 'per_stage': RESTREAM_PER_STAGE, 'logo_max': LOGO_MAX_STAGES,
             'window_min': RECONNECT_MIN, 'running': running, 'stages': stages, 'show_error': show_error,
             'show_max': SHOW_MAX, 'show_wait_min': SHOW_WAIT // 60}
 
@@ -1414,6 +1442,8 @@ def save_restream_dest(stage, body):
         if new_key or 'key_saved_at' not in rec:
             rec['key_saved_at'] = time.time()
         rec.update(name=name, server=server, key=key)
+        if 'logo' in body:      # (only when the page sent it: a tab from before this existed cannot untick it)
+            rec['logo'] = bool(body['logo'])
         save_dests(stage, dests)
         rs_event(stage, name, 'บันทึกปลายทาง' + (' พร้อม key ใหม่' if new_key else ''))
         return dest_view(stage, rec)
@@ -1455,6 +1485,8 @@ def save_ytapi_dest(stage, did, name, body):
                    'channel': channel[0], 'channel_title': channel[1]}
             dests.append(rec)
         rec.update(name=name, privacy=privacy, title=title)
+        if 'logo' in body:
+            rec['logo'] = bool(body['logo'])
         save_dests(stage, dests)
         rs_event(stage, name, f'บันทึกปลายทางแบบสร้างไลฟ์เอง ({privacy})')
         return dest_view(stage, rec)
@@ -1556,7 +1588,7 @@ def new_run(stage, d, dest, meta=None):
             'status': 'connecting', 'text': None, 'note': None, 'since': time.time(), 'kbps': None,
             'retries': 0, 'air': 0.0, 'sent': 0.0, 'bytes': 0, 'spawned': None, 'advance_at': None,
             'rate': None, 'lag': None, 'killed': None, 'via': 'srt', 'ts_warn': 0, 'down_since': None, 'by': None,
-            'yt': None, 'kind': d.get('kind')}
+            'yt': None, 'kind': d.get('kind'), 'logo': bool(d.get('logo')), 'feed_edge': 0}
 
 
 def rs_status(run, status, text=None):
@@ -1603,6 +1635,14 @@ def run_push(stage, did):
                                'ตรวจที่แพลตฟอร์มว่าไลฟ์เดิมยังเปิดอยู่')
                 rs_event(stage, name, run['note'])
             away_since = None
+            feed = None
+            if run['logo']:
+                feed = logo_feed(stage)     # (starts the stage's encoder when none runs)
+                if not feed:
+                    if run['status'] != 'retrying':
+                        rs_status(run, 'connecting', 'กำลังเตรียมภาพใส่โลโก้ (ตัวใส่โลโก้ของเวทีกำลังเริ่ม)')
+                    run['stop'].wait(0.5)
+                    continue
             run.update(spawned=time.time(), advance_at=None, rate=None, lag=None, killed=None, sent=0.0, bytes=0,
                        kbps=None, ts_warn=0)
             rs_status(run, 'connecting', run['text'] if run['status'] == 'retrying' else None)
@@ -1633,7 +1673,7 @@ def run_push(stage, did):
                 # one video and one audio track: a second one would go out as multitrack FLV, which the
                 # platforms do not take, and a track that never delivers would hold "sending" back for good
                 cmd = REPLAY_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2',
-                                       *restream_input(stage, run['via']),
+                                       *(logo_input(feed) if run['logo'] else restream_input(stage, run['via'])),
                                        '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', *rtmp_out_args(dest)]
                 run['spawned'] = time.time()   # (again: preparing a YouTube API broadcast may have taken a while)
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1683,6 +1723,14 @@ def run_push(stage, did):
                             log.warning('restream %s/%s: encoder timestamps out of order, %d so far in this connection (%s)',
                                         stage, did[:8], run['ts_warn'], line[-160:])
                         continue
+                    if run['logo'] and ('Resumed reading at pts' in line or 'expired from playlists' in line):
+                        # the reader ran into the live edge of the logo feed: from here it gets the picture in bursts
+                        run['feed_edge'] += 1
+                        if run['feed_edge'] in (5, 50, 500):
+                            run['note'] = (f'ภาพใส่โลโก้ไปถึงปลายทางเป็นช่วง ๆ ไม่เรียบ ({run["feed_edge"]} ครั้ง) '
+                                           'ถ้าที่แพลตฟอร์มกระตุก ให้หยุดช่องนี้แล้วเริ่มใหม่')
+                            rs_event(stage, name, run['note'])
+                        continue
                     if line:
                         log.info('restream %s/%s: %s', stage, did[:8], line[-300:])
                         if not REPEATED_RE.match(line):
@@ -1698,6 +1746,19 @@ def run_push(stage, did):
             if stage_flow(stage)['flowing'] is not True:
                 # the stage ended, went silent, or cannot be asked: not this destination's doing.
                 # The top of the loop waits for the picture and gives up after RECONNECT_MIN.
+                run['stop'].wait(1)
+                continue
+            if run['logo'] and (killed == 'logo' or (not killed and (rc == 0 or any('Error opening input' in t for t in tail)))):
+                # the logo feed ended or could not be read (the encoder restarted, or is behind): not this destination's
+                # doing, and no word about its key. It waits for the next feed; a feed that reads as fine and still
+                # cannot be read is handed to the encoder (bounded by the encoder's own give-up)
+                if killed != 'logo':
+                    read_ends.append(time.time())
+                    if len(read_ends) == RESTREAM_READ_ENDS and read_ends[-1] - read_ends[0] < 60:
+                        read_ends.clear()
+                        logo_kill(stage, 'unread')
+                run['retries'] += 1
+                rs_status(run, 'retrying', 'ภาพใส่โลโก้ของเวทีขาดช่วง กำลังต่อใหม่ (ไม่เกี่ยวกับ Stream key ของช่องนี้)')
                 run['stop'].wait(1)
                 continue
             # the stage delivers, so this attempt failed: the destination, or our read of the stage
@@ -1847,6 +1908,8 @@ def start_one(stage, did, known=None, meta=None, why='กดเริ่มส�
             raise ClipError('กำลังจบไลฟ์ครั้งก่อนของช่องนี้ที่ค้างอยู่ รอสักครู่แล้วกดเริ่มส่งใหม่')
         if dest_in_use(dest):
             raise ClipError('Server + Stream key นี้กำลังถูกใช้ส่งอยู่ (อีกช่องหนึ่ง หรือ Replay) สองตัวบนคีย์เดียวกันจะเตะกันเอง')
+        if d.get('logo'):
+            logo_admit(stage, d.get('name'))    # the logo is there and intact, and the CPU has room for this stage
         d = set_dest(stage, did, armed=True, armed_at=time.time(), proven=False, last=None)
         if not d:
             raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
@@ -1893,19 +1956,470 @@ def stop_restream(stage, ids, reason=None, by=None):
     return out
 
 
+def png_check(raw):
+    """A PNG no decoder will trip over: signature, every chunk's CRC, an ordinary 8-bit non-interlaced header within
+    LOGO_MAX_PX, and pixel data that inflates to exactly what the header promises. (Measured: given a PNG with a good
+    header and broken pixels, ffmpeg sends ~10 frames WITHOUT the logo before it gives up - so it never gets one.)
+    -> (width, height, has_alpha)"""
+    if raw[:8] != b'\x89PNG\r\n\x1a\n':
+        raise BadRequest('โลโก้ต้องเป็นไฟล์ PNG (พื้นโปร่งใสได้)')
+    pos, ihdr, idat, alpha, end = 8, None, [], False, False
+    while pos + 12 <= len(raw) and not end:
+        n, kind = struct.unpack('>I4s', raw[pos:pos + 8])
+        body, crc = raw[pos + 8:pos + 8 + n], raw[pos + 8 + n:pos + 12 + n]
+        if len(body) != n or len(crc) != 4 or struct.unpack('>I', crc)[0] != zlib.crc32(kind + body):
+            raise BadRequest('ไฟล์ PNG เสีย (ข้อมูลไม่ครบหรือ checksum ไม่ตรง) บันทึกไฟล์ใหม่แล้วอัปโหลดอีกครั้ง')
+        if kind == b'IHDR':
+            ihdr = body
+        elif kind == b'IDAT':
+            idat.append(body)
+        elif kind == b'tRNS':
+            alpha = True
+        elif kind == b'IEND':
+            end = True
+        pos += 12 + n
+    if not ihdr or len(ihdr) != 13 or not idat or not end:
+        raise BadRequest('ไฟล์ PNG เสีย (ไม่ครบส่วน) บันทึกไฟล์ใหม่แล้วอัปโหลดอีกครั้ง')
+    w, h, depth, ctype, comp, flt, lace = struct.unpack('>IIBBBBB', ihdr)
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
+    if not channels or comp or flt or depth not in ((1, 2, 4, 8) if ctype == 3 else (8,)):
+        raise BadRequest('PNG แบบนี้ยังไม่รองรับ (ต้องเป็น 8 บิตต่อช่องสี) บันทึกใหม่เป็น PNG-24 หรือ PNG-32 ธรรมดา')
+    if lace:
+        raise BadRequest('PNG แบบ interlaced ยังไม่รองรับ บันทึกใหม่โดยปิด interlace')
+    if not (16 <= w <= LOGO_MAX_PX and 16 <= h <= LOGO_MAX_PX):
+        raise BadRequest(f'ภาพโลโก้ต้องกว้างและสูงระหว่าง 16 ถึง {LOGO_MAX_PX} พิกเซล (ไฟล์นี้ {w}x{h})')
+    want = h * (1 + (w * channels * depth + 7) // 8)
+    z = zlib.decompressobj()
+    try:
+        got = len(z.decompress(b''.join(idat), want + 1))    # (bounded: a small file cannot inflate without end)
+    except zlib.error:
+        got = -1
+    if got != want or not z.eof:
+        raise BadRequest('ไฟล์ PNG เสีย (ข้อมูลภาพข้างในไม่ครบ) บันทึกไฟล์ใหม่แล้วอัปโหลดอีกครั้ง')
+    return w, h, alpha or ctype in (4, 6)
+
+
+def logo_paths(stage):
+    if not NAME_RE.match(stage or ''):
+        raise BadRequest('ชื่อเวทีไม่ถูกต้อง')
+    return LOGOS / f'{stage}.png', LOGOS / f'{stage}.json', LOGOS / f'{stage}.preview.png'
+
+
+def logo_conf(stage):
+    """The stage's saved logo, checked against what was uploaded (sha256). Asked before every start AND before every
+    encoder spawn: a file lost or changed on disk stops the logo channels with this reason, it is never skipped."""
+    png, js, _ = logo_paths(stage)
+    try:
+        cfg, raw = json.loads(js.read_text()), png.read_bytes()
+    except FileNotFoundError:
+        raise ClipError(f'เวที {stage} ยังไม่มีโลโก้: ตั้งโลโก้ของเวทีก่อน หรือเอาติ๊ก "ใส่โลโก้" ออกจากช่องนี้')
+    except (OSError, ValueError) as e:
+        raise ClipError(f'อ่านโลโก้ของเวที {stage} ไม่ได้ ({type(e).__name__}) อัปโหลดโลโก้ใหม่')
+    size = cfg.get('size') if isinstance(cfg, dict) else None
+    if (not isinstance(cfg, dict) or hashlib.sha256(raw).hexdigest() != cfg.get('sha256') or cfg.get('corner') not in LOGO_CORNERS
+            or not isinstance(size, int) or not LOGO_SIZE[0] <= size <= LOGO_SIZE[1]):
+        raise ClipError(f'ไฟล์โลโก้ของเวที {stage} บนดิสก์ไม่ตรงกับที่อัปโหลดไว้ อัปโหลดโลโก้ใหม่')
+    return {**cfg, 'path': str(png)}
+
+
+def logo_filter(cfg):
+    """Where and how large the logo is drawn: the ONE place it is computed, for the encoder and for the preview the
+    page shows. From an enum and an integer only (nothing typed reaches the filter). The logo's width is cfg['size'] %
+    of the picture's ("ref" = the stage's own frame), 2 % of the width from the edges. The overlay keeps its default
+    pixel format: "format=auto" costs almost one more core at 1080p (measured on the VM: 2.7 against 1.9)."""
+    m = 'W*2/100'
+    x, y = {'tl': (m, m), 'tr': (f'W-w-{m}', m), 'bl': (m, f'H-h-{m}'), 'br': (f'W-w-{m}', f'H-h-{m}')}[cfg['corner']]
+    return f'[0:v:0]split[base][ref];[1:v][ref]scale=w=rw*{int(cfg["size"])}/100:h=-1[lg];[base][lg]overlay=x={x}:y={y}[v]'
+
+
+def logo_cmd(stage, cfg, d, via):
+    """The encoder: stage in, logo burnt in, x264 once, audio copied, out as a rolling HLS in d. "-reinit_filter 0"
+    is not decoration: without it a resolution change in the middle of a show rebuilds the filter graph and ffmpeg
+    carries on WITHOUT the logo, exit code 0 (measured on ffmpeg 8.1). With it the encoder ends at the change and is
+    started again on the new size. The logo is one frame held by the overlay (no -loop: that hangs on a bad file)."""
+    return LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2',
+                          '-reinit_filter', '0', *restream_input(stage, via), '-i', cfg['path'],
+                          '-filter_complex', logo_filter(cfg), '-map', '[v]', '-map', '0:a:0?',
+                          '-c:v', 'libx264', '-preset', LOGO_PRESET, '-pix_fmt', 'yuv420p',
+                          '-b:v', f'{LOGO_KBPS}k', '-maxrate', f'{LOGO_KBPS}k', '-bufsize', f'{2 * LOGO_KBPS}k',
+                          '-force_key_frames', f'expr:gte(t,n_forced*{LOGO_SEG})', '-sc_threshold', '0',
+                          '-c:a', 'copy', '-max_muxing_queue_size', '1024',
+                          '-f', 'hls', '-hls_time', str(LOGO_SEG), '-hls_list_size', str(LOGO_LIST), '-hls_delete_threshold', '2',
+                          '-hls_flags', 'delete_segments+omit_endlist+temp_file+independent_segments',
+                          '-hls_segment_filename', str(d / 'seg_%05d.ts'), str(d / 'index.m3u8')]
+
+
+def logo_input(feed):
+    """What a logo destination's push reads instead of the stage: the encoder's playlist, at real-time pace, starting
+    3 segments back (ffmpeg's default, pinned). Measured: at "-1" the reader runs into the playlist's end before every
+    segment - a freeze of over a second, then a burst, on a row that says "sending"; at -3 it is steady."""
+    return ['-readrate', '1', '-readrate_catchup', '10', '-live_start_index', '-3', '-max_reload', '1000',
+            '-m3u8_hold_counters', '1000', '-i', feed]
+
+
+def logo_users(stage):
+    """The pushes of a stage that carry its logo and are not on their way out. Called with RESTREAM_LOCK held."""
+    return [r for (st, _), r in RESTREAM_RUN.items() if st == stage and r.get('logo') and not r['stop'].is_set()]
+
+
+def logo_admit(stage, who=None):
+    """May a logo push of this stage start? Its logo must be there and intact, and the CPU must have room: one stage
+    encoded at a time unless LOGO_MAX_STAGES says more. Pushes without the tick are never asked. RESTREAM_LOCK held."""
+    logo_conf(stage)
+    busy = {st for (st, _), r in RESTREAM_RUN.items() if r.get('logo') and not r['stop'].is_set()} | set(LOGO_RUN)
+    if stage not in busy and len(busy) >= LOGO_MAX_STAGES:
+        raise ClipError(f'ใส่โลโก้ได้ทีละ {LOGO_MAX_STAGES} เวที (ต้องเข้ารหัสภาพใหม่ เครื่องมีกำลังจำกัด) ตอนนี้เวที '
+                        f'{", ".join(sorted(busy))} ใช้อยู่' + (f' จึงยังไม่เริ่ม "{who}"' if who else '')
+                        + ' · ช่องที่ไม่ติ๊กใส่โลโก้เริ่มได้ตามปกติ')
+
+
+def logo_feed(stage):
+    """The playlist of the stage's logo encoder once a push can read it, None until then. Starts the encoder when
+    none runs: it lives exactly as long as a logo push of the stage does."""
+    with RESTREAM_LOCK:
+        enc = LOGO_RUN.get(stage)
+        if not enc:
+            enc = LOGO_RUN[stage] = {'stage': stage, 'proc': None, 'dir': None, 'feed': None, 'status': 'starting', 'text': None,
+                                     'via': 'srt', 'since': time.time(), 'spawned': time.time(), 'out_s': 0.0, 'advance_at': None,
+                                     'lag': None, 'killed': None, 'speed': None, 'dec_err': 0}
+            try:
+                threading.Thread(target=run_logo, args=(stage,), daemon=True, name=f'logo-{stage}').start()
+            except BaseException:
+                LOGO_RUN.pop(stage, None)
+                raise
+        return enc['feed']
+
+
+def logo_kill(stage, why):
+    with RESTREAM_LOCK:
+        enc = LOGO_RUN.get(stage)
+    proc = enc and enc.get('proc')
+    if proc and proc.poll() is None and not enc['killed']:
+        enc['killed'] = why
+        proc.kill()
+
+
+def logo_drop(stage):
+    """The feed has ended: every push reading it is cut now (killed 'logo': not its doing, run_push says so) instead of
+    sitting on a dead playlist until its own stall check blames the destination."""
+    with RESTREAM_LOCK:
+        runs = [r for (st, _), r in RESTREAM_RUN.items() if st == stage and r.get('logo')]
+    for r in runs:
+        proc = r.get('proc')
+        if proc and proc.poll() is None and not r['killed'] and not r['stop'].is_set():
+            r['killed'] = 'logo'
+            proc.kill()
+
+
+def logo_segments(d):
+    try:
+        return (d / 'index.m3u8').read_text().count('#EXTINF')
+    except OSError:
+        return 0
+
+
+def run_logo(stage):
+    """The stage's one logo encoder, for as long as a logo push of the stage lives. Whatever goes wrong ends loudly on
+    those pushes - retrying with the reason in the yellow bar, or stopped for good - and never as a push that goes out
+    without the logo: they have no other input."""
+    enc = LOGO_RUN[stage]
+    fails, fail_since, ever, fatal, warned, unread = 0, None, False, None, False, 0
+    read_ends = deque(maxlen=RESTREAM_READ_ENDS)
+    try:
+        while True:
+            with RESTREAM_LOCK:
+                if not logo_users(stage):
+                    LOGO_RUN.pop(stage, None)    # decided and removed under one lock: a push starting now starts a new one
+                    return
+            if stage_flow(stage)['flowing'] is not True:
+                enc.update(status='waiting', text='รอสัญญาณเวที', feed=None)   # (the pushes wait for the stage themselves)
+                time.sleep(0.5)
+                continue
+            try:
+                cfg = logo_conf(stage)           # the file's sha256 again, before EVERY spawn
+                LOGO_TMP.mkdir(parents=True, exist_ok=True)
+                need = LOGO_KBPS * 125 * LOGO_SEG * (LOGO_LIST + 6)
+                if shutil.disk_usage(LOGO_TMP).free < need:
+                    raise ClipError(f'ที่พักภาพใส่โลโก้ ({LOGO_TMP}) เหลือไม่พอ (ต้องการ {need >> 20} MB)')
+                d = LOGO_TMP / f'{stage}-{uuid.uuid4().hex[:8]}'
+                d.mkdir()
+            except (ClipError, BadRequest, OSError) as e:
+                fatal = str(e)
+                return
+            enc.update(dir=d, feed=None, spawned=time.time(), out_s=0.0, advance_at=None, lag=None, killed=None, speed=None,
+                       dec_err=0, status='starting', text=enc['text'] if enc['status'] == 'retrying' else None)
+            tail, rc, fed_at = deque(maxlen=8), None, None
+            proc = subprocess.Popen(logo_cmd(stage, cfg, d, enc['via']), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, errors='replace')
+            enc['proc'] = proc
+            try:
+                for line in proc.stderr:
+                    line = line.strip()
+                    if PROGRESS_RE.match(line):
+                        k, _, v = line.partition('=')
+                        now = time.time()
+                        if k == 'out_time_us' and v.strip().isdigit() and int(v) / 1e6 > enc['out_s']:
+                            enc.update(out_s=int(v) / 1e6, advance_at=now)
+                        elif k == 'speed' and re.match(r'\s*[0-9.]+x$', v):
+                            enc['speed'] = float(v.strip()[:-1])
+                        elif k == 'progress':
+                            if not enc['feed'] and logo_segments(d) >= LOGO_MIN_SEGS:
+                                fed_at = now
+                                enc.update(feed=str(d / 'index.m3u8'), status='streaming', text=None, since=now)
+                            if warned and fed_at and now - fed_at > LOGO_CALM:
+                                warned = False
+                                set_warning(f'logo:{stage}', None)
+                        continue
+                    line = redact(line, MEDIAMTX_API_PASS)
+                    if '[png @' in line or 'dec:png' in line:
+                        # the logo's own decoder complains: frames may be leaving WITHOUT it. Not one more.
+                        if not enc['killed']:
+                            enc['killed'] = 'logo'
+                            proc.kill()
+                    elif fed_at and re.search(r'error while decoding|concealing \d+', line):
+                        # after the start, a broken picture coming IN: the read of the stage is falling behind
+                        enc['dec_err'] += 1
+                        if enc['dec_err'] in (5, 50, 500):
+                            warned = True
+                            set_warning(f'logo:{stage}', f'ตัวใส่โลโก้ของเวที {stage} อ่านภาพจากเวทีได้ไม่ครบ ({enc["dec_err"]} ครั้ง) '
+                                                         'ภาพที่ช่องใส่โลโก้อาจแตก: เครื่องอาจเข้ารหัสไม่ทัน เอาติ๊กใส่โลโก้ออกแล้วเริ่มส่งใหม่ถ้าไม่หาย')
+                        continue
+                    if line:
+                        log.info('logo %s: %s', stage, line[-300:])
+                        if not REPEATED_RE.match(line):
+                            tail.append(tidy(line)[-200:])
+                rc = proc.wait()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                enc.update(proc=None, feed=None)
+                logo_drop(stage)                 # nobody keeps reading a feed that has ended
+                shutil.rmtree(d, ignore_errors=True)
+                with LOCK:
+                    LOGO_LIVE.pop(stage, None)
+            killed = enc['killed']
+            if fed_at and time.time() - fed_at >= REPLAY_STEADY:
+                fails, fail_since, ever = 0, None, True     # a good spell: whatever follows is a new episode
+            if killed == 'idle':
+                continue                         # (its last push left: the top of the loop ends the thread)
+            sample_stages()
+            if stage_flow(stage)['flowing'] is not True:
+                continue                         # the stage went away: nobody's failure (the pushes wait for it too)
+            fails += 1
+            fail_since = fail_since or time.time()
+            # a feed this side calls fine and the pushes cannot read: twice running is not a blip (and a "good spell"
+            # of such a feed must not reset the count, or it would restart for ever)
+            unread = unread + 1 if killed == 'unread' else 0
+            cant_open = any('Error opening input' in t for t in tail)
+            err = ({'connect': f'ภาพใส่โลโก้ไม่ออกภายใน {LOGO_CONNECT:g} วินาที',
+                    'stall': f'ตัวใส่โลโก้ค้าง ไม่มีภาพออก {RESTREAM_STALL:g} วินาที',
+                    'behind': f'เข้ารหัสไม่ทันเวลาจริง (CPU ไม่พอ ความเร็ว {enc["speed"] or "?"}x): ตัดแล้วเริ่มใหม่',
+                    'logo': 'ffmpeg อ่านไฟล์โลโก้ไม่ได้ (ไฟล์เสีย) อัปโหลดโลโก้ใหม่',
+                    'unread': 'ช่องที่ใส่โลโก้อ่านภาพจากตัวใส่โลโก้ไม่ได้'}.get(killed)
+                   or ' / '.join(list(tail)[:4]) or f'ffmpeg จบด้วยรหัส {rc}')
+            if not killed and rc == 0 and not cant_open:
+                # the READ of the stage ended while the stage is fine: the same rule as a push (see run_push)
+                read_ends.append(time.time())
+                if (enc['via'] == 'srt' and not RESTREAM_SOURCE and len(read_ends) == RESTREAM_READ_ENDS
+                        and read_ends[-1] - read_ends[0] < 60):
+                    enc['via'] = 'rtsp'
+                    rs_event(stage, 'โลโก้', RTSP_NOTE)
+            if killed == 'logo' or unread >= 2 or (not ever and fails >= 2) or time.time() - fail_since > RESTREAM_GIVEUP:
+                fatal = err
+                return
+            text = f'ตัวใส่โลโก้ของเวที {stage} หยุด: {err} (ครั้งที่ {fails} กำลังเริ่มใหม่ ช่องที่ใส่โลโก้ขาดช่วงสั้น ๆ)'
+            enc.update(status='retrying', text=text)
+            warned = True
+            set_warning(f'logo:{stage}', text)
+            rs_event(stage, 'โลโก้', text)
+            end = time.time() + RESTREAM_BACKOFF[min(fails, len(RESTREAM_BACKOFF)) - 1]
+            while time.time() < end:
+                with RESTREAM_LOCK:
+                    if not logo_users(stage):
+                        break
+                time.sleep(0.05)
+    except Exception as e:  # noqa: BLE001 - said on every logo destination, never left "connecting"
+        log.exception('logo %s crashed', stage)
+        fatal = f'ตัวใส่โลโก้ขัดข้อง ({type(e).__name__}: {redact(str(e), MEDIAMTX_API_PASS)})'
+    finally:
+        with RESTREAM_LOCK:
+            if LOGO_RUN.get(stage) is enc:
+                LOGO_RUN.pop(stage, None)
+            ids = [r['id'] for r in logo_users(stage)] if fatal else []
+        set_warning(f'logo:{stage}', None)
+        if fatal:
+            reason = (f'ใส่โลโก้ไม่ได้: {fatal} · ไม่ส่งออกแบบไม่มีโลโก้แทน '
+                      '(แก้แล้วกดเริ่มใหม่ หรือเอาติ๊ก "ใส่โลโก้" ออกจากช่องนี้)')
+            rs_event(stage, 'โลโก้', reason)
+            stop_restream(stage, ids, reason, 'system')
+
+
+def save_logo(stage, body):
+    """A stage's logo: a PNG (transparent background welcome), a corner, and a size in % of the picture's width. The
+    file is checked here in Python AND drawn once by the real ffmpeg with the real filter - that drawing is the
+    preview the page shows, so what cannot be drawn is refused now, not on air. No "data" keeps the image (corner
+    and size only); remove takes the logo away. Fixed while a logo channel of the stage is sending."""
+    png, js, prev = logo_paths(stage)
+
+    def in_use():
+        if stage in LOGO_RUN or any(st == stage and r.get('logo') for (st, _), r in RESTREAM_RUN.items()):
+            raise ClipError('มีช่องของเวทีนี้กำลังส่งแบบใส่โลโก้อยู่ (โลโก้ถูกล็อกตอนเริ่มส่ง) หยุดช่องที่ใส่โลโก้ก่อนแล้วค่อยแก้')
+    with RESTREAM_LOCK:
+        in_use()
+        ticked = [d.get('name') for d in load_dests(stage) if d.get('logo')]
+        if body.get('remove'):
+            for f in (js, png, prev):     # (the json first: without it there is no logo, whatever else is left)
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    pass
+            rs_event(stage, 'โลโก้', 'ลบโลโก้ของเวที')
+            return {**logo_view(stage), 'note': (f'ช่องที่ติ๊กใส่โลโก้ไว้ ({", ".join(map(str, ticked))}) จะเริ่มส่งไม่ได้'
+                                                 'จนกว่าจะตั้งโลโก้ใหม่หรือเอาติ๊กออก') if ticked else None}
+    corner, size = body.get('corner'), body.get('size')
+    if corner not in LOGO_CORNERS:
+        raise BadRequest('เลือกมุมของโลโก้: บนซ้าย บนขวา ล่างซ้าย หรือล่างขวา')
+    if not isinstance(size, int) or isinstance(size, bool) or not LOGO_SIZE[0] <= size <= LOGO_SIZE[1]:
+        raise BadRequest(f'ขนาดโลโก้ต้องอยู่ระหว่าง {LOGO_SIZE[0]} ถึง {LOGO_SIZE[1]} % ของความกว้างภาพ')
+    data = body.get('data') or ''
+    if data:
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError):
+            raise BadRequest('ไฟล์โลโก้เสีย อ่านไม่ได้')
+        if len(raw) > LOGO_MAX_BYTES:
+            raise BadRequest(f'ไฟล์โลโก้ใหญ่เกิน {LOGO_MAX_BYTES >> 20} MB')
+    else:
+        try:
+            raw = png.read_bytes()
+        except FileNotFoundError:
+            raise BadRequest('เลือกไฟล์โลโก้ (PNG) ก่อน')
+    w, h, alpha = png_check(raw)
+    cfg = {'corner': corner, 'size': size, 'sha256': hashlib.sha256(raw).hexdigest(), 'at': time.time(), 'alpha': alpha, 'w': w, 'h': h}
+    LOGOS.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:8]
+    tmp_png, tmp_prev, tmp_js = LOGOS / f'.{stage}.{tag}.png', LOGOS / f'.{stage}.{tag}.preview.png', LOGOS / f'.{stage}.{tag}.json'
+    try:
+        tmp_png.write_bytes(raw)
+        try:
+            r = subprocess.run(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
+                                              '-i', 'color=c=0x3a3f47:s=1920x1080', '-i', str(tmp_png),
+                                              '-filter_complex', logo_filter(cfg), '-map', '[v]', '-frames:v', '1',
+                                              '-update', '1', '-s', '960x540', str(tmp_prev)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=60)
+            why = r.stderr.strip().splitlines()[-2:] if r.returncode else None
+        except subprocess.TimeoutExpired:
+            why = ['ffmpeg ไม่ตอบใน 60 วินาที']
+        if why is not None or not tmp_prev.exists() or not tmp_prev.stat().st_size:
+            raise BadRequest('ffmpeg วาดโลโก้นี้ไม่ได้ จึงไม่บันทึก: ' + ' / '.join(tidy(x)[-160:] for x in (why or ['ไม่ได้ภาพตัวอย่าง'])))
+        tmp_js.write_text(json.dumps(cfg))
+        with RESTREAM_LOCK:
+            in_use()     # (a logo push may have started while ffmpeg drew)
+            os.replace(tmp_png, png)
+            os.replace(tmp_prev, prev)
+            os.replace(tmp_js, js)
+            rs_event(stage, 'โลโก้', f'บันทึกโลโก้ของเวที ({w}x{h}, มุม{LOGO_CORNERS[corner]}, กว้าง {size}% ของภาพ)')
+    finally:
+        for f in (tmp_png, tmp_prev, tmp_js):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+    return {**logo_view(stage), 'note': None if alpha else 'ไฟล์นี้ไม่มีพื้นโปร่งใส: โลโก้จะออกเป็นสี่เหลี่ยมทึบ',
+            'ticked': ticked}
+
+
+def logo_view(stage):
+    """What the page shows of a stage's logo and of its encoder. A logo that cannot be read is said, not "no logo"."""
+    v = {'has': False, 'error': None, 'enc': None}
+    try:
+        cfg = json.loads(logo_paths(stage)[1].read_text())
+        v.update(has=True, corner=cfg.get('corner'), size=cfg.get('size'), at=cfg.get('at'), alpha=bool(cfg.get('alpha')),
+                 w=cfg.get('w'), h=cfg.get('h'), sig=str(cfg.get('sha256'))[:12])
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError) as e:
+        v['error'] = f'อ่านโลโก้ของเวทีไม่ได้ ({type(e).__name__}) อัปโหลดใหม่'
+    enc = LOGO_RUN.get(stage)
+    if enc:
+        v['enc'] = {'status': enc['status'], 'text': enc['text'], 'speed': enc['speed'], 'since': enc['since'],
+                    'via': enc['via'], 'preset': LOGO_PRESET, 'kbps': LOGO_KBPS}
+    return v
+
+
+def logo_live(stage):
+    """One frame of what the logo encoder is sending right now (its newest finished segment), for the page: the
+    picture the logo channels carry, not a mock-up. -> JPEG bytes"""
+    with RESTREAM_LOCK:
+        enc = LOGO_RUN.get(stage)
+        d = enc['dir'] if enc and enc['feed'] else None
+    if not d:
+        raise ClipError('ตัวใส่โลโก้ของเวทีนี้ไม่ได้ทำงานอยู่ (ดูภาพที่ออกจริงได้เมื่อมีช่องที่ใส่โลโก้กำลังส่ง)')
+    with LOCK:
+        at, raw = LOGO_LIVE.get(stage, (0, b''))
+    if raw and time.time() - at < 3:
+        return raw
+    segs = sorted(d.glob('seg_*.ts'))
+    try:
+        r = subprocess.run(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', str(segs[-2]), '-frames:v', '1',
+                                          '-pix_fmt', 'yuvj420p', '-q:v', '4', '-s', '960x540', '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1'],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    except (IndexError, subprocess.TimeoutExpired):
+        raise ClipError('ยังดึงภาพจากตัวใส่โลโก้ไม่ได้ ลองใหม่อีกครั้ง')
+    if r.returncode or not r.stdout:
+        raise ClipError('ยังดึงภาพจากตัวใส่โลโก้ไม่ได้ ลองใหม่อีกครั้ง')
+    with LOCK:
+        LOGO_LIVE[stage] = (time.time(), r.stdout)
+    return r.stdout
+
+
 def restream_watch_once(now=None):
     """Every RESTREAM_TICK while anything is armed: refresh which stages deliver, and kill an
     ffmpeg from which nothing leaves (a stuck process must end loudly, not look like "sending")."""
     with RESTREAM_LOCK:
         runs = list(RESTREAM_RUN.values())
-    if not runs:
+        encs = list(LOGO_RUN.values())
+    if not runs and not encs:
         return
     sample_stages()
     now = now or time.time()
+    for enc in encs:
+        proc = enc.get('proc')
+        if not proc or proc.poll() is not None or enc['killed']:
+            continue
+        with RESTREAM_LOCK:
+            idle = not logo_users(enc['stage'])
+        if idle:
+            enc['killed'] = 'idle'      # its last logo push is gone: the encoder (and its CPU) goes too
+            proc.terminate()
+        elif not enc['feed']:
+            if now - enc['spawned'] > LOGO_CONNECT:
+                enc['killed'] = 'connect'
+                proc.kill()
+        elif now - (enc['advance_at'] or enc['spawned']) > RESTREAM_STALL:
+            enc['killed'] = 'stall'
+            proc.kill()
+        else:
+            # does it keep up with real time? An encoder short of CPU reads the stage late, and every logo channel
+            # gets a broken picture while all looks fine here: media seconds made are compared with the clock
+            ref = enc['lag']
+            if ref is None:
+                enc['lag'] = (now, enc['out_s'])
+            elif now - ref[0] >= RESTREAM_LAG_WINDOW:
+                if (now - ref[0]) - (enc['out_s'] - ref[1]) > RESTREAM_LAG_MAX and stage_flow(enc['stage'])['flowing']:
+                    enc['killed'] = 'behind'
+                    proc.kill()
+                else:
+                    enc['lag'] = (now, enc['out_s'])
     for run in runs:
         proc = run.get('proc')
         if not proc or proc.poll() is not None or run['killed'] or run['status'] == 'stopping':
             continue
+        if run.get('logo'):
+            enc = LOGO_RUN.get(run['stage'])
+            if not enc or not enc['feed'] or enc['killed']:
+                run['lag'] = None       # its feed is the one in trouble: judged there, not as this destination's fault
+                continue
         if run['status'] != 'streaming':
             # whatever the byte counter did (the FLV header alone moves it): no picture left in time
             if run['spawned'] and now - run['spawned'] > RESTREAM_CONNECT:
@@ -2001,6 +2515,12 @@ def resume_restreams():
                                 else rtmp_dest(d.get('server'), d.get('key'), resolve=False))
                     except BadRequest as e:
                         text = f'ส่งต่อหลังแอปเริ่มใหม่ไม่ได้: {e}'
+                    if not text and d.get('logo'):
+                        try:
+                            with RESTREAM_LOCK:
+                                logo_admit(stage, d.get('name'))
+                        except (ClipError, BadRequest) as e:
+                            text = f'ส่งต่อหลังแอปเริ่มใหม่ไม่ได้: {e}'
                 if text:
                     set_dest(stage, did, armed=False, last={'status': 'stopped', 'text': text, 'at': time.time(),
                                                             'air': 0, 'by': 'system'})
@@ -2322,6 +2842,9 @@ def show_start(stage, sid, known=None, by='user'):
                             f'(ส่งพร้อมกันได้ไม่เกิน {RESTREAM_MAX} ช่องรวมทุกเวทีและ Replay)')
         if any((stage, i) in YT_ENDING or (stage, i) in FB_ENDING for i in ids):
             raise ClipError('บางช่องของชุดนี้กำลังจบไลฟ์ครั้งก่อนที่ค้างอยู่ รอสักครู่')
+        ticked = [dests[i].get('name') for i in ids if dests[i].get('logo')]
+        if ticked:
+            logo_admit(stage, ', '.join(map(str, ticked)))     # refused whole, before anything is made on YouTube / Facebook
         SHOW_STARTING.add(sid)
     events = x.get('events') or {}
     metas = {i: {**show_meta(x, i), 'hold': True, 'set': sid,
@@ -4395,6 +4918,8 @@ def save_fbapi_dest(stage, did, name, body):
                    'channel': page[0], 'channel_title': page[1]}
             dests.append(rec)
         rec.update(name=name, privacy=privacy, title=title)
+        if 'logo' in body:
+            rec['logo'] = bool(body['logo'])
         save_dests(stage, dests)
         rs_event(stage, name, f'บันทึกปลายทางแบบสร้างไลฟ์บน Facebook เอง ({privacy})')
         return dest_view(stage, rec)
@@ -5798,6 +6323,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(404, 'no thumbnail')
                 return self.send(200, raw, 'image/png' if raw[:4] == b'\x89PNG' else 'image/jpeg',
                                  {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+            if len(parts) == 3 and parts[0] == 'logo' and NAME_RE.match(parts[1]) and parts[2] in ('preview.png', 'live.jpg'):
+                try:
+                    raw = logo_live(parts[1]) if parts[2] == 'live.jpg' else logo_paths(parts[1])[2].read_bytes()
+                except FileNotFoundError:
+                    return self.send(404, 'no logo')
+                except ClipError as e:
+                    return self.json({'error': str(e)}, 409)
+                return self.send(200, raw, 'image/jpeg' if parts[2] == 'live.jpg' else 'image/png',
+                                 {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
             if len(parts) == 5 and parts[0] == 'fbpreview' and CLIP_ID_RE.match(parts[2]):
                 try:
                     code, ctype, body = fb_preview(parts[1], parts[2], parts[3], parts[4], urlparse(self.path).query)
@@ -5866,7 +6400,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get('Content-Length') or 0)
             # a live set's thumbnail is an image (base64 in JSON, at most SHOW_THUMB_MAX); every other request is small
-            if n > (SHOW_THUMB_MAX * 4 // 3 + 4096 if urlparse(self.path).path.endswith('/thumb') else 10_000):
+            if n > (SHOW_THUMB_MAX * 4 // 3 + 4096 if urlparse(self.path).path.endswith('/thumb')
+                     else LOGO_MAX_BYTES * 4 // 3 + 4096 if urlparse(self.path).path.endswith('/logo') else 10_000):
                 raise BadRequest('request too large')
             body = json.loads(self.rfile.read(n) or b'{}')
             if not isinstance(body, dict):
@@ -5926,6 +6461,8 @@ class Handler(BaseHTTPRequestHandler):
             return {'ok': True}
         if rest == ['pin']:
             return {'ok': True}   # the page checks a typed PIN before keeping it
+        if rest == ['logo']:
+            return save_logo(stage, body)
         if rest == ['show']:
             return save_show(stage, body)
         if len(rest) == 3 and rest[0] == 'show' and CLIP_ID_RE.match(rest[1]):
@@ -5994,6 +6531,7 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
     recover_interrupted()
     recover_replays()
+    shutil.rmtree(LOGO_TMP, ignore_errors=True)     # (logo feeds of the run before: every encoder starts its own)
     resume_restreams()
     resume_relays()      # after the pushes: a relay never arms outputs again on a restart
     threading.Thread(target=janitor_loop, daemon=True).start()

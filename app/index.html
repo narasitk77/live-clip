@@ -218,6 +218,26 @@
           <button id="rsStopAll">หยุดทุกช่อง</button>
         </div>
         <div id="rsNotes" class="err"></div>
+        <details id="lgBox" class="card" style="background:var(--bg)">
+          <summary><b>โลโก้ของเวที</b> <span id="lgState" class="dim"></span></summary>
+          <div class="row" style="align-items:flex-start;margin-top:6px">
+            <div style="max-width:340px">
+              <img id="lgPrev" alt="" hidden style="width:320px;max-width:100%;border-radius:4px;display:block">
+              <div id="lgPrevNote" class="dim"></div>
+            </div>
+            <div style="flex:1;min-width:240px">
+              <div class="row"><span>ไฟล์ PNG</span> <input type="file" id="lgFile" accept="image/png"></div>
+              <div class="row"><span>มุม</span>
+                <select id="lgCorner"><option value="tr">บนขวา</option><option value="tl">บนซ้าย</option><option value="br">ล่างขวา</option><option value="bl">ล่างซ้าย</option></select>
+                <span>กว้าง</span> <input type="number" id="lgSize" min="4" max="30" value="12" style="width:64px"> <span>% ของภาพ</span></div>
+              <div class="row"><button class="primary" id="lgSave">บันทึกโลโก้</button> <button id="lgRemove">ลบโลโก้</button>
+                <button id="lgLive" hidden>ดูภาพที่ออกจริง</button> <span id="lgMsg" class="err"></span></div>
+              <p class="dim" style="margin:4px 0 0">โลโก้เดียวต่อเวที (PNG พื้นโปร่งใส ไม่เกิน 1 MB) แล้วติ๊ก "ใส่โลโก้ของเวที" ในปลายทางที่ต้องการ ช่องที่ไม่ติ๊กส่งภาพเดิมตามปกติ ·
+                บัฟเฟอร์และคลิปที่ตัดไม่มีโลโก้ · ช่องที่ใส่โลโก้ถูกเข้ารหัสภาพใหม่ จึงช้ากว่าช่องปกติราว 7-8 วินาที ·
+                แก้โลโก้ไม่ได้ระหว่างที่มีช่องใส่โลโก้กำลังส่ง · ใส่โลโก้ได้ทีละ <span id="lgMax">1</span> เวที</p>
+            </div>
+          </div>
+        </details>
         <div id="shBox" class="card" style="background:var(--bg)">
           <div class="row"><b>ชุดไลฟ์</b> <span class="dim">กดทีเดียวส่งออกหลายช่อง ชื่อไลฟ์กับแคปชั่นเดียวกัน ตั้งเวลาเริ่ม-จบได้ · ช่องไหนจบ ช่องที่เหลือในชุดหยุดตามทันที</span></div>
           <div id="shList"></div>
@@ -272,6 +292,7 @@
             <span>การมองเห็น</span> <select id="rsPrivacy"></select>
             <input class="name" id="rsTitle" placeholder="ชื่อไลฟ์ (เว้นว่าง = ใช้ชื่อไลฟ์ที่ดึงมา หรือชื่อเวที + เวลา)" maxlength="100">
           </div>
+          <div class="row"><label><input type="checkbox" id="rsLogo"> ใส่โลโก้ของเวที</label> <span class="dim" id="rsLogoNote"></span></div>
           <div class="row"><button class="primary" id="rsSave">บันทึก</button> <button id="rsCancel">ยกเลิก</button>
             <span id="rsFormMsg" class="err"></span></div>
           <p class="dim" id="rsPresetNote" style="margin:4px 0 0"></p>
@@ -785,7 +806,8 @@ function renderRestream() {
     const info = [d.status === 'streaming' && d.kbps ? (d.kbps / 1000).toFixed(1) + ' Mbps' : '',
       d.air ? 'ส่งออกไปแล้วรวม ' + dur(d.air) : '', d.retries ? `หลุด ${d.retries} ครั้ง` : '',
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
-    return `<tr><td>${esc(d.name)}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
+    const lgNo = d.logo && !(st.logo && st.logo.has);
+    return `<tr><td>${esc(d.name)}${d.logo ? ` <span class="chip ${lgNo ? 'st-failed' : ''}" title="ช่องนี้ตั้งให้ใส่โลโก้ของเวที">${lgNo ? 'โลโก้: เวทียังไม่มี' : 'โลโก้'}</span>` : ''}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
       <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${
         d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished' || d.held)
         ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
@@ -794,6 +816,7 @@ function renderRestream() {
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
         ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
           ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
+        ${run && d.logo_on ? '<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที)</div>' : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
         ${shOf(st, d.id) ? `<div class="dim">อยู่ในชุด "${esc(shOf(st, d.id).name)}" ที่กำลังส่ง: หยุดช่องนี้ = หยุดทั้งชุด</div>` : ''}
         ${d.text ? `<div class="${cls === 'st-failed' || d.status === 'retrying' ? 'err' : 'dim'}">${esc(d.text)}</div>` : ''}</td>
@@ -804,8 +827,66 @@ function renderRestream() {
     : '<tr><td colspan="4" class="dim">เวทีนี้ยังไม่มีปลายทาง กด "+ เพิ่มปลายทาง"</td></tr>');
   $('rsRows').querySelectorAll('[data-rs]').forEach((b) => b.onclick = () => rsAction(b.dataset.rs, b.dataset.id));
   renderShows(stage, st, live);
+  renderLogo(stage, st);
   $('rsLog').textContent = st.log.slice().reverse().map((e) => `${rsDay(e.at * 1000)}  ${e.dest}: ${e.text}`).join('\n') || 'ยังไม่มีเหตุการณ์';
 }
+// ---- the stage's logo: one per stage, ticked per destination. The preview is the server's own ffmpeg render. ----
+let lgFor = null, lgLive = false;   // which stage + saved logo the controls were last filled from; showing the feed's frame?
+const LG_CORNER = { tl: 'บนซ้าย', tr: 'บนขวา', bl: 'ล่างซ้าย', br: 'ล่างขวา' };
+function renderLogo(stage, st) {
+  const lg = st.logo || { has: false }, enc = lg.enc, rs = state.restream;
+  const using = st.dests.filter((d) => d.logo_on).length, ticked = st.dests.filter((d) => d.logo).length;
+  $('lgBox').hidden = !stage;
+  $('lgMax').textContent = rs.logo_max || 1;
+  $('lgState').textContent = lg.error ? lg.error
+    : [lg.has ? `มุม${LG_CORNER[lg.corner] || ''} กว้าง ${lg.size}% · ไฟล์ ${lg.w}x${lg.h}${lg.alpha ? '' : ' (ไม่มีพื้นโปร่งใส)'}` : 'ยังไม่ได้ตั้ง',
+      ticked ? `ติ๊กใส่โลโก้ ${ticked} ช่อง` : 'ยังไม่มีช่องที่ติ๊กใส่โลโก้',
+      enc ? 'ตัวใส่โลโก้: ' + ({ streaming: `ทำงานอยู่ ${using} ช่อง${enc.speed ? ` · ความเร็ว ${enc.speed}x` : ''}`, starting: 'กำลังเริ่ม', waiting: 'รอสัญญาณเวที', retrying: 'กำลังเริ่มใหม่' }[enc.status] || enc.status) : ''].filter(Boolean).join(' · ');
+  $('lgState').className = lg.error || (enc && enc.status === 'retrying') ? 'err' : 'dim';
+  const busy = !!enc || using > 0, key = `${stage}|${lg.sig || ''}|${lg.corner || ''}|${lg.size || ''}`;
+  if (lgFor !== key) {      // only when the saved logo changes: never while someone is choosing a corner
+    lgFor = key; lgLive = false;
+    if (lg.has) { $('lgCorner').value = lg.corner; $('lgSize').value = lg.size; }
+    $('lgFile').value = ''; $('lgMsg').textContent = '';
+  }
+  if (lgLive && !(enc && enc.status === 'streaming')) lgLive = false;
+  const want = !lg.has ? '' : lgLive ? $('lgPrev').dataset.live || '' : `${ORIGIN}/logo/${encodeURIComponent(stage)}/preview.png?v=${encodeURIComponent(key)}`;
+  $('lgPrev').hidden = !want;
+  if (want && $('lgPrev').getAttribute('src') !== want) $('lgPrev').setAttribute('src', want);
+  $('lgPrevNote').textContent = !lg.has ? '' : lgLive ? 'ภาพที่กำลังออกจริงจากตัวใส่โลโก้ (ภาพนิ่ง ณ ตอนกดปุ่ม)'
+    : 'ตัวอย่างตำแหน่งและขนาดบนพื้นเทา วาดโดย ffmpeg ของเซิร์ฟเวอร์ด้วยสูตรเดียวกับตอนออกอากาศ (ไม่ใช่ภาพจากเวที)';
+  $('lgSave').disabled = $('lgRemove').disabled = busy || stateStale;
+  $('lgSave').title = $('lgRemove').title = busy ? 'โลโก้ถูกล็อกระหว่างที่มีช่องใส่โลโก้กำลังส่ง' : '';
+  $('lgRemove').hidden = !lg.has;
+  $('lgLive').hidden = !(enc && enc.status === 'streaming');
+  if (enc && enc.text) $('lgMsg').textContent = enc.text;
+}
+const lgRead = (file) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = () => no(new Error('อ่านไฟล์ไม่ได้')); r.readAsDataURL(file); });
+$('lgSave').onclick = async () => {
+  const msg = $('lgMsg'), file = $('lgFile').files[0], size = Number($('lgSize').value);
+  msg.textContent = '';
+  if (file && file.size > 1048576) { msg.textContent = 'ไฟล์โลโก้ใหญ่เกิน 1 MB'; return; }
+  if (!Number.isInteger(size) || size < 4 || size > 30) { msg.textContent = 'ขนาดโลโก้ต้องเป็นจำนวนเต็ม 4 ถึง 30 (% ของความกว้างภาพ)'; return; }
+  $('lgSave').disabled = true;
+  try {
+    const r = await rsApi('logo', { corner: $('lgCorner').value, size, ...(file ? { data: await lgRead(file) } : {}) });
+    lgFor = null;
+    await loadState();
+    msg.textContent = (r && r.note) || '';
+  } catch (e) { msg.textContent = e.message; }
+  finally { $('lgSave').disabled = false; }
+};
+$('lgRemove').onclick = async () => {
+  const stage = rsStage(), ticked = rsDests().filter((d) => d.logo).map((d) => d.name);
+  if (!confirm(`ลบโลโก้ของเวที ${stage.toUpperCase()}?` + (ticked.length ? `\nช่องที่ติ๊กใส่โลโก้ไว้ (${ticked.join(', ')}) จะเริ่มส่งไม่ได้จนกว่าจะตั้งโลโก้ใหม่หรือเอาติ๊กออก` : ''))) return;
+  try { const r = await rsApi('logo', { remove: true }); lgFor = null; await loadState(); $('lgMsg').textContent = (r && r.note) || ''; }
+  catch (e) { $('lgMsg').textContent = e.message; }
+};
+$('lgLive').onclick = () => {
+  $('lgPrev').dataset.live = `${ORIGIN}/logo/${encodeURIComponent(rsStage())}/live.jpg?t=${Date.now()}`;
+  lgLive = true; renderRestream();
+};
+$('lgPrev').onerror = () => { if (lgLive) { lgLive = false; $('lgMsg').textContent = 'ยังดึงภาพที่ออกจริงไม่ได้ ลองกดใหม่อีกครั้ง'; renderRestream(); } };
 // The PIN is kept in this page's memory only, and only after the server accepted it. Not in
 // sessionStorage: that survives "reopen closed tab" and session restore on a shared machine.
 async function rsPin(check) {
@@ -831,12 +912,15 @@ function rsShowResults(res, verb) {
   $('rsMsg').textContent = (res.results || []).filter((r) => !r.ok || r.error)
     .map((r) => `${verb} "${name(r.id)}"${r.ok ? '' : ' ไม่ได้'}: ${r.error}`).join('\n');
 }
+// which of these go out with the stage's logo, in words for a confirm
+const rsLogoLine = (list) => `ใส่โลโก้ของเวที: ${list.filter((d) => d.logo).map((d) => d.name).join(', ')} (เข้ารหัสภาพใหม่ ช้ากว่าช่องที่ไม่ใส่ราว 7-8 วินาที)`;
 function rsConfirmStart(list, extra = []) {
   const stage = rsStage(), src = state.streams.find((x) => x.name === stage) || {};
   const notes = [...new Set(list.map((d) => !RS_API[d.kind] ? rsPlatform(d.server)
     : d.privacy === 'unpublished' ? `"${d.name}": จะสร้างไลฟ์แบบไม่เผยแพร่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} (ไม่ขึ้นบน${RS_API[d.kind].where} ดูได้จากปุ่มพรีวิวในแถว)`
     : `"${d.name}": จะสร้างไลฟ์ใหม่บน${RS_API[d.kind].where} ${d.channel || 'ที่เชื่อมไว้'} แบบ ${(d.privacy || RS_API[d.kind].first).toUpperCase()} และขึ้นอากาศทันทีที่ภาพเข้า`).filter(Boolean))];
   const stale = list.filter((d) => d.key_expires && d.key_expires < state.now).map((d) => `ระวัง: key ของ "${d.name}" ระบุหมดอายุไปแล้ว`);
+  if (list.some((d) => d.logo)) notes.push(rsLogoLine(list));
   return confirm([`ส่งเวที ${stage.toUpperCase()}${src.kbps ? ` (รับอยู่ ${(src.kbps / 1000).toFixed(1)} Mbps)` : ''} ออกไปยัง:`,
     ...list.map((d) => `• ${d.name} (${rsKeyInfo(d)})`), ...stale, '', ...notes, ...(extra.length ? ['', ...extra] : []), '', 'เริ่มส่งจริงเดี๋ยวนี้?'].join('\n'));
 }
@@ -1025,6 +1109,7 @@ async function shAction(what, id) {
         'ทุกช่องรับภาพแบบพรีวิว ยังไม่ออกอากาศจนกว่าจะกด Go Live' + (x.golive === 'auto' ? ' (ชุดนี้ Go Live เองเมื่อทุกช่องพร้อม' + (x.start_at ? ' และถึงเวลาเริ่ม)' : ')') : ''),
         plain.length ? `ยกเว้นปลายทางแบบใส่ Stream key (${plain.map((d) => d.name).join(', ')}): ส่งออกทันที แพลตฟอร์มเป็นคนตัดสินว่าออกอากาศเมื่อไร` : '',
         list.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? `YouTube แบบ PUBLIC (${list.filter((d) => d.kind === 'ytapi' && d.privacy === 'public').map((d) => d.name).join(', ')}): รายการ "กำลังจะมาถึง" อยู่บนช่องให้ทุกคนเห็นตั้งแต่เข้า Backstage (เห็นชื่อไลฟ์ ยังไม่เห็นภาพจนกว่าจะ Go Live)` : '',
+        list.some((d) => d.logo) ? rsLogoLine(list) : '',
         x.title ? `ชื่อไลฟ์: ${x.title}` : '', x.caption ? `แคปชั่น: ${x.caption.length > 200 ? x.caption.slice(0, 200) + '…' : x.caption}` : '',
         x.end_at ? `จบเองเวลา ${rsDay(x.end_at * 1000)}` : '', 'ช่องไหนจบ ช่องที่เหลือหยุดตาม'].filter(Boolean).join('\n'))) return;
       const r = await rsApi(`show/${id}/start`, { kinds: Object.keys(RS_API) });
@@ -1184,6 +1269,10 @@ function rsFillPrivacy(kind, value) {
 function rsOpenForm(d) {
   rsEdit = d ? d.id : '';
   $('rsForm').hidden = false;
+  $('rsLogo').checked = !!(d && d.logo);
+  const lg = ((state.restream.stages[rsStage()] || {}).logo) || {};
+  $('rsLogoNote').textContent = (lg.has ? '' : 'เวทีนี้ยังไม่ได้ตั้งโลโก้ (ตั้งที่กล่อง "โลโก้ของเวที" ก่อนเริ่มส่ง) · ')
+    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที';
   const kind = d && RS_API[d.kind] ? d.kind : '';
   for (const [k, a] of Object.entries(RS_API)) {
     $(a.opt).hidden = !(d ? d.kind === k : rsApiState(k).connected);
@@ -1235,8 +1324,8 @@ $('rsSave').onclick = async () => {
   $('rsSave').disabled = true;
   try {
     await rsApi('dest', rsApiMode()
-      ? { id: rsEdit || undefined, kind: rsApiMode(), name: $('rsName').value.trim(), privacy: $('rsPrivacy').value, title: $('rsTitle').value.trim() }
-      : { id: rsEdit || undefined, name: $('rsName').value.trim(), server: $('rsServer').value.trim(), key: $('rsKey').value.trim() });
+      ? { id: rsEdit || undefined, kind: rsApiMode(), name: $('rsName').value.trim(), privacy: $('rsPrivacy').value, title: $('rsTitle').value.trim(), logo: $('rsLogo').checked }
+      : { id: rsEdit || undefined, name: $('rsName').value.trim(), server: $('rsServer').value.trim(), key: $('rsKey').value.trim(), logo: $('rsLogo').checked });
     $('rsKey').value = ''; $('rsForm').hidden = true; rsEdit = null;
     await loadState();
   } catch (e) { msg.textContent = e.message; }
