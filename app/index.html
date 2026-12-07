@@ -222,7 +222,7 @@
           <summary><b>โลโก้ของเวที</b> <span id="lgState" class="dim"></span></summary>
           <div class="row" style="align-items:flex-start;margin-top:6px">
             <div style="max-width:340px">
-              <img id="lgPrev" alt="" hidden style="width:320px;max-width:100%;border-radius:4px;display:block">
+              <img id="lgPrev" alt="" hidden style="width:320px;max-width:100%;border-radius:4px">
               <div id="lgPrevNote" class="dim"></div>
             </div>
             <div style="flex:1;min-width:240px">
@@ -831,7 +831,7 @@ function renderRestream() {
   $('rsLog').textContent = st.log.slice().reverse().map((e) => `${rsDay(e.at * 1000)}  ${e.dest}: ${e.text}`).join('\n') || 'ยังไม่มีเหตุการณ์';
 }
 // ---- the stage's logo: one per stage, ticked per destination. The preview is the server's own ffmpeg render. ----
-let lgFor = null, lgLive = false;   // which stage + saved logo the controls were last filled from; showing the feed's frame?
+let lgFor = null, lgLive = false, lgEnc = '';   // the stage + saved logo the controls were filled from; showing the feed's frame?; the encoder's last word shown
 const LG_CORNER = { tl: 'บนซ้าย', tr: 'บนขวา', bl: 'ล่างซ้าย', br: 'ล่างขวา' };
 function renderLogo(stage, st) {
   const lg = st.logo || { has: false }, enc = lg.enc, rs = state.restream;
@@ -852,14 +852,16 @@ function renderLogo(stage, st) {
   if (lgLive && !(enc && enc.status === 'streaming')) lgLive = false;
   const want = !lg.has ? '' : lgLive ? $('lgPrev').dataset.live || '' : `${ORIGIN}/logo/${encodeURIComponent(stage)}/preview.png?v=${encodeURIComponent(key)}`;
   $('lgPrev').hidden = !want;
-  if (want && $('lgPrev').getAttribute('src') !== want) $('lgPrev').setAttribute('src', want);
+  if (!want) $('lgPrev').removeAttribute('src');      // (never another stage's logo, nor one that was removed)
+  else if ($('lgPrev').getAttribute('src') !== want) $('lgPrev').setAttribute('src', want);
   $('lgPrevNote').textContent = !lg.has ? '' : lgLive ? 'ภาพที่กำลังออกจริงจากตัวใส่โลโก้ (ภาพนิ่ง ณ ตอนกดปุ่ม)'
     : 'ตัวอย่างตำแหน่งและขนาดบนพื้นเทา วาดโดย ffmpeg ของเซิร์ฟเวอร์ด้วยสูตรเดียวกับตอนออกอากาศ (ไม่ใช่ภาพจากเวที)';
   $('lgSave').disabled = $('lgRemove').disabled = busy || stateStale;
   $('lgSave').title = $('lgRemove').title = busy ? 'โลโก้ถูกล็อกระหว่างที่มีช่องใส่โลโก้กำลังส่ง' : '';
   $('lgRemove').hidden = !lg.has;
   $('lgLive').hidden = !(enc && enc.status === 'streaming');
-  if (enc && enc.text) $('lgMsg').textContent = enc.text;
+  if (enc && enc.text) $('lgMsg').textContent = lgEnc = enc.text;
+  else if (lgEnc) { if ($('lgMsg').textContent === lgEnc) $('lgMsg').textContent = ''; lgEnc = ''; }   // recovered: its word goes (a save's message stays)
 }
 const lgRead = (file) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = () => no(new Error('อ่านไฟล์ไม่ได้')); r.readAsDataURL(file); });
 $('lgSave').onclick = async () => {

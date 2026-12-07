@@ -52,6 +52,8 @@ if '-frames:v' in a:
     with open(d + '/renders', 'a') as f:
         f.write(json.dumps(a) + '\n')
     png = a[a.index('-i', a.index('-i') + 1) + 1] if a.count('-i') > 1 else None
+    if png and b'WARNONLY' in open(png, 'rb').read():     # drawn all right, but the PNG decoder had something to say
+        print('[png @ 0x1] 4 undecompressed bytes left in buffer', file=sys.stderr)
     if png and b'NODRAW' in open(png, 'rb').read():
         print('[png @ 0x1] inflate returned error -3', file=sys.stderr)
         print('Error while decoding stream #1:0', file=sys.stderr)
@@ -94,6 +96,11 @@ while True:
         print(f'out_time_us={int(pos * 1e6)}', file=sys.stderr)
     print('speed=%4.2fx' % (0.5 if step == 'slow' else 1.0), file=sys.stderr)
     print('progress=continue', file=sys.stderr, flush=True)
+    if step.startswith('end') and t > float(step[3:]):      # the READ of the stage ends cleanly (MediaMTX dropped the reader)
+        sys.exit(0)
+    if step == 'decerr' and t > 0.2:
+        print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr)
+        print('[mpegts @ 0x6] Non-monotonic DTS in output stream 0:1; previous: 100, current: 90; changing to 101', file=sys.stderr)
     if step.startswith('die') and t > float(step[3:]):
         print('[srt @ 0x9] Connection to the stage lost', file=sys.stderr)
         sys.exit(1)
@@ -145,11 +152,12 @@ def png(w=40, h=20, ctype=6, broken=None, interlace=0, extra=b''):
         raw = raw[:-10]
     def chunk(t, body, bad=False):
         return struct.pack('>I', len(body)) + t + body + struct.pack('>I', zlib.crc32(t + body) ^ (1 if bad else 0))
-    data = zlib.compress(raw)
+    data = zlib.compress(raw) + (b'\x00\x00\x00\x00' if broken == 'ztail' else b'')
     if broken == 'pixels':
         data = data[:10] + bytes(b ^ 0xFF for b in data[10:14]) + data[14:]
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, ctype, 0, 0, interlace))
-            + (chunk(b'tEXt', extra) if extra else b'') + chunk(b'IDAT', data, bad=broken == 'crc') + chunk(b'IEND', b''))
+            + (chunk(b'tEXt', extra) if extra else b'') + (chunk(b'acTL', struct.pack('>II', 2, 0)) if broken == 'apng' else b'')
+            + chunk(b'IDAT', data, bad=broken == 'crc') + chunk(b'IEND', b'') + (b'x' if broken == 'after' else b''))
 
 
 def b64(raw): return base64.b64encode(raw).decode()
@@ -244,6 +252,14 @@ def main():
         'a good header over broken pixels: ffmpeg would send frames WITHOUT the logo before giving up'
     assert 'ข้อมูลภาพข้างใน' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(broken='short'))}))
     assert 'interlaced' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(interlace=1))}))
+    # one still picture and nothing else: ffmpeg reads past where a careless check stops (frames of an APNG, a second
+    # picture after the first) and THAT would air; bytes left after the pixel data make its decoder warn, which on air
+    # cuts the encoder - all refused here
+    assert 'APNG' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(broken='apng'))}))
+    assert 'ต่อท้าย' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(broken='after'))}))
+    assert 'ต่อท้าย' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png() + png())}))
+    assert 'ข้อมูลภาพข้างใน' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(broken='ztail'))}))
+    assert '0 ไบต์' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': ''})), 'an empty file is a file, not "none sent"'
     assert 'พิกเซล' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(w=8, h=8))}))
     keep, app.LOGO_MAX_BYTES = app.LOGO_MAX_BYTES, 50
     assert 'ใหญ่เกิน' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(good)}))
@@ -255,7 +271,20 @@ def main():
     assert 'ชื่อเวที' in refused(lambda: app.save_logo('../x', {'corner': 'tr', 'size': 12, 'data': b64(good)}))
     assert 'ffmpeg วาดโลโก้นี้ไม่ได้' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(extra=b'NODRAW'))})), \
         'passes the Python check, the real render refuses it: not saved'
+    assert 'undecompressed' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(extra=b'WARNONLY'))})), \
+        'drawn, but ffmpeg\'s PNG decoder warned: on air that line cuts the encoder, so the upload obeys the same rule'
     assert not list(app.LOGOS.glob('*')) and stage_view('main')['logo'] == {'has': False, 'error': None, 'enc': None}, list(app.LOGOS.glob('*'))
+    # a stage with nothing but a logo (prepared before its first signal) is listed: a saved logo never reads as "none"
+    app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'data': b64(png())})
+    assert app.restream_state([])['stages']['fresh']['logo']['has']
+    # ... and one whose picture is gone, or is not the one uploaded, is said on the page now (not first at Start)
+    (app.LOGOS / 'fresh.png').write_bytes(png(w=48))
+    assert 'ไม่ตรงกับที่อัปโหลด' in (app.restream_state([])['stages']['fresh']['logo']['error'] or '')
+    (app.LOGOS / 'fresh.png').unlink()
+    assert 'ยังไม่มีโลโก้' in (app.restream_state([])['stages']['fresh']['logo']['error'] or '')
+    assert '0 ไบต์' in refused(lambda: app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'data': ''}))
+    app.save_logo('fresh', {'remove': True})
+    assert not list(app.LOGOS.glob('*'))
     v = app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(good)})
     assert v['has'] and (v['corner'], v['size'], v['w'], v['h'], v['alpha']) == ('tr', 12, 40, 20, True) and v['note'] is None, v
     assert sorted(f.name for f in app.LOGOS.glob('*')) == ['main.json', 'main.png', 'main.preview.png'], list(app.LOGOS.glob('*'))
@@ -496,6 +525,85 @@ def main():
     why = refused(lambda: app.show_start('xstage', sid))
     assert 'ทีละ 1 เวที' in why and not app.RESTREAM_RUN.get(('xstage', xc)) and not calls('k-xclean'), why
     stop_all()
+
+    # ---- a tick saved while Start is looking the host up: the gate reads the tick as saved NOW, not as read before ----
+    plan()
+    start('main', [a])
+    wait('main', a, 'streaming')
+    real_addrs, hooked = app.host_addrs, []
+
+    def addrs(host):
+        if not hooked:
+            hooked.append(1)        # (another editor ticks the box in this very moment)
+            app.save_restream_dest('xstage', {'id': xc, 'name': 'X clean', 'server': YT, 'key': '', 'logo': True})
+        return real_addrs(host)
+    app.host_addrs = addrs
+    try:
+        r = start('xstage', [xc])[0]
+    finally:
+        app.host_addrs = real_addrs
+    assert not r['ok'] and 'ทีละ 1 เวที' in r['error'] and 'xstage' not in app.LOGO_RUN and not calls('k-xclean'), r
+    app.save_restream_dest('xstage', {'id': xc, 'name': 'X clean', 'server': YT, 'key': '', 'logo': False})
+    stop_all()
+
+    # ---- MediaMTX drops the encoder's read from the first seconds (a sender with messy timestamps): the RTSP way
+    # round needs three such ends, so two of them must not be read as "never worked" ----
+    plan(logo={'main': ['end0.15', 'end0.15', 'end0.15', 'ok']})
+    start('main', [a])
+    wait('main', a, 'streaming')
+    ins = [c[c.index('-i') + 1] for c in lcalls('main')]
+    assert [x.split(':')[0] for x in ins] == ['srt', 'srt', 'srt', 'rtsp'], ins
+    assert any('RTSP' in t for t in texts('main')) and stage_view('main')['logo']['enc']['via'] == 'rtsp'
+    stop_all()
+
+    # ---- an encoder that NEVER keeps real time: cut, restarted, counted (the bar says 2, 3 ...) and after the give-up
+    # window the ticked channels are stopped with that reason. Not a restart every minute for the rest of the show ----
+    plan(logo={'main': ['slow']})
+    start('main', [a])
+    v = gone('main', a, timeout=20)
+    assert v['status'] == 'stopped' and 'เข้ารหัสไม่ทันเวลาจริง' in v['text'] and len(lcalls('main')) >= 2, (v, len(lcalls('main')))
+    assert any('ครั้งที่ 2' in t for t in texts('main')), texts('main')[-8:]
+    stop_all()
+
+    # ---- a broken picture coming IN to the encoder (its read of the stage falls behind): the bar stays for as long as
+    # it lasts - a calm timer counted from the start of the feed used to wipe it within half a second - and it is in
+    # the event log; the timestamp chatter of the same sender is not what the failure is blamed on ----
+    keep_calm, app.LOGO_CALM = app.LOGO_CALM, 0.3
+    try:
+        plan(logo={'main': ['decerr']})
+        start('main', [a])
+        wait('main', a, 'streaming')
+        until(lambda: 'อ่านภาพจากเวทีได้ไม่ครบ' in (app.WARNINGS.get('logo:main') or ''), 'the broken-picture bar')
+        seen = []
+        for _ in range(20):
+            seen.append('อ่านภาพจากเวทีได้ไม่ครบ' in (app.WARNINGS.get('logo:main') or ''))
+            time.sleep(0.05)
+        assert all(seen), f'the bar was wiped while the errors went on: {seen}'
+        assert any('อ่านภาพจากเวทีได้ไม่ครบ' in t for t in texts('main'))
+    finally:
+        app.LOGO_CALM = keep_calm
+    stop_all()
+
+    # ---- after the stage was away, the encoder starts clean (as a push does): one failure on the way back is one ----
+    keep_steady, keep_rec, app.REPLAY_STEADY, app.RECONNECT_MIN = app.REPLAY_STEADY, app.RECONNECT_MIN, 30, 0.2
+    try:
+        plan(logo={'main': ['die0.5', 'ok', 'die0.5', 'ok']})
+        start('main', [a])
+        until(lambda: len(lcalls('main')) == 2 and view('main', a)['status'] == 'streaming', 'the second encoder, the channel on it')
+        stage_off('main')
+        wait('main', a, 'waiting')
+        time.sleep(app.RESTREAM_GIVEUP + 0.3)       # longer than the give-up window: what came before must not count
+        stage_on('main')
+        until(lambda: len(lcalls('main')) == 4 and view('main', a)['status'] == 'streaming', 'one failure after the return, then on air', timeout=15)
+    finally:
+        app.REPLAY_STEADY, app.RECONNECT_MIN = keep_steady, keep_rec
+    stop_all()
+
+    # ---- a frame-accurate cut (x264 too) steps aside only while a logo encoder is on air ----
+    assert app.cut_nice({'accurate': True}) == [] and app.cut_nice({'accurate': False}) == []
+    app.LOGO_RUN['x'] = {}
+    assert app.cut_nice({'accurate': True}) == ['nice', '-n', '19'] and app.cut_nice({'accurate': False}) == []
+    app.LOGO_RUN.pop('x')
 
     # ---- removing the logo says which channels can no longer start ----
     v = app.save_logo('main', {'remove': True})
