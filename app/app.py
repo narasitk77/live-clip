@@ -1204,9 +1204,9 @@ RTSP_NOTE = ('เครื่องส่งของเวทีมี timestam
 LOGOS = DATA / 'logos'             # <stage>.png as uploaded, .json {corner, size, sha256, ...}, .preview.png (ffmpeg's own render)
 LOGO_TMP = Path(os.environ.get('LOGO_TMP') or ('/dev/shm/live-clip-logo' if os.path.isdir('/dev/shm')
                                                else os.path.join(tempfile.gettempdir(), 'live-clip-logo')))
-LOGO_MAX_STAGES = int(os.environ.get('LOGO_MAX_STAGES', '1'))   # stages encoded at once: the CPU's limit, not a taste
-LOGO_PRESET = os.environ.get('LOGO_PRESET', 'veryfast')        # superfast: ~1.3 cores, a softer picture
-LOGO_KBPS = int(os.environ.get('LOGO_KBPS', '6000'))
+LOGO_MAX_STAGES = int(os.environ.get('LOGO_MAX_STAGES') or 1)   # stages encoded at once: the CPU's limit, not a taste
+LOGO_PRESET = os.environ.get('LOGO_PRESET') or 'veryfast'        # superfast: ~1.3 cores, a softer picture
+LOGO_KBPS = int(os.environ.get('LOGO_KBPS') or 6000)
 LOGO_SEG, LOGO_LIST, LOGO_MIN_SEGS = 2, 6, 3   # s per segment; segments listed; listed before a push may read (it starts 3 back)
 LOGO_CONNECT = 30                  # the feed not readable this long after the encoder started: kill it
 LOGO_CALM = 600                    # a feed steady this long clears the "encoder restarted" bar
@@ -2218,6 +2218,7 @@ def run_logo(stage):
                     'unread': 'ช่องที่ใส่โลโก้อ่านภาพจากตัวใส่โลโก้ไม่ได้'}.get(killed)
                    or ' / '.join(list(tail)[:4]) or f'ffmpeg จบด้วยรหัส {rc}')
             if not killed and rc == 0 and not cant_open:
+                err = 'การอ่านสัญญาณเวทีของตัวใส่โลโก้หลุดทั้งที่เวทียังส่งอยู่ (เครื่องส่งอาจเริ่มส่งใหม่หรือเปลี่ยนความละเอียด)'
                 # the READ of the stage ended while the stage is fine: the same rule as a push (see run_push)
                 read_ends.append(time.time())
                 if (enc['via'] == 'srt' and not RESTREAM_SOURCE and len(read_ends) == RESTREAM_READ_ENDS
