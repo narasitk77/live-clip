@@ -2081,7 +2081,7 @@ def logo_feed(stage):
         if not enc:
             enc = LOGO_RUN[stage] = {'stage': stage, 'proc': None, 'dir': None, 'feed': None, 'status': 'starting', 'text': None,
                                      'via': 'srt', 'since': time.time(), 'spawned': time.time(), 'out_s': 0.0, 'advance_at': None,
-                                     'lag': None, 'killed': None, 'speed': None, 'dec_err': 0}
+                                     'lag': None, 'speed': None, 'dec_err': 0}
             try:
                 threading.Thread(target=run_logo, args=(stage,), daemon=True, name=f'logo-{stage}').start()
             except BaseException:
@@ -2090,13 +2090,26 @@ def logo_feed(stage):
         return enc['feed']
 
 
+def logo_cut(proc, why):
+    """End one encoder process for a reason. The reason is written on that process, not on the stage's record: the
+    watch may still be holding the old process when a new one has started, and a verdict about the old one must
+    never land on the new one (it would be left running with "already cut" on it, for ever)."""
+    if proc and proc.poll() is None and not proc.why:
+        proc.why = why
+        proc.kill()
+
+
 def logo_kill(stage, why):
     with RESTREAM_LOCK:
         enc = LOGO_RUN.get(stage)
+    logo_cut(enc and enc.get('proc'), why)
+
+
+def logo_ok(stage):
+    """Is the stage's logo feed there and its encoder not being cut? (A push is judged only while this holds.)"""
+    enc = LOGO_RUN.get(stage)
     proc = enc and enc.get('proc')
-    if proc and proc.poll() is None and not enc['killed']:
-        enc['killed'] = why
-        proc.kill()
+    return bool(enc and enc['feed'] and proc and proc.poll() is None and not proc.why)
 
 
 def logo_drop(stage):
@@ -2146,11 +2159,12 @@ def run_logo(stage):
             except (ClipError, BadRequest, OSError) as e:
                 fatal = str(e)
                 return
-            enc.update(dir=d, feed=None, spawned=time.time(), out_s=0.0, advance_at=None, lag=None, killed=None, speed=None,
+            enc.update(proc=None, dir=d, feed=None, spawned=time.time(), out_s=0.0, advance_at=None, lag=None, speed=None,
                        dec_err=0, status='starting', text=enc['text'] if enc['status'] == 'retrying' else None)
             tail, rc, fed_at = deque(maxlen=8), None, None
             proc = subprocess.Popen(logo_cmd(stage, cfg, d, enc['via']), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.PIPE, text=True, errors='replace')
+            proc.why = None      # why it was cut, if it is (logo_cut)
             enc['proc'] = proc
             try:
                 for line in proc.stderr:
@@ -2173,9 +2187,7 @@ def run_logo(stage):
                     line = redact(line, MEDIAMTX_API_PASS)
                     if '[png @' in line or 'dec:png' in line:
                         # the logo's own decoder complains: frames may be leaving WITHOUT it. Not one more.
-                        if not enc['killed']:
-                            enc['killed'] = 'logo'
-                            proc.kill()
+                        logo_cut(proc, 'logo')
                     elif fed_at and re.search(r'error while decoding|concealing \d+', line):
                         # after the start, a broken picture coming IN: the read of the stage is falling behind
                         enc['dec_err'] += 1
@@ -2197,7 +2209,7 @@ def run_logo(stage):
                 shutil.rmtree(d, ignore_errors=True)
                 with LOCK:
                     LOGO_LIVE.pop(stage, None)
-            killed = enc['killed']
+            killed = proc.why
             if fed_at and time.time() - fed_at >= REPLAY_STEADY:
                 fails, fail_since, ever = 0, None, True     # a good spell: whatever follows is a new episode
             if killed == 'idle':
@@ -2386,20 +2398,17 @@ def restream_watch_once(now=None):
     now = now or time.time()
     for enc in encs:
         proc = enc.get('proc')
-        if not proc or proc.poll() is not None or enc['killed']:
+        if not proc or proc.poll() is not None or proc.why:
             continue
         with RESTREAM_LOCK:
             idle = not logo_users(enc['stage'])
         if idle:
-            enc['killed'] = 'idle'      # its last logo push is gone: the encoder (and its CPU) goes too
-            proc.terminate()
+            logo_cut(proc, 'idle')      # its last logo push is gone: the encoder (and its CPU) goes too
         elif not enc['feed']:
             if now - enc['spawned'] > LOGO_CONNECT:
-                enc['killed'] = 'connect'
-                proc.kill()
+                logo_cut(proc, 'connect')
         elif now - (enc['advance_at'] or enc['spawned']) > RESTREAM_STALL:
-            enc['killed'] = 'stall'
-            proc.kill()
+            logo_cut(proc, 'stall')
         else:
             # does it keep up with real time? An encoder short of CPU reads the stage late, and every logo channel
             # gets a broken picture while all looks fine here: media seconds made are compared with the clock
@@ -2408,19 +2417,16 @@ def restream_watch_once(now=None):
                 enc['lag'] = (now, enc['out_s'])
             elif now - ref[0] >= RESTREAM_LAG_WINDOW:
                 if (now - ref[0]) - (enc['out_s'] - ref[1]) > RESTREAM_LAG_MAX and stage_flow(enc['stage'])['flowing']:
-                    enc['killed'] = 'behind'
-                    proc.kill()
+                    logo_cut(proc, 'behind')
                 else:
                     enc['lag'] = (now, enc['out_s'])
     for run in runs:
         proc = run.get('proc')
         if not proc or proc.poll() is not None or run['killed'] or run['status'] == 'stopping':
             continue
-        if run.get('logo'):
-            enc = LOGO_RUN.get(run['stage'])
-            if not enc or not enc['feed'] or enc['killed']:
-                run['lag'] = None       # its feed is the one in trouble: judged there, not as this destination's fault
-                continue
+        if run.get('logo') and not logo_ok(run['stage']):
+            run['lag'] = None           # its feed is the one in trouble: judged there, not as this destination's fault
+            continue
         if run['status'] != 'streaming':
             # whatever the byte counter did (the FLV header alone moves it): no picture left in time
             if run['spawned'] and now - run['spawned'] > RESTREAM_CONNECT:

@@ -196,7 +196,7 @@ def until(cond, what, timeout=8):
         if cond():
             return
         time.sleep(0.01)
-    raise AssertionError(f'timed out waiting for: {what}')
+    raise AssertionError(f'timed out waiting for: {what() if callable(what) else what}')
 
 
 def gone(stage, did, timeout=8):
@@ -221,7 +221,10 @@ def stop_all():
         app.stop_restream(stage, [did])
     for (stage, did) in list(app.RESTREAM_RUN):
         gone(stage, did)
-    until(lambda: not app.LOGO_RUN, 'every logo encoder to end')
+    until(lambda: not app.LOGO_RUN, lambda: 'every logo encoder to end: ' + repr({k: {f: (v[f].poll() if f == 'proc' and v[f] else v[f])
+                                    for f in ('status', 'killed', 'proc', 'feed', 'text')} for k, v in app.LOGO_RUN.items()})
+          + ' | runs ' + repr([(k, r['status'], r['stop'].is_set()) for k, r in app.RESTREAM_RUN.items()])
+          + ' | warnings ' + repr({k: v[:80] for k, v in app.WARNINGS.items()}))
 
 
 def texts(stage): return [e['text'] for e in app.rs_log(stage)]
@@ -306,6 +309,7 @@ def main():
     assert view('main', a)['logo_on'] and view('main', b)['logo_on'] and not view('main', c)['logo_on']
     lg = stage_view('main')['logo']
     assert lg['enc'] and lg['enc']['status'] == 'streaming' and lg['enc']['speed'] == 1.0, lg
+    enc_proc = app.LOGO_RUN['main']['proc']
     # the picture going out, for the page: a frame of the feed's newest FINISHED segment
     raw = app.logo_live('main')
     assert raw.startswith(b'\xff\xd8JPEG-of-seg_') and renders()[-1][-1] == 'pipe:1', raw[:40]
@@ -320,7 +324,8 @@ def main():
     app.stop_restream('main', [b])
     gone('main', b)
     until(lambda: 'main' not in app.LOGO_RUN, 'the encoder to end with its last push')
-    until(lambda: (tmp / 'lterm-main').exists() and not list(Path(FEED).glob('main-*')), 'the encoder told to end, its feed removed')
+    until(lambda: not list(Path(FEED).glob('main-*')), 'the feed removed with the encoder')
+    assert enc_proc.poll() is not None, 'the encoder process is gone (it holds almost two cores)'
     assert view('main', c)['status'] == 'streaming', 'the clean channel never noticed'
     assert 'ระบบหยุด' not in (view('main', a)['text'] or '') and not any(k.startswith('logo:') for k in app.WARNINGS), app.WARNINGS
     assert 'ยังดึง' in refused(lambda: app.logo_live('main')) or 'ไม่ได้ทำงาน' in refused(lambda: app.logo_live('main'))
@@ -377,6 +382,30 @@ def main():
     assert not any('ตรวจ Server กับ Stream key' in t or 'ปลายทางรับไม่ทัน' in t for t in texts('main')), texts('main')
     stop_all()
     assert 'logo:main' not in app.WARNINGS, 'the bar goes with the encoder'
+
+    # ---- the logo file is checked again before EVERY encoder start: changed on disk between two incarnations, the
+    # ticked channels stop with that reason (they are never carried by a file nobody uploaded) ----
+    plan(logo={'main': ['die0.6', 'ok']})
+    start('main', [a])
+    wait('main', a, 'streaming')
+    (app.LOGOS / 'main.png').write_bytes(png(w=44))
+    v = gone('main', a)
+    assert v['status'] == 'stopped' and 'ไม่ตรงกับที่อัปโหลด' in v['text'] and len(lcalls('main')) == 1, (v, len(lcalls('main')))
+    app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(good)})
+    stop_all()
+
+    # ---- a verdict belongs to the process it was reached about: one that arrives late, for an encoder already
+    # replaced, never lands on the new one (which would then run on for ever, "already cut") ----
+    plan(logo={'main': ['die0.6', 'ok']})
+    start('main', [a])
+    wait('main', a, 'streaming')
+    old = app.LOGO_RUN['main']['proc']
+    until(lambda: len(lcalls('main')) == 2 and app.LOGO_RUN['main']['proc'] not in (None, old), 'the second encoder')
+    new = app.LOGO_RUN['main']['proc']
+    app.logo_cut(old, 'idle')                       # (what a watch pass still holding the first one would do)
+    assert new.why is None and new.poll() is None, 'the new encoder is untouched'
+    wait('main', a, 'streaming')
+    stop_all()                                      # ... and it still ends with its last push
 
     # ---- the encoder cannot work at all: after two tries every ticked channel is STOPPED with the reason. Not one
     # frame went out without the logo (no push was ever started), and the clean channel carries on ----
