@@ -2,7 +2,7 @@
 shared by every ticked destination). Fake ffmpegs and a fake MediaMTX: no network, no ffmpeg. What only a real
 ffmpeg can show (the picture, the pace of the feed, a resolution change) is in the README's measured notes.
 Run: python test_logo.py"""
-import base64, json, os, struct, sys, tempfile, threading, time, zlib
+import base64, json, os, struct, subprocess, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
 tmp = Path(tempfile.mkdtemp())
@@ -604,6 +604,14 @@ def main():
     app.LOGO_RUN['x'] = {}
     assert app.cut_nice({'accurate': True}) == ['nice', '-n', '19'] and app.cut_nice({'accurate': False}) == []
     app.LOGO_RUN.pop('x')
+
+    # ---- a verdict that comes after the encoder has ended by itself is not written on it: the reason it reports
+    # stays its own (a late "behind"/"idle" would hide the real failure, or pass a crash off as a tidy stop) ----
+    gone_proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+    gone_proc.wait()
+    gone_proc.why = None
+    app.logo_cut(gone_proc, 'behind')
+    assert gone_proc.why is None, gone_proc.why
 
     # ---- removing the logo says which channels can no longer start ----
     v = app.save_logo('main', {'remove': True})
