@@ -2214,6 +2214,10 @@ def run_logo(stage):
                     if logo_dec_line(line):
                         # the logo's own decoder complains: frames may be leaving WITHOUT it. Not one more.
                         logo_cut(proc, 'logo')
+                    elif '[png @' in line or 'dec:png' in line:
+                        # a colour tag of the logo file (LOGO_COLOUR_TAGS), said on every spawn: drawn the same, so never
+                        # the first words of a failure that has another cause (a lost stage read would read as "the logo")
+                        continue
                     elif fed_at and re.search(r'error while decoding|concealing \d+', line):
                         # after the start, a broken picture coming IN: the read of the stage is falling behind
                         enc['dec_err'] += 1

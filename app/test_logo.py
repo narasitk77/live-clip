@@ -80,6 +80,9 @@ def bye(*_):
     open(d + '/lterm-' + stage, 'a').write('x')
     sys.exit(255)
 signal.signal(signal.SIGTERM, bye)
+lg = a[a.index('-i', a.index('-i') + 1) + 1]
+if os.path.exists(lg) and b'COLOURTAG' in open(lg, 'rb').read():     # real ffmpeg says it each time it opens the logo
+    print('[png @ 0x1] unknown cHRM primaries', file=sys.stderr, flush=True)
 if step == 'badlogo':                   # a logo that passed the upload checks and still trips ffmpeg's decoder
     print('[png @ 0x1] inflate returned error -3', file=sys.stderr, flush=True)
     time.sleep(5)
@@ -87,7 +90,7 @@ if step == 'badlogo':                   # a logo that passed the upload checks a
 if step == 'boom':                      # cannot even start (no libx264, a bad filter ...)
     print('Unknown encoder libx264', file=sys.stderr)
     sys.exit(1)
-t0, seg = time.time(), 0
+t0, seg, calm_from = time.time(), 0, None
 while True:
     t = time.time() - t0
     if step != 'nofeed':
@@ -105,8 +108,11 @@ while True:
     if step == 'decerr' and t > 0.2:
         print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr)
         print('[mpegts @ 0x6] Non-monotonic DTS in output stream 0:1; previous: 100, current: 90; changing to 101', file=sys.stderr)
-    if step == 'decgap' and (0.2 < t < 0.6 or t > 1.4):      # broken pictures, a calm spell, broken pictures again
-        print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr, flush=True)
+    if step == 'decgap':          # 8 broken pictures once there is a feed, a calm spell of 1 s, then broken pictures again
+        if seg == 12 and calm_from is None:
+            calm_from = t
+        if 3 <= seg < 12 or (calm_from is not None and t > calm_from + 1.0):
+            print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr, flush=True)
     if step == 'dtsdie':                                    # a sender with messy timestamps, then the read is lost
         print('[mpegts @ 0x6] Non-monotonic DTS in output stream 0:1; previous: %d, current: %d; changing to %d'
               % (seg * 10, seg * 10 - 5, seg * 10 + 1), file=sys.stderr, flush=True)
@@ -584,12 +590,16 @@ def main():
 
     # ---- an encoder that NEVER keeps real time: cut, restarted, counted (the bar says 2, 3 ...) and after the give-up
     # window the ticked channels are stopped with that reason. Not a restart every minute for the rest of the show ----
-    plan(logo={'main': ['slow']})
-    t0 = time.time()
-    start('main', [a])
-    v = gone('main', a, timeout=20)
-    assert v['status'] == 'stopped' and 'เข้ารหัสไม่ทันเวลาจริง' in v['text'] and len(lcalls('main')) >= 2, (v, len(lcalls('main')))
-    assert any('ครั้งที่ 2' in t for t in texts_since('main', t0)), texts_since('main', t0)[-8:]
+    keep_giveup, app.RESTREAM_GIVEUP = app.RESTREAM_GIVEUP, 4      # (a whole slow cycle is ~1.2 s on a quiet box: room for 2+)
+    try:
+        plan(logo={'main': ['slow']})
+        t0 = time.time()
+        start('main', [a])
+        v = gone('main', a, timeout=30)
+        assert v['status'] == 'stopped' and 'เข้ารหัสไม่ทันเวลาจริง' in v['text'] and len(lcalls('main')) >= 2, (v, len(lcalls('main')))
+        assert any('ครั้งที่ 2' in t for t in texts_since('main', t0)), texts_since('main', t0)[-8:]
+    finally:
+        app.RESTREAM_GIVEUP = keep_giveup
     stop_all()
 
     # ---- a broken picture coming IN to the encoder (its read of the stage falls behind): the bar stays for as long as
@@ -623,6 +633,20 @@ def main():
     finally:
         app.LOGO_CALM = keep_calm
     stop_all()
+
+    # ---- a logo with a colour tag on air: ffmpeg says so at every spawn; it neither cuts the encoder nor becomes
+    # the first words of a failure that has another cause ----
+    stop_all()
+    app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(extra=b'COLOURTAG'))})
+    plan(logo={'main': ['die0.6', 'ok']})
+    t0 = time.time()
+    start('main', [a])
+    until(lambda: 'Connection to the stage lost' in (app.WARNINGS.get('logo:main') or ''), 'the reason of the first failure')
+    said = [app.WARNINGS.get('logo:main') or ''] + texts_since('main', t0)
+    assert not any('cHRM' in t for t in said), [t[:160] for t in said if 'cHRM' in t]
+    until(lambda: len(lcalls('main')) == 2 and view('main', a)['status'] == 'streaming', 'back on air with the tagged logo')
+    stop_all()
+    app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(good)})
 
     # ---- the timestamp chatter of a messy sender is counted, not what a failure is blamed on ----
     plan(logo={'main': ['dtsdie', 'ok']})
