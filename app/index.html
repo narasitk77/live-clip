@@ -888,7 +888,9 @@ $('lgLive').onclick = () => {
   $('lgPrev').dataset.live = `${ORIGIN}/logo/${encodeURIComponent(rsStage())}/live.jpg?t=${Date.now()}`;
   lgLive = true; renderRestream();
 };
-$('lgPrev').onerror = () => { if (lgLive) { lgLive = false; $('lgMsg').textContent = 'ยังดึงภาพที่ออกจริงไม่ได้ ลองกดใหม่อีกครั้ง'; renderRestream(); } };
+const LG_LIVE_ERR = 'ยังดึงภาพที่ออกจริงไม่ได้ ลองกดใหม่อีกครั้ง';
+$('lgPrev').onerror = () => { if (lgLive) { lgLive = false; $('lgMsg').textContent = LG_LIVE_ERR; renderRestream(); } };
+$('lgPrev').onload = () => { if (lgLive && $('lgMsg').textContent === LG_LIVE_ERR) $('lgMsg').textContent = ''; };   // a retry that worked
 // The PIN is kept in this page's memory only, and only after the server accepted it. Not in
 // sessionStorage: that survives "reopen closed tab" and session restore on a shared machine.
 async function rsPin(check) {

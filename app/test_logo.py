@@ -2,7 +2,7 @@
 shared by every ticked destination). Fake ffmpegs and a fake MediaMTX: no network, no ffmpeg. What only a real
 ffmpeg can show (the picture, the pace of the feed, a resolution change) is in the README's measured notes.
 Run: python test_logo.py"""
-import base64, json, os, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, json, os, re, struct, subprocess, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
 tmp = Path(tempfile.mkdtemp())
@@ -24,6 +24,8 @@ n = int(open(cnt).read()) if os.path.exists(cnt) else 0
 open(cnt, 'w').write(str(n + 1))
 step = plan[min(n, len(plan) - 1)]
 with open(d + '/calls-' + key, 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\n')
+with open(d + '/allcalls-' + key, 'a') as f:     # (plan() never deletes these: the closing sweep sees every push)
     f.write(json.dumps(sys.argv[1:]) + '\n')
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(255))
 src = sys.argv[sys.argv.index('-i') + 1]
@@ -54,6 +56,8 @@ if '-frames:v' in a:
     png = a[a.index('-i', a.index('-i') + 1) + 1] if a.count('-i') > 1 else None
     if png and b'WARNONLY' in open(png, 'rb').read():     # drawn all right, but the PNG decoder had something to say
         print('[png @ 0x1] 4 undecompressed bytes left in buffer', file=sys.stderr)
+    if png and b'COLOURTAG' in open(png, 'rb').read():    # an Adobe RGB cHRM: said, and the same pixels drawn (ffmpeg 8.1.4)
+        print('[png @ 0x1] unknown cHRM primaries', file=sys.stderr)
     if png and b'NODRAW' in open(png, 'rb').read():
         print('[png @ 0x1] inflate returned error -3', file=sys.stderr)
         print('Error while decoding stream #1:0', file=sys.stderr)
@@ -101,6 +105,14 @@ while True:
     if step == 'decerr' and t > 0.2:
         print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr)
         print('[mpegts @ 0x6] Non-monotonic DTS in output stream 0:1; previous: 100, current: 90; changing to 101', file=sys.stderr)
+    if step == 'decgap' and (0.2 < t < 0.6 or t > 1.4):      # broken pictures, a calm spell, broken pictures again
+        print('[h264 @ 0x5] concealing 1200 DC, 1200 AC, 1200 MV errors in P frame', file=sys.stderr, flush=True)
+    if step == 'dtsdie':                                    # a sender with messy timestamps, then the read is lost
+        print('[mpegts @ 0x6] Non-monotonic DTS in output stream 0:1; previous: %d, current: %d; changing to %d'
+              % (seg * 10, seg * 10 - 5, seg * 10 + 1), file=sys.stderr, flush=True)
+        if t > 0.4:
+            print('[srt @ 0x9] Connection to the stage lost', file=sys.stderr, flush=True)
+            sys.exit(1)
     if step.startswith('die') and t > float(step[3:]):
         print('[srt @ 0x9] Connection to the stage lost', file=sys.stderr)
         sys.exit(1)
@@ -236,6 +248,7 @@ def stop_all():
 
 
 def texts(stage): return [e['text'] for e in app.rs_log(stage)]
+def texts_since(stage, t0): return [e['text'] for e in app.rs_log(stage) if e['at'] >= t0]
 
 
 def main():
@@ -273,8 +286,17 @@ def main():
         'passes the Python check, the real render refuses it: not saved'
     assert 'undecompressed' in refused(lambda: app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png(extra=b'WARNONLY'))})), \
         'drawn, but ffmpeg\'s PNG decoder warned: on air that line cuts the encoder, so the upload obeys the same rule'
+    r = renders()[-1]
+    assert r[r.index('-loglevel') + 1] == 'warning', 'at "error" the real ffmpeg keeps the PNG warnings to itself and the rule never fires'
+    for corner in (['tr'], {}, None, 5):
+        assert 'มุม' in refused(lambda: app.save_logo('main', {'corner': corner, 'size': 12, 'data': b64(good)})), corner
     assert not list(app.LOGOS.glob('*')) and stage_view('main')['logo'] == {'has': False, 'error': None, 'enc': None}, list(app.LOGOS.glob('*'))
     # a stage with nothing but a logo (prepared before its first signal) is listed: a saved logo never reads as "none"
+    # a colour tag the decoder does not know (Adobe RGB, ProPhoto ...) is said in ffmpeg's log while the very same
+    # pixels are drawn (measured on 8.1.4): accepted, and on air it does not cut the encoder either (one rule)
+    assert app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'data': b64(png(extra=b'COLOURTAG'))})['has']
+    assert not app.logo_dec_line('[png @ 0x5] unknown cHRM primaries') and not app.logo_dec_line('[png @ 0x5] nonzero cICP matrix')
+    assert app.logo_dec_line('[png @ 0x5] 4 undecompressed bytes left in buffer') and app.logo_dec_line('[png @ 0x5] Broken tEXt chunk')
     app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'data': b64(png())})
     assert app.restream_state([])['stages']['fresh']['logo']['has']
     # ... and one whose picture is gone, or is not the one uploaded, is said on the page now (not first at Start)
@@ -548,21 +570,26 @@ def main():
 
     # ---- MediaMTX drops the encoder's read from the first seconds (a sender with messy timestamps): the RTSP way
     # round needs three such ends, so two of them must not be read as "never worked" ----
-    plan(logo={'main': ['end0.15', 'end0.15', 'end0.15', 'ok']})
-    start('main', [a])
-    wait('main', a, 'streaming')
-    ins = [c[c.index('-i') + 1] for c in lcalls('main')]
-    assert [x.split(':')[0] for x in ins] == ['srt', 'srt', 'srt', 'rtsp'], ins
-    assert any('RTSP' in t for t in texts('main')) and stage_view('main')['logo']['enc']['via'] == 'rtsp'
+    keep_giveup, app.RESTREAM_GIVEUP = app.RESTREAM_GIVEUP, 6      # (three spawns of the fake must fit in it on a busy VM)
+    try:
+        plan(logo={'main': ['end0.03', 'end0.03', 'end0.03', 'ok']})   # (each ends before 3 segments: there is never a feed)
+        start('main', [a])
+        until(lambda: len(lcalls('main')) == 4 and view('main', a)['status'] == 'streaming', 'the fourth encoder, the channel on it')
+        ins = [c[c.index('-i') + 1] for c in lcalls('main')]
+        assert [x.split(':')[0] for x in ins] == ['srt', 'srt', 'srt', 'rtsp'], ins
+        assert any('RTSP' in t for t in texts('main')) and stage_view('main')['logo']['enc']['via'] == 'rtsp'
+    finally:
+        app.RESTREAM_GIVEUP = keep_giveup
     stop_all()
 
     # ---- an encoder that NEVER keeps real time: cut, restarted, counted (the bar says 2, 3 ...) and after the give-up
     # window the ticked channels are stopped with that reason. Not a restart every minute for the rest of the show ----
     plan(logo={'main': ['slow']})
+    t0 = time.time()
     start('main', [a])
     v = gone('main', a, timeout=20)
     assert v['status'] == 'stopped' and 'เข้ารหัสไม่ทันเวลาจริง' in v['text'] and len(lcalls('main')) >= 2, (v, len(lcalls('main')))
-    assert any('ครั้งที่ 2' in t for t in texts('main')), texts('main')[-8:]
+    assert any('ครั้งที่ 2' in t for t in texts_since('main', t0)), texts_since('main', t0)[-8:]
     stop_all()
 
     # ---- a broken picture coming IN to the encoder (its read of the stage falls behind): the bar stays for as long as
@@ -571,6 +598,7 @@ def main():
     keep_calm, app.LOGO_CALM = app.LOGO_CALM, 0.3
     try:
         plan(logo={'main': ['decerr']})
+        t0 = time.time()
         start('main', [a])
         wait('main', a, 'streaming')
         until(lambda: 'อ่านภาพจากเวทีได้ไม่ครบ' in (app.WARNINGS.get('logo:main') or ''), 'the broken-picture bar')
@@ -579,9 +607,30 @@ def main():
             seen.append('อ่านภาพจากเวทีได้ไม่ครบ' in (app.WARNINGS.get('logo:main') or ''))
             time.sleep(0.05)
         assert all(seen), f'the bar was wiped while the errors went on: {seen}'
-        assert any('อ่านภาพจากเวทีได้ไม่ครบ' in t for t in texts('main'))
+        said = [t for t in texts_since('main', t0) if 'อ่านภาพจากเวทีได้ไม่ครบ' in t]
+        assert 1 <= len(said) <= 2, f'one line in the event log, not one per error spell: {len(said)}'
+        stop_all()
+        # ... and once it has been calm for a while the bar goes; when the broken pictures come back it is back at
+        # once, with the count so far (not first at the 50th)
+        plan(logo={'main': ['decgap']})
+        start('main', [a])
+        bar = lambda: app.WARNINGS.get('logo:main') or ''
+        until(lambda: 'อ่านภาพจากเวทีได้ไม่ครบ' in bar(), 'the broken-picture bar')
+        until(lambda: 'อ่านภาพจากเวทีได้ไม่ครบ' not in bar(), 'the bar to go after a calm spell', timeout=4)
+        until(lambda: 'อ่านภาพจากเวทีได้ไม่ครบ' in bar(), 'the bar back when the broken pictures return', timeout=6)
+        n = int(re.search(r'\((\d+) ครั้ง\)', bar()).group(1))
+        assert n < 50, f'back only at the {n}th: the bar must come back as soon as the trouble does'
     finally:
         app.LOGO_CALM = keep_calm
+    stop_all()
+
+    # ---- the timestamp chatter of a messy sender is counted, not what a failure is blamed on ----
+    plan(logo={'main': ['dtsdie', 'ok']})
+    t0 = time.time()
+    start('main', [a])
+    until(lambda: 'Connection to the stage lost' in (app.WARNINGS.get('logo:main') or ''), 'the reason of the first failure')
+    said = [app.WARNINGS.get('logo:main') or ''] + texts_since('main', t0)
+    assert not any('DTS' in t for t in said), [t[:160] for t in said if 'DTS' in t]
     stop_all()
 
     # ---- after the stage was away, the encoder starts clean (as a push does): one failure on the way back is one ----
@@ -599,11 +648,24 @@ def main():
         app.REPLAY_STEADY, app.RECONNECT_MIN = keep_steady, keep_rec
     stop_all()
 
-    # ---- a frame-accurate cut (x264 too) steps aside only while a logo encoder is on air ----
-    assert app.cut_nice({'accurate': True}) == [] and app.cut_nice({'accurate': False}) == []
-    app.LOGO_RUN['x'] = {}
-    assert app.cut_nice({'accurate': True}) == ['nice', '-n', '19'] and app.cut_nice({'accurate': False}) == []
-    app.LOGO_RUN.pop('x')
+    # ---- a frame-accurate cut (x264 too) always runs at the lowest priority: a logo encoder that starts during a long
+    # cut still gets the cores first. A fast cut (a copy) is left alone. Checked where the cut really runs ----
+    got, real_run = [], subprocess.run
+    def rec(cmd, *a, **k):
+        if any('list.ffconcat' in str(x) for x in cmd):
+            got.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, '', 'stand-in')
+        return real_run(cmd, *a, **k)
+    for accurate in (True, False):
+        clip = {'id': f'nice{int(accurate)}', 'accurate': accurate, 'plan': {'offset': 0.0, 'dur': 1.0, 'gap': 0.0}}
+        app.work_dir(clip).mkdir(parents=True, exist_ok=True)
+        (app.work_dir(clip) / 'list.ffconcat').write_text('ffconcat version 1.0\n')
+        subprocess.run = rec
+        try:
+            assert 'stand-in' in refused(lambda: app.run_cut(clip))
+        finally:
+            subprocess.run = real_run
+    assert [g[:4] for g in got] == [['nice', '-n', '19', 'ffmpeg'], ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel']], got
 
     # ---- a verdict that comes after the encoder has ended by itself is not written on it: the reason it reports
     # stays its own (a late "behind"/"idle" would hide the real failure, or pass a crash off as a tidy stop) ----
@@ -618,10 +680,13 @@ def main():
     assert not v['has'] and 'YouTube' in v['note'] and not list(app.LOGOS.glob('main.*')), v
 
     # ---- never without the logo: every push ever made for a ticked channel, in every scene above, read the feed ----
+    swept = 0
     for key in ('k-yt', 'k-fb', 'k-xyt', 'k-nl'):
-        for f in tmp.glob(f'calls-{key}'):
+        for f in tmp.glob(f'allcalls-{key}'):
             for argv in map(json.loads, f.read_text().splitlines()):
+                swept += 1
                 assert argv[argv.index('-i') + 1].startswith(FEED), argv
+    assert swept >= 20, f'the sweep saw only {swept} pushes'
     print('test_logo: all checks passed')
 
 

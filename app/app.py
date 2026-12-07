@@ -593,9 +593,10 @@ def pin_segments(clip):
 
 
 def cut_nice(clip):
-    """A frame-accurate cut is x264 too, in this container: while a logo encoder is on air it runs at the lowest
-    priority, so the cut takes the cores left over and the live picture keeps real time. Otherwise: nothing changes."""
-    return ['nice', '-n', '19'] if clip.get('accurate') and LOGO_RUN else []
+    """A frame-accurate cut is x264 too, in this container: it always runs at the lowest priority, so a logo encoder
+    (or anything live) that starts while a long cut is under way still gets the cores first and keeps real time. On an
+    otherwise idle machine nice changes nothing: the cut is as fast as before."""
+    return ['nice', '-n', '19'] if clip.get('accurate') else []
 
 
 def run_cut(clip):
@@ -2016,10 +2017,17 @@ def logo_paths(stage):
     return LOGOS / f'{stage}.png', LOGOS / f'{stage}.json', LOGOS / f'{stage}.preview.png'
 
 
+# ffmpeg 8.1.4 (the image's) says these about a PNG's COLOUR TAGS and draws exactly the same pixels (measured: an
+# Adobe RGB / ProPhoto cHRM, cICP with unknown primaries/transfer, tv range or a matrix - each frame byte-identical to
+# the same logo without the tag). They are not a broken picture. Anything else the decoder says still counts.
+LOGO_COLOUR_TAGS = ('unknown cHRM primaries', 'unrecognized cICP primaries', 'unrecognized cICP transfer',
+                    'tv-range cICP tag found', 'nonzero cICP matrix')
+
+
 def logo_dec_line(line):
-    """ffmpeg's PNG decoder saying anything at all about the logo. ONE rule, at upload (save_logo) and on air (run_logo):
-    what would cut the encoder on air is refused when it is uploaded."""
-    return '[png @' in line or 'dec:png' in line
+    """ffmpeg's PNG decoder saying anything at all about the logo (but a colour tag). ONE rule, at upload (save_logo)
+    and on air (run_logo): what would cut the encoder on air is refused when it is uploaded."""
+    return ('[png @' in line or 'dec:png' in line) and not any(t in line for t in LOGO_COLOUR_TAGS)
 
 
 def logo_conf(stage):
@@ -2325,7 +2333,7 @@ def save_logo(stage, body):
             return {**logo_view(stage), 'note': (f'ช่องที่ติ๊กใส่โลโก้ไว้ ({", ".join(map(str, ticked))}) จะเริ่มส่งไม่ได้'
                                                  'จนกว่าจะตั้งโลโก้ใหม่หรือเอาติ๊กออก') if ticked else None}
     corner, size = body.get('corner'), body.get('size')
-    if corner not in LOGO_CORNERS:
+    if not isinstance(corner, str) or corner not in LOGO_CORNERS:     # (a list is unhashable: a 400, not a dropped connection)
         raise BadRequest('เลือกมุมของโลโก้: บนซ้าย บนขวา ล่างซ้าย หรือล่างขวา')
     if not isinstance(size, int) or isinstance(size, bool) or not LOGO_SIZE[0] <= size <= LOGO_SIZE[1]:
         raise BadRequest(f'ขนาดโลโก้ต้องอยู่ระหว่าง {LOGO_SIZE[0]} ถึง {LOGO_SIZE[1]} % ของความกว้างภาพ')
