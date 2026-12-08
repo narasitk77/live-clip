@@ -5641,12 +5641,14 @@ def relay_cmd(info):
     host = urlparse(MEDIAMTX_API).hostname
     urls = [relay_pl_url(u) for u in info['urls']]
     cmd = RELAY_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2']
-    # NOT paced (no -re, no -readrate): a live playlist paces itself. The parliament channel lists only 3
-    # segments of 1 s; a reader held to real time asks for the next playlist late, finds the segment it
-    # wanted already gone and skips it: 8 Dec 2026, on air, 1 s of picture AND sound lost every 3 s
-    # (-readrate 1 -readrate_catchup 10). The same pull unpaced, measured on the same live: 0 gaps.
-    # (Plain -re was worse still: 1.05x catch-up, then behind for good.)
-    pace = ['-rw_timeout', '15000000']
+    # Paced at 1x into SRT, from the WIDENED playlist (relay_pl_url). Both halves are needed (8 Dec 2026, measured):
+    #  - paced on YouTube's own 3-segment playlist, the reader asked for the next playlist late and skipped a
+    #    segment every round: 1 s of picture and sound lost every 3 s, on air;
+    #  - unpaced, each 1 s segment went into SRT as a burst and MediaMTX lost pieces of it: 0.07-0.3 s jumps a
+    #    few times in 10 min, seen by every reader of the stage while the same pull into a file had none.
+    # Paced with 30 segments listed, a late reader finds its segment still there; after a stall it catches up
+    # at 2x (gently: a burst is what loses packets). A 6 s stall offline: no gap.
+    pace = ['-rw_timeout', '15000000', '-readrate', '1', '-readrate_catchup', '2']
     if len(urls) > 1:
         # The AUDIO is opened first. ffmpeg opens its inputs one after the other, each at the live edge of
         # that moment, so the second starts 1-2 s after the first. Video first, those seconds are video
