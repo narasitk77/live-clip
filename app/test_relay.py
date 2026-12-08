@@ -453,7 +453,7 @@ def main():
     v = view(s1)
     assert v['video'] == {'id': V1, 'title': SITTING} and v['deadline'] > time.time() and v['by'] == 'user', v
     cmd = pulls()[0]
-    assert '-readrate' not in cmd and '-readrate_catchup' not in cmd and '-re' not in cmd and cmd[cmd.index('-isync') + 1] == '0' and '-shortest' in cmd, \
+    assert cmd.count('-readrate') == 2 and cmd[cmd.index('-readrate_catchup') + 1] == '2' and '-re' not in cmd and cmd[cmd.index('-isync') + 1] == '0' and '-shortest' in cmd, \
         'two inputs: the audio is aligned to the video\'s clock, and one of them ending ends the pull'
     assert cmd.index('-isync') > cmd.index('-i'), '-isync belongs to the second input'
     first = cmd[cmd.index('-i') + 1]
