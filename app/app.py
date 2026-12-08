@@ -5575,9 +5575,65 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
         return source_view(src, now)
 
 
+# YouTube lists only the newest segments of a live (the parliament channel: three of 1 s). A reader that
+# stalls longer than that - one slow request - finds the next segment gone and skips it: picture and sound
+# jump (8 Dec 2026, on air). The segments themselves stay fetchable long after (measured: 600 back), so
+# ffmpeg is handed a copy of the playlist that lists the last RELAY_WINDOW of them: a stall shorter than
+# that costs nothing, ffmpeg fetches what it missed and carries on. Served by this app on 127.0.0.1 only.
+RELAY_WINDOW = 30
+RELAY_PL = {}                      # token -> {'url': YouTube's playlist, 'at', 'text'} (RELAY_PL_LOCK)
+RELAY_PL_LOCK = threading.Lock()
+RELAY_PL_PORT = int(os.environ.get('PORT', '8080'))
+
+
+def relay_pl_url(url):
+    """The address ffmpeg reads instead of YouTube's playlist."""
+    tok = uuid.uuid4().hex
+    with RELAY_PL_LOCK:
+        if len(RELAY_PL) > 64:     # ponytail: tokens are never handed back; a day of pulls is a few dozen
+            RELAY_PL.pop(next(iter(RELAY_PL)))
+        RELAY_PL[tok] = {'url': url, 'at': 0.0, 'text': None}
+    return f'http://127.0.0.1:{RELAY_PL_PORT}/relaypl/{tok}.m3u8'
+
+
+def relay_pl_widen(text, window=RELAY_WINDOW):
+    """YouTube's live playlist with its last `window` segments listed instead of the few it shows. Segments are
+    addressed by number (/sq/N/ in the URL): the older ones are the newest URL with N counted back. A playlist
+    of any other shape is passed on as it came (never a guess at URLs)."""
+    lines = text.splitlines()
+    segs = [l for l in lines if l.startswith('http')]
+    m = segs and re.search(r'/sq/(\d+)/', segs[-1])
+    if not m or '#EXT-X-ENDLIST' in text:
+        return text
+    last, tmpl = int(m[1]), segs[-1]
+    dur = (re.search(r'/dur/([\d.]+)/', tmpl) or [None, None])[1] or (re.search(r'#EXT-X-TARGETDURATION:(\d+)', text) or [None, '1'])[1]
+    first = max(0, last - window + 1)
+    head = [l for l in lines if l.startswith(('#EXTM3U', '#EXT-X-VERSION', '#EXT-X-TARGETDURATION', '#EXT-X-INDEPENDENT-SEGMENTS'))]
+    out = head + [f'#EXT-X-MEDIA-SEQUENCE:{first}']
+    for n in range(first, last + 1):
+        out += [f'#EXTINF:{dur},', re.sub(r'/sq/\d+/', f'/sq/{n}/', tmpl)]
+    return '\n'.join(out) + '\n'
+
+
+def relay_pl(tok):
+    """The widened playlist for ffmpeg: YouTube asked at most every 0.4 s. -> text, or None (no such token)."""
+    with RELAY_PL_LOCK:
+        e = RELAY_PL.get(tok)
+        if e is None:
+            return None
+        if e['text'] is not None and time.time() - e['at'] < 0.4:
+            return e['text']
+        url = e['url']
+    with urllib.request.urlopen(url, timeout=10) as r:     # (a failure is ffmpeg's to see: a 502, then its retry)
+        text = relay_pl_widen(r.read().decode('utf-8', 'replace'))
+    with RELAY_PL_LOCK:
+        e.update(at=time.time(), text=text)
+    return text
+
+
 def relay_cmd(info):
     host = urlparse(MEDIAMTX_API).hostname
-    urls = info['urls']
+    urls = [relay_pl_url(u) for u in info['urls']]
     cmd = RELAY_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2']
     # NOT paced (no -re, no -readrate): a live playlist paces itself. The parliament channel lists only 3
     # segments of 1 s; a reader held to real time asks for the next playlist late, finds the segment it
@@ -6374,6 +6430,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/healthz':
             return self.send(200, 'ok')
+        if path.startswith('/relaypl/') and self.client_address[0] == '127.0.0.1':   # Caddy's requests come from elsewhere
+            try:
+                text = relay_pl(path[len('/relaypl/'):].removesuffix('.m3u8'))
+            except (OSError, ValueError) as e:
+                return self.send(502, f'YouTube playlist: {type(e).__name__}')
+            return self.send(404, 'no such pull') if text is None else self.send(
+                200, text.encode(), 'application/vnd.apple.mpegurl', {'Cache-Control': 'no-store'})
         if not self.authorized():
             return self.send(401, 'login required', headers={'WWW-Authenticate': 'Basic realm="live-clip", charset="UTF-8"'})
         try:
