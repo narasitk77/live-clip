@@ -1579,7 +1579,10 @@ def restream_input(stage, via='srt'):
     elif RESTREAM_SOURCE:
         src = RESTREAM_SOURCE.replace('{stage}', stage)
     else:
-        src = f'srt://{host}:8890?streamid=read:{stage}:{MEDIAMTX_API_USER}:{MEDIAMTX_API_PASS}'
+        # latency=1 s (libsrt's default is 120 ms): a packet late by more than that is dropped, not waited for.
+        # 8 Dec 2026, a push to YouTube: "RCV-DROPPED 5 packet(s)" then "Packet corrupt" - a broken picture on air
+        # from a moment's stall inside this machine. A restream can afford the second; a broken frame it cannot.
+        src = f'srt://{host}:8890?streamid=read:{stage}:{MEDIAMTX_API_USER}:{MEDIAMTX_API_PASS}&latency={SRT_LATENCY_US}'
     # -timeout is the socket timeout only for RTSP (for rtmp it would mean "listen"); elsewhere rw_timeout
     opts = ['-rtsp_transport', 'tcp', '-timeout', '10000000'] if src.startswith('rtsp') else ['-rw_timeout', '10000000']
     return [*opts, '-i', src]
@@ -5631,6 +5634,9 @@ def relay_pl(tok):
     return text
 
 
+SRT_LATENCY_US = 1_000_000          # SRT inside this machine: how long a late packet is waited for (see restream_input)
+
+
 def relay_cmd(info):
     host = urlparse(MEDIAMTX_API).hostname
     urls = [relay_pl_url(u) for u in info['urls']]
@@ -5659,7 +5665,7 @@ def relay_cmd(info):
         cmd += [*pace, '-i', urls[0], '-map', '0:v:0', '-map', '0:a:0']   # one stream: nothing to align
     return cmd + ['-c', 'copy', '-f', 'mpegts',
                   f'srt://{host}:8890?streamid=publish:{RELAY_STAGE}:{RELAY_USER}:{RELAY_PUBLISH_PASS}'
-                  f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16&pkt_size=1316']
+                  f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16&pkt_size=1316&latency={SRT_LATENCY_US}']
 
 
 def relay_note(run, info):
@@ -6287,7 +6293,11 @@ def janitor_once(now=None):
                     empty[f'empty:{d}'] = f'บัฟเฟอร์ {d.parent.name}/{d.name} มีไฟล์ภาพแต่รายการว่าง ไม่ได้ลบอะไร'
                 continue
             for f in d.glob('seg_*.ts'):
-                if f.name not in referenced and now - f.stat().st_mtime > ORPHAN_SECONDS:
+                try:
+                    old_enough = now - f.stat().st_mtime > ORPHAN_SECONDS
+                except FileNotFoundError:
+                    continue     # the recorder deleted it between glob and stat (hls delete_segments): nothing to do
+                if f.name not in referenced and old_enough:
                     f.unlink(missing_ok=True)
     for sd in DVR.glob('*') if DVR.exists() else []:
         if sd.is_dir() and not any(sd.iterdir()):
@@ -6388,7 +6398,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code='-', size='-'):
         # the UI polls every few seconds; only log what someone would act on
-        polling = self.path.startswith(('/hls/', '/fbpreview/')) or self.path in ('/api/state', '/api/clips', '/healthz')
+        polling = self.path.startswith(('/hls/', '/fbpreview/', '/relaypl/')) or self.path in ('/api/state', '/api/clips', '/healthz')
         if polling and str(code)[:1] in ('2' if self.path.startswith('/fbpreview/') else '23'):
             return
         if self.path.startswith('/fbpreview/'):     # (never its query: that is Facebook's, signatures included)

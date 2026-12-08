@@ -411,7 +411,9 @@ function load(stream, session, live, keepMs) {
   if (!window.Hls) { $('playerMsg').textContent = 'โหลดตัวเล่นวิดีโอ (hls.js) ไม่ได้: CDN ถูกบล็อก หรือไฟล์ไม่ตรงกับ integrity ที่ระบุ แจ้งผู้ดูแล'; return; }
   if (!Hls.isSupported()) { $('playerMsg').textContent = 'เบราว์เซอร์นี้เล่น HLS ไม่ได้ ใช้ Chrome/Edge/Firefox/Safari รุ่นใหม่'; return; }
   // 20 s behind live: at 3 segments (6 s on xstage) a congested link froze the live picture (4 Nov 2026)
-  hls = new Hls({ liveSyncDuration: 20, maxBufferLength: 30, backBufferLength: 90 });
+  // 20 s to load a playlist (10 s default): two hours of buffer is ~3,600 lines, and an office link that slows for a
+  // moment must not end the picture
+  hls = new Hls({ liveSyncDuration: 20, maxBufferLength: 30, backBufferLength: 90, manifestLoadingTimeOut: 20000, levelLoadingTimeOut: 20000 });
   hls.on(Hls.Events.ERROR, (_, d) => {
     if (!d.fatal) return;
     $('playerMsg').textContent = `เล่นไม่ได้: ${d.type} / ${d.details}`;
@@ -423,6 +425,8 @@ function load(stream, session, live, keepMs) {
   // while the round shows LIVE. Forget what we know so the next poll reloads either way.
   const mine = hls;
   hls.on(Hls.Events.LEVEL_LOADED, (_, d) => { if (hls === mine && cur && cur.live && !d.details.live) cur.live = null; });
+  // a network error is retried (startLoad above): once pictures arrive again its message goes, it never stays on a playing video
+  hls.on(Hls.Events.FRAG_BUFFERED, () => { if (hls === mine && $('playerMsg').textContent.startsWith('เล่นไม่ได้')) $('playerMsg').textContent = ''; });
   hls.once(Hls.Events.LEVEL_LOADED, () => {
     $('playerMsg').textContent = '';
     if (keepMs != null) { const t = msToMedia(keepMs); if (t != null) setTimeout(() => seekTo(t), 300); }
