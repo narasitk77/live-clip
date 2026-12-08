@@ -528,6 +528,38 @@ def main():
     assert last == {**last, 'status': 'ended', 'text': 'ไลฟ์ต้นทางจบแล้ว'}, last
     assert not any('relay' in k for k in app.WARNINGS), 'a source that ended is not an alarm'
 
+    # ---- follow: the live ends and the channel goes on in a new one (YouTube's 12 h cut, a new live after a break).
+    # Same topic (keywords) and the same day (the date in the title: full month or abbreviated, the same day), never the
+    # live that just ended; the output the relay runs stays on air across the gap, the run carries on ----
+    assert app.relay_title_date(SITTING) == app.relay_title_date('x | 26 พ.ย. 69') == '26 11 69'
+    assert app.relay_title_date('[Live] ... (วันที่ 2) | 8 ธ.ค. 69') == '8 12 69' and app.relay_title_date('วันที่ 2 ครั้งที่ 12') is None
+    assert 'ลิงก์ช่อง' in refused(lambda: source(url=f'https://www.youtube.com/watch?v={V1}', follow=True), BadRequest)
+    assert 'คีย์เวิร์ด' in refused(lambda: source(follow=True, keywords=[]), BadRequest), 'any live of the channel would be pulled on'
+    FOLLOWED = '[Live] ติดตามต่อ การประชุมสภาผู้แทนราษฎร | 26 พ.ย. 69'
+    sf = source(name='ตามไลฟ์', follow=True, out=[da])
+    assert view(sf)['follow'] is True
+    plan(find=[LIVE_NOW, {'rc': 0, 'out': rows((V3, 'is_live', '[Live] การประชุมสภาผู้แทนราษฎร | 27 พ.ย. 69'),
+                                              (V1, 'was_live', SITTING), (V2, 'is_live', FOLLOWED))}],
+         resolve=[resolved(), resolved(live=False), resolved(V2, title=FOLLOWED)], pull=['air1.5', 'air0.01', 'hang'])
+    app.start_relay(sf, auto=True)
+    until(lambda: dest(da)['status'] in ('connecting', 'streaming'), what='the relay\'s own output')
+    until(lambda: (view(sf)['video'] or {}).get('id') == V2 and view(sf)['status'] == 'pulling', timeout=12, what='the new live, followed')
+    v = view(sf)
+    assert v['by'] == 'follow', v
+    first = pulls()[-1][pulls()[-1].index('-i') + 1]
+    assert f'/id/{V2}/' in app.RELAY_PL[first.rsplit('/', 1)[1].removesuffix('.m3u8')]['url'], 'the new live, not the one that ended'
+    assert (STAGE, da) in app.RESTREAM_RUN and da in app.get_source(sf)['out_started'], 'the output stayed on air, still the relay\'s'
+    log = [e['text'] for e in app.rs_log(STAGE)]
+    assert any('ค้นไลฟ์ใหม่ต่อทันที' in t for t in log) and any(FOLLOWED in t for t in log), log[-6:]
+    end(sf)
+    assert dest(da)['status'] == 'stopped', 'Stop of the following run stops the output it carried'
+    # a run that never had its picture does not follow (no loop of empty searches)
+    plan(find=[LIVE_NOW], resolve=[resolved()], pull=['silent'])
+    app.start_relay(sf, auto=False)
+    until(lambda: sf not in app.RELAY_RUN, timeout=12, what='the give-up')
+    assert view(sf)['last']['status'] == 'failed' and sf not in app.RELAY_RUN
+    app.delete_relay_source(sf)
+
     plan(pull=['air0.6', 'air0.01'], resolve=[resolved(), BOT], state=[BOT])
     app.start_relay(s1, auto=False)
     until(lambda: s1 not in app.RELAY_RUN, timeout=10, what='the gap to run out')

@@ -5074,6 +5074,36 @@ def relay_norm(text):
     return ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFC', str(text or ''))).casefold()
 
 
+# The day a live is about, as the parliament channel writes it in the title: "| 8 ธ.ค. 69", "| 26 พฤศจิกายน 2569".
+TH_MONTHS = ('มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม',
+             'พฤศจิกายน', 'ธันวาคม')
+TH_MON_ABBR = ('ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.')
+TH_DATE_RE = re.compile(r'(\d{1,2})\s*(' + '|'.join(sorted(TH_MONTHS, key=len, reverse=True))
+                        + '|' + '|'.join(re.escape(m).replace(r'\.', r'\.?') for m in TH_MON_ABBR) + r')\s*(\d{4}|\d{2})(?!\d)')
+RELAY_FOLLOW_EVERY = 15     # s between searches while following: the outputs wait for the stage only 10 min
+
+
+def relay_title_date(title):
+    """'D M YY' of the first Thai date in a title (month as its number, year's last two digits), or None."""
+    m = TH_DATE_RE.search(relay_norm(title))
+    if not m:
+        return None
+    word = m[2].replace('.', '')
+    month = next((i for i, (full, abbr) in enumerate(zip(TH_MONTHS, TH_MON_ABBR), 1)
+                  if word == full or word == abbr.replace('.', '')), None)
+    return f'{int(m[1])} {month} {int(m[3]) % 100:02d}' if month else None
+
+
+def relay_follow_ok(follow, video, now):
+    """A live found while following the one that ended: never that one again, and the same day - the date in its
+    title when the ended one had a date in its own, else found on the same calendar day (Bangkok)."""
+    if follow.get('exclude') and video['id'] == follow['exclude']:
+        return False
+    if follow.get('date'):
+        return relay_title_date(video.get('title')) == follow['date']
+    return relay_today(now) == follow.get('day')
+
+
 def relay_url(url):
     """('channel', its URL) or ('video', its id). YouTube only: yt-dlp fetches whatever it is handed."""
     u = urlparse(str(url or '').strip())
@@ -5155,6 +5185,13 @@ def relay_find(src, run=None):
             return 'unknown', err or 'YouTube ไม่บอกว่าช่องนี้กำลังสดอยู่หรือไม่ (หน้าเว็บอาจเปลี่ยนรูปแบบ ต้องอัปเดต yt-dlp)'
     keys = [relay_norm(k) for k in src.get('keywords') or []]
     hit = [v for v in live if not keys or any(k in relay_norm(v['title']) for k in keys)]
+    follow = (run or {}).get('follow')
+    if follow:
+        hit = [v for v in hit if relay_follow_ok(follow, v, time.time())]
+        if not hit:
+            when = f'วันที่ {follow["date"]}' if follow.get('date') else 'วันเดียวกัน'
+            return 'none', {'live': [v['title'] for v in live],
+                            'why': f'ไลฟ์ต้นทางจบ กำลังค้นไลฟ์ใหม่ของช่อง หัวข้อเดียวกัน ({", ".join(src.get("keywords") or [])}) {when}'}
     return ('found', hit) if hit else ('none', {'live': [v['title'] for v in live]})
 
 
@@ -5356,7 +5393,7 @@ def relay_next(src, now):
 def source_view(src, now=None):
     now = now or time.time()
     v = {k: src.get(k) for k in ('id', 'name', 'url', 'keywords', 'at', 'days', 'wait_minutes', 'max_hours',
-                                 'repeat', 'out', 'last_fired', 'last')}
+                                 'repeat', 'follow', 'out', 'last_fired', 'last')}
     v.update(status='idle', text=None, since=None, video=None, kbps=None, held=None, out_text=None,
              deadline=None, by=None, run_out=None, fired_at=None, note=None, at=relay_times(src), next=relay_next(src, now))
     run = RELAY_RUN.get(src['id'])
@@ -5437,6 +5474,11 @@ def save_relay_source(body, now=None):
     if any(b - a < wait for a, b in zip(mins, mins[1:])):
         # two searches of one source never run over each other: at any moment at most one round is open
         raise BadRequest(f'เวลาเริ่มแต่ละรอบต้องห่างกันอย่างน้อยเท่าช่วงที่รอค้นหา ({wait:g} นาที) หรือลดช่วงที่รอค้นหาลง')
+    follow = bool(body.get('follow'))
+    if follow and kind != 'channel':
+        raise BadRequest('"ตามไลฟ์ใหม่เมื่อต้นทางจบ" ใช้ได้กับลิงก์ช่องเท่านั้น (ลิงก์ไลฟ์รายการเดียวไม่มีไลฟ์ใหม่ให้ตาม)')
+    if follow and not kws:
+        raise BadRequest('"ตามไลฟ์ใหม่เมื่อต้นทางจบ" ต้องมีคีย์เวิร์ดอย่างน้อยหนึ่งคำ ไม่อย่างนั้นไลฟ์อะไรก็ตามของช่องนี้จะถูกดึงต่อ')
     out = body.get('out') or []
     if not isinstance(out, list) or not all(isinstance(i, str) and CLIP_ID_RE.match(i) for i in out):
         raise BadRequest('รายการปลายทางที่จะส่งออกเองไม่ถูกต้อง')
@@ -5467,7 +5509,7 @@ def save_relay_source(body, now=None):
             rec = {'id': uuid.uuid4().hex, 'last_fired': None, 'skipped': None, 'running': None, 'out_started': [], 'last': None}
             items.append(rec)
         rec.update(name=name, url=url, keywords=kws, at=at, days=days, wait_minutes=wait, max_hours=max_hours,
-                   repeat=bool(body.get('repeat')), out=out)
+                   repeat=bool(body.get('repeat')), follow=follow, out=out)
         note, key = None, relay_due(rec, now)
         if key:
             # The schedule fires on reaching a time, never because a form was saved inside the window.
@@ -5529,7 +5571,7 @@ def relay_status(run, status, text=None):
     run.update(status=status, text=text)
 
 
-def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, resume=None, day=None):
+def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, resume=None, day=None, follow=None, keep_out=None):
     """Admit one run. One relay stage, so one relay at a time. What the run is, is written to the
     source BEFORE its thread starts: a round that could not be saved does not run."""
     off = relay_off()
@@ -5545,10 +5587,11 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
             raise ClipError(f'กำลังดึง "{other["name"]}" อยู่ ดึงได้ทีละรายการ หยุดอันนั้นก่อน')
         state = resume or {'by': by, 'origin': origin or by, 'fired_at': now, 'chain': chain or now,
                            'picture_at': None, 'deadline': None,
-                           'video': None, 'out': list(src.get('out') or []) if out is None and auto else list(out or [])}
+                           'video': None, 'out': list(src.get('out') or []) if out is None and auto else list(out or []),
+                           'follow': follow}
         fields = {'running': state, 'last': None}
         if not resume:
-            fields['out_started'] = []
+            fields['out_started'] = list(keep_out or [])   # a follow round goes on with the outputs already on air
         if by == 'schedule':
             fields['last_fired'] = day or relay_due(src, now) or relay_today(now)   # the round the schedule saw, in the same save as the run
         src = set_source(sid, **fields)
@@ -5560,7 +5603,8 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
             'origin': state.get('origin') or state['by'],
             'fired_at': state['fired_at'], 'chain': state['chain'], 'picture_at': state.get('picture_at'),
             'deadline': state.get('deadline'), 'resumed': bool(resume and resume.get('picture_at')),
-            'next_info': None, 'refreshing': False, 'noise': 0, 'done': False, 'door': 0, 'note': None, 'drop_at': None}
+            'next_info': None, 'refreshing': False, 'noise': 0, 'done': False, 'door': 0, 'note': None, 'drop_at': None,
+            'follow': state.get('follow')}
         relay_unwarn(sid)
         if run['resumed'] and run['out'] and not src.get('out_started'):
             # the restart fell between the first picture and the outputs (or the run was held): said, not skipped
@@ -5568,7 +5612,7 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
                            'กด "เริ่มส่ง" ที่การ์ด Restream ถ้าต้องการ')
             set_warning(f'relayout:{sid}', f'Relay "{src.get("name")}": {run["held"]}')
         relay_event({'user': 'กดเริ่มดึง', 'schedule': 'เริ่มตามตารางเวลา', 'repeat': 'ครบเวลาแล้วดึงใหม่',
-                     }.get(state['by'], 'เริ่มดึง') + f' "{src.get("name")}"' + (' (ต่อจากก่อนแอปเริ่มใหม่)' if resume else ''))
+                     'follow': 'ไลฟ์ต้นทางจบ ค้นไลฟ์ใหม่หัวข้อเดียวกัน วันเดียวกัน แล้วดึงต่อ'}.get(state['by'], 'เริ่มดึง') + f' "{src.get("name")}"' + (' (ต่อจากก่อนแอปเริ่มใหม่)' if resume else ''))
         try:
             threading.Thread(target=run_relay, args=(sid,), daemon=True, name=f'relay-{sid[:8]}').start()
         except BaseException:
@@ -5738,7 +5782,7 @@ def run_relay(sid):
                                     else f'{run["text"]} (รอมา {wait_min:g} นาทีแล้ว)'))
                 return
             # not asking more often while YouTube cannot be asked: 1, 2, 4, 8 minutes apart
-            run['stop'].wait(RELAY_FIND_EVERY * min(2 ** max(unknowns - 1, 0), 8))
+            run['stop'].wait((RELAY_FOLLOW_EVERY if run.get('follow') and not unknowns else RELAY_FIND_EVERY) * min(2 ** max(unknowns - 1, 0), 8))
         link = f'https://www.youtube.com/watch?v={video["id"]}'
         set_warning(f'relayask:{sid}', None)
         if info is None:
@@ -6000,13 +6044,23 @@ def relay_finish(run, final, cut):
         with RESTREAM_LOCK:
             src = get_source(sid) or {}
             still = [i for i in src.get('out_started') or [] if (RELAY_STAGE, i) in RESTREAM_RUN]
-        if still:
+        # FOLLOW: the live it pulled is over (or its picture is gone for good) - the channel goes on in a new live
+        # (YouTube cuts a broadcast at 12 h, or the channel starts one after a break). A round that HAD its picture,
+        # not stopped by a person, not cut by its own hours: search the channel again for the same topic on the same
+        # day, and leave the outputs on air - they wait for the stage (10 min), the YouTube live keeps its link.
+        follow = None
+        if (src.get('follow') and status in ('ended', 'failed') and run.get('picture_at') and not cut
+                and not run['stop'].is_set() and time.time() - run['chain'] < RELAY_REPEAT_MAX * RELAY_HOUR):
+            v = run['video'] or {}
+            follow = {'exclude': v.get('id') if status == 'ended' else None, 'date': relay_title_date(v.get('title')),
+                      'day': relay_today(run['picture_at']), 'after': v.get('title')}
+        if still and not follow:
             # a planned end is the relay's doing (no alarm); a failed one is the system's (yellow bar)
             stop_restream(RELAY_STAGE, still, by='system' if status == 'failed' else 'relay',
                           reason={'ended': f'ต้นทางที่ดึงมา (Relay) จบ: {text}', 'stopped': 'หยุดดึงสัญญาณ (Relay) แล้ว',
                                   'failed': f'ตัวดึงสัญญาณ (Relay) ล้มเหลว: {text}'}[status])
         started = bool(src.get('out_started'))
-        if (cut and src.get('repeat') and not run['stop'].is_set()
+        if (not follow and cut and src.get('repeat') and not run['stop'].is_set()
                 and time.time() - run['chain'] < RELAY_REPEAT_MAX * RELAY_HOUR):
             # a destination someone stopped stays stopped: of what the relay started, only what still runs;
             # of a held round's list (the operator may have started and stopped them by hand), not those
@@ -6031,7 +6085,8 @@ def relay_finish(run, final, cut):
             except (OSError, ValueError):
                 # source_view shows "running in the file, no thread" as failed, so this is not silent
                 log.exception('relay %s: could not record that it ended (%s)', sid[:8], status)
-            relay_event({'ended': 'จบ: ', 'stopped': 'หยุดดึงแล้ว: ', 'failed': 'ล้มเหลว: '}[status] + text)
+            relay_event({'ended': 'จบ: ', 'stopped': 'หยุดดึงแล้ว: ', 'failed': 'ล้มเหลว: '}[status] + text
+                        + (' · ค้นไลฟ์ใหม่ต่อทันที (ตามไลฟ์ใหม่เมื่อต้นทางจบ)' if follow else ''))
             for k in ('relayask', 'relayout', 'relayflap'):
                 set_warning(f'{k}:{sid}', None)     # they were about a run that is over
             if status == 'failed':                  # the end of a run always goes out, in its own words
@@ -6047,6 +6102,11 @@ def relay_finish(run, final, cut):
         with RESTREAM_LOCK:
             RELAY_RUN.pop(sid, None)
         set_warning(f'relay:{sid}', f'Relay "{run["name"]}" จบรอบไม่สมบูรณ์ ({status}: {text}) ดู log ของ web')
+    if follow is not None:
+        try:
+            start_relay(sid, by='follow', chain=run['chain'], out=[], origin=run['origin'], follow=follow, keep_out=still)
+        except (ClipError, BadRequest, OSError, ValueError) as e:
+            relay_alarm(sid, f'Relay "{run["name"]}" ไลฟ์ต้นทางจบแล้วแต่ค้นไลฟ์ใหม่ต่อไม่ได้: {e}')
     if repeat_out is not None:
         try:
             start_relay(sid, by='repeat', chain=run['chain'], out=repeat_out, origin=run['origin'])

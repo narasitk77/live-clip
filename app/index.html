@@ -190,6 +190,8 @@
             <span>· ดึงนานสุด</span> <input type="number" id="ryMax" min="0.5" max="12" step="0.5"> <span>ชม.</span>
             <label><input type="checkbox" id="ryRepeat"> ครบแล้วตัด แล้วค้นและดึงใหม่ทันที</label>
           </div>
+          <div class="row"><label title="ช่องที่ถ่ายทอดต่อเนื่องแต่ YouTube ตัดไลฟ์ทุก 12 ชม. หรือเริ่มไลฟ์ใหม่หลังพัก: ช่องที่ส่งออกอยู่รอภาพต่อ ลิงก์ YouTube เดิม (ต้องมีคีย์เวิร์ด ใช้กับลิงก์ช่องเท่านั้น)"><input type="checkbox" id="ryFollow">
+            ไลฟ์ต้นทางจบหรือภาพตัด → ค้นไลฟ์ใหม่ของช่องทันที หัวข้อเดียวกัน (คีย์เวิร์ด) วันเดียวกัน (วันที่ในชื่อไลฟ์) แล้วดึงต่อ</label></div>
           <div class="row"><span>ส่งออกเองเมื่อภาพเข้าเวที:</span> <span id="ryOut"></span></div>
           <div class="row"><button class="primary" id="rySave">บันทึก</button> <button id="ryCancel">ยกเลิก</button>
             <span id="ryFormMsg" class="err"></span></div>
@@ -1368,7 +1370,7 @@ const RY = { idle: 'ไม่ได้ดึง', searching: 'กำลังค
   ended: 'จบแล้ว', stopped: 'หยุดแล้ว' };
 const RY_OFF = ['idle', 'failed'];                       // no run behind the row
 const RY_DAYS = ['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา'];   // the server counts Monday = 0
-const RY_BY = { user: 'กดเริ่มเอง', schedule: 'เริ่มตามตารางเวลา', repeat: 'ดึงรอบใหม่หลังครบเวลา' };
+const RY_BY = { user: 'กดเริ่มเอง', schedule: 'เริ่มตามตารางเวลา', repeat: 'ดึงรอบใหม่หลังครบเวลา', follow: 'ตามไลฟ์ใหม่หลังต้นทางจบ' };
 let ryEdit = null;     // id being edited, '' for a new one, null = form closed
 const ryFound = {};    // source id -> {cls, text} of its last "ลองค้น"
 function ryDests() { const st = state && state.restream && state.relay && state.restream.stages[state.relay.stage]; return (st && st.dests) || []; }
@@ -1404,6 +1406,7 @@ function renderRelay() {
       s.at.length ? `เริ่มเอง ${s.at.join(', ')} น. วัน ${s.days.map((d) => RY_DAYS[d]).join(' ')} (ค้นต่อได้อีก ${s.wait_minutes} นาที)` : 'ไม่ตั้งเวลา',
       s.at.length && s.next ? `รอบถัดไป ${rsDay(s.next * 1000)}` : '',
       `ดึงนานสุด ${s.max_hours} ชม.${s.repeat ? ' แล้วดึงใหม่' : ''}`,
+      s.follow ? 'ต้นทางจบ → ตามไลฟ์ใหม่หัวข้อและวันเดียวกัน' : '',
       run ? '' : s.out && s.out.length ? `ส่งออกเอง: ${ryOutNames(s).join(', ')}` : 'ไม่ส่งออกเอง'].filter(Boolean).join(' · ');
     const last = !run && s.last ? `ครั้งล่าสุด ${rsDay(s.last.at * 1000)} ${RY[s.last.status] || s.last.status}: ${s.last.text || ''}` : '';
     // what THIS run sends out and how each stands right now, not the saved plan and not a sentence from an hour ago
@@ -1499,6 +1502,7 @@ function ryOpenForm(s) {
   $('ryName').value = s ? s.name : ''; $('ryUrl').value = s ? s.url : ''; $('ryKw').value = s ? s.keywords.join(', ') : '';
   $('ryAt').value = s && s.at.length ? s.at[0] : ''; $('ryAtMore').value = s ? s.at.slice(1).join(', ') : ''; $('ryWait').value = s ? s.wait_minutes : 120; $('ryMax').value = s ? s.max_hours : 8;
   $('ryRepeat').checked = !!(s && s.repeat);
+  $('ryFollow').checked = !!(s && s.follow);
   const days = s && s.at.length ? s.days : [0, 1, 2, 3, 4];
   $('ryDays').innerHTML = RY_DAYS.map((d, i) => `<label><input type="checkbox" value="${i}" ${days.includes(i) ? 'checked' : ''}> ${d}</label>`).join(' ');
   const ds = ryDests().filter((d) => d.has_key), on = (s && s.out) || [];
@@ -1520,7 +1524,7 @@ $('rySave').onclick = async () => {
   try {
     const r = await ryApi('source', { id: ryEdit || undefined, name: $('ryName').value.trim(), url: $('ryUrl').value.trim(), keywords: $('ryKw').value,
       at: [$('ryAt').value, ...$('ryAtMore').value.split(/[,\s]+/)].filter(Boolean), days: picked('ryDays').map(Number), wait_minutes: $('ryWait').value, max_hours: $('ryMax').value,
-      repeat: $('ryRepeat').checked, out: picked('ryOut') });
+      repeat: $('ryRepeat').checked, follow: $('ryFollow').checked, out: picked('ryOut') });
     $('ryForm').hidden = true; ryEdit = null;
     $('ryMsg').textContent = r.note || '';
     await loadState();
