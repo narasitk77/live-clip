@@ -6391,6 +6391,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(404, 'no thumbnail')
                 return self.send(200, raw, 'image/png' if raw[:4] == b'\x89PNG' else 'image/jpeg',
                                  {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+            if path == '/logo-builtin.png':     # the picture on the page's "THE STANDARD" choice (missing = 404, the button says it)
+                try:
+                    return self.send(200, LOGO_BUILTIN.read_bytes(), 'image/png', {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+                except FileNotFoundError:
+                    return self.send(404, 'no built-in logo')
             if len(parts) == 3 and parts[0] == 'logo' and NAME_RE.match(parts[1]) and parts[2] in ('preview.png', 'live.jpg'):
                 try:
                     raw = logo_live(parts[1]) if parts[2] == 'live.jpg' else logo_paths(parts[1])[2].read_bytes()

@@ -227,7 +227,10 @@
             </div>
             <div style="flex:1;min-width:240px">
               <div class="row"><span>ไฟล์ PNG</span> <input type="file" id="lgFile" accept="image/png">
-                <span class="dim">หรือ</span> <button id="lgBuiltin" title="โลโก้ THE STANDARD ตัวหนังสือขาว แถบแดง พื้นโปร่งใส ที่ติดมากับโปรแกรม">ใช้โลโก้ THE STANDARD</button></div>
+                <span class="dim">หรือเลือก</span>
+                <button id="lgBuiltin" title="โลโก้ THE STANDARD ที่ติดมากับโปรแกรม (ตัวหนังสือขาว แถบแดง พื้นโปร่งใส) กดเพื่อตั้งเป็นโลโก้ของเวทีนี้ตามมุมและขนาดด้านล่าง"
+                  style="display:inline-flex;align-items:center;gap:8px;background:#3a3f47"><img id="lgBuiltinImg" src="logo-builtin.png" alt="THE STANDARD" style="height:28px"
+                  onerror="this.replaceWith(Object.assign(document.createElement('span'), {className: 'err', textContent: 'ไม่พบไฟล์โลโก้ในโปรแกรม'}))"> ใช้โลโก้นี้</button></div>
               <div class="row"><span>มุม</span>
                 <select id="lgCorner"><option value="tr">บนขวา</option><option value="tl">บนซ้าย</option><option value="br">ล่างขวา</option><option value="bl">ล่างซ้าย</option></select>
                 <span>กว้าง</span> <input type="number" id="lgSize" min="4" max="30" value="12" style="width:64px"> <span>% ของภาพ</span></div>
