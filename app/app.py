@@ -2387,7 +2387,7 @@ def save_logo(stage, body):
             os.replace(tmp_png, png)
             os.replace(tmp_prev, prev)
             os.replace(tmp_js, js)
-            rs_event(stage, 'โลโก้', f'บันทึกโลโก้{" THE STANDARD" if data is None and body.get("builtin") else ""}ของเวที '
+            rs_event(stage, 'โลโก้', f'บันทึกโลโก้{" THE STANDARD " if data is None and body.get("builtin") else ""}ของเวที '
                                     f'({w}x{h}, มุม{LOGO_CORNERS[corner]}, กว้าง {size}% ของภาพ)')
     finally:
         for f in (tmp_png, tmp_prev, tmp_js):
