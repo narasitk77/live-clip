@@ -545,13 +545,30 @@ def main():
     until(lambda: dest(da)['status'] in ('connecting', 'streaming'), what='the relay\'s own output')
     until(lambda: (view(sf)['video'] or {}).get('id') == V2 and view(sf)['status'] == 'pulling', timeout=12, what='the new live, followed')
     v = view(sf)
-    assert v['by'] == 'follow', v
+    assert v['by'] == 'follow' and v['run_out'] == [da], f'the outputs it carries are shown as its own: {v}'
     first = pulls()[-1][pulls()[-1].index('-i') + 1]
     assert f'/id/{V2}/' in app.RELAY_PL[first.rsplit('/', 1)[1].removesuffix('.m3u8')]['url'], 'the new live, not the one that ended'
     assert (STAGE, da) in app.RESTREAM_RUN and da in app.get_source(sf)['out_started'], 'the output stayed on air, still the relay\'s'
     log = [e['text'] for e in app.rs_log(STAGE)]
     assert any('ค้นไลฟ์ใหม่ต่อทันที' in t for t in log) and any(FOLLOWED in t for t in log), log[-6:]
+    assert any(t.startswith('ตามไลฟ์ใหม่แล้ว') and 'YouTube' in t for t in log), 'said as what it is: a new live on the outputs on air'
+    assert not any('ยังไม่ได้ส่งออกไปไหน' in t for t in log[-4:])
     end(sf)
+    # two lives of the same topic and day: nobody picks for the outputs on air - not pulled, said, searched on
+    plan(find=[LIVE_NOW, {'rc': 0, 'out': rows((V1, 'was_live', SITTING), (V3, 'is_live', '[Live] สรุปการประชุมสภา | 26 พ.ย. 69'),
+                                              (V2, 'is_live', FOLLOWED))}],
+         resolve=[resolved(), resolved(live=False), resolved(V2, title=FOLLOWED)], pull=['air1.5', 'air0.01', 'hang'])
+    app.start_relay(sf, auto=True)
+    until(lambda: view(sf)['by'] == 'follow' and 'ไม่รู้ว่าอันไหน' in (view(sf)['text'] or ''), timeout=12, what='the "which one?"')
+    assert len(pulls()) == 2 and 'ไม่รู้ว่าอันไหน' in app.WARNINGS.get(f'relayout:{sf}', ''), 'no third pull, and the yellow bar says why'
+    assert (STAGE, da) in app.RESTREAM_RUN, 'the outputs wait for a person, untouched'
+    end(sf)
+    # a picture that never held (seconds, then drops) is not a live to follow: the run fails, no new round
+    plan(find=[LIVE_NOW], resolve=[resolved()], pull=['air0.3', 'air0.3', 'air0.3', 'air0.3'])
+    app.start_relay(sf, auto=False)
+    until(lambda: sf not in app.RELAY_RUN, timeout=20, what='the give-up of a flapping pull')
+    time.sleep(0.3)
+    assert view(sf)['last']['status'] == 'failed' and sf not in app.RELAY_RUN, 'it does not follow the same video again'
     assert dest(da)['status'] == 'stopped', 'Stop of the following run stops the output it carried'
     # a run that never had its picture does not follow (no loop of empty searches)
     plan(find=[LIVE_NOW], resolve=[resolved()], pull=['silent'])
