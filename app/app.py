@@ -5979,7 +5979,8 @@ def relay_first_picture(run, video, info, link):
     elif run.get('follow'):
         with RESTREAM_LOCK:
             names = {d['id']: d.get('name') for d in load_dests(RELAY_STAGE)}
-        on_air = [names.get(i, i) for i in run.get('carried') or [] if (RELAY_STAGE, i) in RESTREAM_RUN]
+            # every output of the stage sends what reaches it, the ones started by hand too
+            on_air = [names.get(i, i) for (st, i) in RESTREAM_RUN if st == RELAY_STAGE]
         said = (f'ตามไลฟ์ใหม่แล้ว (ต้นทางเดิมจบ): {video["title"]} {link} ({info["height"]}p) · '
                 + (f'ส่งต่อทางช่องที่ออกอากาศอยู่: {", ".join(map(str, on_air))}' if on_air else 'ไม่มีช่องที่ส่งออกอยู่'))
         relay_event(said)
@@ -6060,7 +6061,7 @@ def relay_auto_out(run, link):
 def relay_finish(run, final, cut):
     """The one way a run ends: its outputs first (with the true reason), then the record, then the word."""
     sid, (status, text) = run['id'], final
-    repeat_out = None
+    repeat_out, follow, still, follow_err = None, None, [], None
     try:
         with RESTREAM_LOCK:
             src = get_source(sid) or {}
@@ -6069,7 +6070,6 @@ def relay_finish(run, final, cut):
         # (YouTube cuts a broadcast at 12 h, or the channel starts one after a break). A round that HAD its picture,
         # not stopped by a person, not cut by its own hours: search the channel again for the same topic on the same
         # day, and leave the outputs on air - they wait for the stage (10 min), the YouTube live keeps its link.
-        follow = None
         if (src.get('follow') and status in ('ended', 'failed') and run.get('proven') and not cut
                 and not run['stop'].is_set() and time.time() - run['chain'] < RELAY_REPEAT_MAX * RELAY_HOUR):
             v = run['video'] or {}
@@ -6117,17 +6117,36 @@ def relay_finish(run, final, cut):
                 notify(f'Relay "{run["name"]}" {"จบ" if status == "ended" else "หยุดแล้ว"}: {text}{tail}')
             run['done'] = True
             RELAY_RUN.pop(sid, None)
+            if follow is not None:
+                # Handed over inside the lock that ended this run (an RLock): stop_relay sees the old run (its Stop
+                # is seen here and wins) or the new one (its Stop stops the carried outputs), never neither.
+                keep = [i for i in still if (RELAY_STAGE, i) in RESTREAM_RUN]
+                if run['stop'].is_set():
+                    follow, follow_err = None, 'มีคนกดหยุดระหว่างจบรอบ'
+                else:
+                    try:
+                        start_relay(sid, by='follow', chain=run['chain'], out=[], origin=run['origin'], follow=follow, keep_out=keep)
+                    except Exception as e:  # noqa: BLE001 - whatever it is, the outputs must not stay on air ownerless
+                        follow, follow_err = None, f'{type(e).__name__}: {e}'
+                        log.exception('relay %s: the follow round could not start', sid[:8])
     except Exception:  # noqa: BLE001
         log.exception('relay %s: could not finish cleanly', sid[:8])
         run['done'] = True
         with RESTREAM_LOCK:
             RELAY_RUN.pop(sid, None)
         set_warning(f'relay:{sid}', f'Relay "{run["name"]}" จบรอบไม่สมบูรณ์ ({status}: {text}) ดู log ของ web')
-    if follow is not None:
-        try:
-            start_relay(sid, by='follow', chain=run['chain'], out=[], origin=run['origin'], follow=follow, keep_out=still)
-        except (ClipError, BadRequest, OSError, ValueError) as e:
-            relay_alarm(sid, f'Relay "{run["name"]}" ไลฟ์ต้นทางจบแล้วแต่ค้นไลฟ์ใหม่ต่อไม่ได้: {e}')
+        if follow is not None and sid not in RELAY_RUN:
+            follow, follow_err = None, 'จบรอบไม่สมบูรณ์'    # no new round from a broken end: the outputs are stopped below
+    if follow_err:
+        # a follow that was decided but did not happen: what it kept on air stops now, with the reason
+        left = [i for i in still if (RELAY_STAGE, i) in RESTREAM_RUN]
+        if left:
+            stop_restream(RELAY_STAGE, left, by='system',
+                          reason='หยุดดึงสัญญาณ (Relay) แล้ว' if follow_err == 'มีคนกดหยุดระหว่างจบรอบ'
+                          else f'ตัวดึงสัญญาณ (Relay) ตามไลฟ์ใหม่ไม่ได้ ({follow_err}) จึงหยุดช่องที่รอภาพไว้')
+        if follow_err and follow_err != 'มีคนกดหยุดระหว่างจบรอบ':
+            relay_alarm(sid, f'Relay "{run["name"]}" ไลฟ์ต้นทางจบแล้วแต่ค้นไลฟ์ใหม่ต่อไม่ได้ ({follow_err})'
+                        + (f' · หยุดช่องที่รอภาพไว้แล้ว {len(left)} ช่อง' if left else ''))
     if repeat_out is not None:
         try:
             start_relay(sid, by='repeat', chain=run['chain'], out=repeat_out, origin=run['origin'])
