@@ -226,7 +226,8 @@
               <div id="lgPrevNote" class="dim"></div>
             </div>
             <div style="flex:1;min-width:240px">
-              <div class="row"><span>ไฟล์ PNG</span> <input type="file" id="lgFile" accept="image/png"></div>
+              <div class="row"><span>ไฟล์ PNG</span> <input type="file" id="lgFile" accept="image/png">
+                <span class="dim">หรือ</span> <button id="lgBuiltin" title="โลโก้ THE STANDARD ตัวหนังสือขาว แถบแดง พื้นโปร่งใส ที่ติดมากับโปรแกรม">ใช้โลโก้ THE STANDARD</button></div>
               <div class="row"><span>มุม</span>
                 <select id="lgCorner"><option value="tr">บนขวา</option><option value="tl">บนซ้าย</option><option value="br">ล่างขวา</option><option value="bl">ล่างซ้าย</option></select>
                 <span>กว้าง</span> <input type="number" id="lgSize" min="4" max="30" value="12" style="width:64px"> <span>% ของภาพ</span></div>
@@ -856,7 +857,7 @@ function renderLogo(stage, st) {
   else if ($('lgPrev').getAttribute('src') !== want) $('lgPrev').setAttribute('src', want);
   $('lgPrevNote').textContent = !lg.has ? '' : lgLive ? 'ภาพที่กำลังออกจริงจากตัวใส่โลโก้ (ภาพนิ่ง ณ ตอนกดปุ่ม)'
     : 'ตัวอย่างตำแหน่งและขนาดบนพื้นเทา วาดโดย ffmpeg ของเซิร์ฟเวอร์ด้วยสูตรเดียวกับตอนออกอากาศ (ไม่ใช่ภาพจากเวที)';
-  $('lgSave').disabled = $('lgRemove').disabled = busy || stateStale;
+  $('lgSave').disabled = $('lgRemove').disabled = $('lgBuiltin').disabled = busy || stateStale;
   $('lgSave').title = $('lgRemove').title = busy ? 'โลโก้ถูกล็อกระหว่างที่มีช่องใส่โลโก้กำลังส่ง' : '';
   $('lgRemove').hidden = !lg.has;
   $('lgLive').hidden = !(enc && enc.status === 'streaming');
@@ -864,20 +865,22 @@ function renderLogo(stage, st) {
   else if (lgEnc) { if ($('lgMsg').textContent === lgEnc) $('lgMsg').textContent = ''; lgEnc = ''; }   // recovered: its word goes (a save's message stays)
 }
 const lgRead = (file) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = () => no(new Error('อ่านไฟล์ไม่ได้')); r.readAsDataURL(file); });
-$('lgSave').onclick = async () => {
-  const msg = $('lgMsg'), file = $('lgFile').files[0], size = Number($('lgSize').value);
+const lgSend = async (builtin) => {      // builtin: THE STANDARD's logo that ships with the program, not the chosen file
+  const msg = $('lgMsg'), file = builtin ? null : $('lgFile').files[0], size = Number($('lgSize').value);
   msg.textContent = '';
   if (file && file.size > 1048576) { msg.textContent = 'ไฟล์โลโก้ใหญ่เกิน 1 MB'; return; }
   if (!Number.isInteger(size) || size < 4 || size > 30) { msg.textContent = 'ขนาดโลโก้ต้องเป็นจำนวนเต็ม 4 ถึง 30 (% ของความกว้างภาพ)'; return; }
-  $('lgSave').disabled = true;
+  $('lgSave').disabled = $('lgBuiltin').disabled = true;
   try {
-    const r = await rsApi('logo', { corner: $('lgCorner').value, size, ...(file ? { data: await lgRead(file) } : {}) });
+    const r = await rsApi('logo', { corner: $('lgCorner').value, size, ...(builtin ? { builtin: true } : file ? { data: await lgRead(file) } : {}) });
     lgFor = null;
     await loadState();
     msg.textContent = (r && r.note) || '';
   } catch (e) { msg.textContent = e.message; }
-  finally { $('lgSave').disabled = false; }
+  finally { $('lgSave').disabled = $('lgBuiltin').disabled = false; renderRestream(); }
 };
+$('lgSave').onclick = () => lgSend(false);
+$('lgBuiltin').onclick = () => lgSend(true);
 $('lgRemove').onclick = async () => {
   const stage = rsStage(), ticked = rsDests().filter((d) => d.logo).map((d) => d.name);
   if (!confirm(`ลบโลโก้ของเวที ${stage.toUpperCase()}?` + (ticked.length ? `\nช่องที่ติ๊กใส่โลโก้ไว้ (${ticked.join(', ')}) จะเริ่มส่งไม่ได้จนกว่าจะตั้งโลโก้ใหม่หรือเอาติ๊กออก` : ''))) return;

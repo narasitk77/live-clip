@@ -2,7 +2,7 @@
 shared by every ticked destination). Fake ffmpegs and a fake MediaMTX: no network, no ffmpeg. What only a real
 ffmpeg can show (the picture, the pace of the feed, a resolution change) is in the README's measured notes.
 Run: python test_logo.py"""
-import base64, json, os, re, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, hashlib, json, os, re, struct, subprocess, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
 tmp = Path(tempfile.mkdtemp())
@@ -311,6 +311,21 @@ def main():
     (app.LOGOS / 'fresh.png').unlink()
     assert 'ยังไม่มีโลโก้' in (app.restream_state([])['stages']['fresh']['logo']['error'] or '')
     assert '0 ไบต์' in refused(lambda: app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'data': ''}))
+    app.save_logo('fresh', {'remove': True})
+    assert not list(app.LOGOS.glob('*'))
+    # THE STANDARD's logo ships with the program: one click saves it through the same checks and the same render
+    n = len(renders())
+    v = app.save_logo('fresh', {'corner': 'br', 'size': 10, 'builtin': True})
+    assert v['has'] and (v['corner'], v['size'], v['w'], v['h'], v['alpha']) == ('br', 10, 1250, 417, True) and v['note'] is None, v
+    assert (app.LOGOS / 'fresh.png').read_bytes() == app.LOGO_BUILTIN.read_bytes() and len(renders()) == n + 1
+    assert any('บันทึกโลโก้ THE STANDARD' in t for t in texts('fresh')), texts('fresh')
+    assert app.logo_conf('fresh')['sha256'] == hashlib.sha256(app.LOGO_BUILTIN.read_bytes()).hexdigest()
+    app.save_logo('fresh', {'corner': 'tr', 'size': 12, 'builtin': True, 'data': b64(good)})     # a file sent wins
+    assert (app.LOGOS / 'fresh.png').read_bytes() == good
+    real, app.LOGO_BUILTIN = app.LOGO_BUILTIN, tmp / 'no-such-logo.png'     # not in the image: said, nothing changed
+    assert 'THE STANDARD' in refused(lambda: app.save_logo('fresh', {'corner': 'bl', 'size': 12, 'builtin': True}))
+    app.LOGO_BUILTIN = real
+    assert (app.LOGOS / 'fresh.png').read_bytes() == good and app.logo_view('fresh')['corner'] == 'tr'
     app.save_logo('fresh', {'remove': True})
     assert not list(app.LOGOS.glob('*'))
     v = app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(good)})

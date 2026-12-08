@@ -1221,6 +1221,7 @@ LOGO_MAX_BYTES, LOGO_MAX_PX = 1 << 20, 2048
 LOGO_CORNERS = {'tl': 'บนซ้าย', 'tr': 'บนขวา', 'bl': 'ล่างซ้าย', 'br': 'ล่างขวา'}
 LOGO_SIZE = (4, 30)                # % of the picture's width
 LOGO_FFMPEG = ['ffmpeg']           # test_logo.py swaps in a fake
+LOGO_BUILTIN = HERE / 'logo-thestandard.png'   # THE STANDARD's logo, in the image: one click instead of an upload
 LOGO_RUN = {}                      # stage -> its logo encoder (RESTREAM_LOCK)
 LOGO_LIVE = {}                     # stage -> (when, jpeg): the last frame of the feed grabbed for the page (LOCK)
 
@@ -2351,6 +2352,11 @@ def save_logo(stage, body):
             raise BadRequest('ไฟล์โลโก้ว่างเปล่า (0 ไบต์) เลือกไฟล์ใหม่')
         if len(raw) > LOGO_MAX_BYTES:
             raise BadRequest(f'ไฟล์โลโก้ใหญ่เกิน {LOGO_MAX_BYTES >> 20} MB')
+    elif body.get('builtin'):
+        try:
+            raw = LOGO_BUILTIN.read_bytes()
+        except FileNotFoundError:
+            raise ClipError(f'ไม่พบโลโก้ THE STANDARD ในโปรแกรม ({LOGO_BUILTIN.name}) อัปโหลดไฟล์เองแทน')
     else:
         try:
             raw = png.read_bytes()
@@ -2381,7 +2387,8 @@ def save_logo(stage, body):
             os.replace(tmp_png, png)
             os.replace(tmp_prev, prev)
             os.replace(tmp_js, js)
-            rs_event(stage, 'โลโก้', f'บันทึกโลโก้ของเวที ({w}x{h}, มุม{LOGO_CORNERS[corner]}, กว้าง {size}% ของภาพ)')
+            rs_event(stage, 'โลโก้', f'บันทึกโลโก้{" THE STANDARD" if data is None and body.get("builtin") else ""}ของเวที '
+                                    f'({w}x{h}, มุม{LOGO_CORNERS[corner]}, กว้าง {size}% ของภาพ)')
     finally:
         for f in (tmp_png, tmp_prev, tmp_js):
             try:
