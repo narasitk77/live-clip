@@ -870,6 +870,8 @@ const lgSend = async (builtin) => {      // builtin: THE STANDARD's logo that sh
   msg.textContent = '';
   if (file && file.size > 1048576) { msg.textContent = 'ไฟล์โลโก้ใหญ่เกิน 1 MB'; return; }
   if (!Number.isInteger(size) || size < 4 || size > 30) { msg.textContent = 'ขนาดโลโก้ต้องเป็นจำนวนเต็ม 4 ถึง 30 (% ของความกว้างภาพ)'; return; }
+  const cur = ((state.restream.stages[rsStage()] || {}).logo) || {};    // one click must not silently replace an uploaded logo
+  if (builtin && cur.has && !confirm(`แทนที่โลโก้ปัจจุบันของเวที ${rsStage().toUpperCase()} (${cur.w}x${cur.h}) ด้วยโลโก้ THE STANDARD?\nไฟล์เดิมจะไม่ถูกเก็บไว้ ถ้าจะใช้อีกต้องอัปโหลดใหม่`)) return;
   $('lgSave').disabled = $('lgBuiltin').disabled = true;
   try {
     const r = await rsApi('logo', { corner: $('lgCorner').value, size, ...(builtin ? { builtin: true } : file ? { data: await lgRead(file) } : {}) });
