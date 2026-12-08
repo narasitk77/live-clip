@@ -247,7 +247,8 @@ def main():
     v = view('main', yt)
     assert v['status'] == 'streaming' and v['armed'] and v['air'] > 0.2 and v['idle'] < 0.2, v
     argv = calls(KY)[0]
-    assert argv[argv.index('-i') + 1] == 'srt://mediamtx:8890?streamid=read:main:liveclip:mtx-secret-pass', argv
+    assert argv[argv.index('-i') + 1] == 'srt://mediamtx:8890?streamid=read:main:liveclip:mtx-secret-pass&latency=1000000', \
+        'a late packet is waited for 1 s, not dropped at 120 ms (a broken frame on air)'
     assert '-rtsp_transport' not in argv and argv[argv.index('-rw_timeout') + 1] == '10000000', 'SRT keeps the encoder\'s A/V timing'
     assert argv[argv.index('-c') + 1] == 'copy' and argv[-1] == YT and argv[argv.index('-rtmp_playpath') + 1] == KY
     assert argv[argv.index('-tls_verify') + 1] == '1' and '-re' not in argv

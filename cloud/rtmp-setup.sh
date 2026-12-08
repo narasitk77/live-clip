@@ -34,7 +34,7 @@ setenv() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else prin
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 setenv PUBLIC_HOST "$HOST"
 setenv SRT_PUBLIC_HOST "$HOST"
-setenv IMAGE_TAG sha-25c3c30   # relay reads a widened playlist (30 segments) + pulls unpaced + logo on restream, THE STANDARD logo built in (8 Dec 2026); mediamtx/ unchanged since sha-17b28b5
+setenv IMAGE_TAG sha-94fab7d   # SRT latency 1 s inside the box, player recovers its message + relay widened playlist, unpaced + logo on restream, THE STANDARD logo built in (8 Dec 2026); mediamtx/dvr.sh: SRT latency 1 s (sha-94fab7d)
 setenv COMPOSE_FILE docker-compose.cloud.yml:docker-compose.rtmp.yml
 for v in MAIN_PUBLISH_PASS XSTAGE_PUBLISH_PASS RELAY_PUBLISH_PASS; do
   [ -n "$(val "$v")" ] || setenv "$v" "$(gen 32)"

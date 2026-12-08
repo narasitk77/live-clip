@@ -56,10 +56,11 @@ fi
 buf=$(read_buffer)
 # Probe long enough to see the first keyframe of a 2 s GOP (1 s missed it with OBS). The
 # probe time also shifts PROGRAM-DATE-TIME later by the same amount; player and cutter both
-# use those same timestamps, so clips stay exact.
+# use those same timestamps, so clips stay exact. latency=1 s: a packet late by more than libsrt's
+# 120 ms default is dropped, a hole in the recording (and in what the page plays).
 ffmpeg -nostdin -hide_banner -loglevel warning \
   -analyzeduration 3000000 -probesize 10000000 \
-  -i "srt://127.0.0.1:8890?streamid=read:$MTX_PATH" \
+  -i "srt://127.0.0.1:8890?streamid=read:$MTX_PATH&latency=1000000" \
   -map '0:v?' -map '0:a?' -c copy \
   -f hls -hls_time "$SEG" -hls_list_size $((buf * 60 / SEG)) \
   -hls_flags delete_segments+append_list+program_date_time+omit_endlist+temp_file+independent_segments \
