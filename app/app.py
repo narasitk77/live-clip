@@ -5579,9 +5579,12 @@ def relay_cmd(info):
     host = urlparse(MEDIAMTX_API).hostname
     urls = info['urls']
     cmd = RELAY_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2']
-    # Paced at the speed of the programme, but free to catch up: plain -re catches up at 1.05x only, and
-    # a reader that waits a moment for every 1 s segment then falls behind for good (0.7x, measured).
-    pace = ['-rw_timeout', '15000000', '-readrate', '1', '-readrate_catchup', '10']
+    # NOT paced (no -re, no -readrate): a live playlist paces itself. The parliament channel lists only 3
+    # segments of 1 s; a reader held to real time asks for the next playlist late, finds the segment it
+    # wanted already gone and skips it: 8 Dec 2026, on air, 1 s of picture AND sound lost every 3 s
+    # (-readrate 1 -readrate_catchup 10). The same pull unpaced, measured on the same live: 0 gaps.
+    # (Plain -re was worse still: 1.05x catch-up, then behind for good.)
+    pace = ['-rw_timeout', '15000000']
     if len(urls) > 1:
         # The AUDIO is opened first. ffmpeg opens its inputs one after the other, each at the live edge of
         # that moment, so the second starts 1-2 s after the first. Video first, those seconds are video
