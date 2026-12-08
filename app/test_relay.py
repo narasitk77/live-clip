@@ -292,7 +292,24 @@ def slot(day, hh, mm=0):
     return f'{app.relay_today(at(day, hh, mm))} {hh:02d}:{mm:02d}'
 
 
+def widen_scene():
+    """YouTube's three newest segments become the last RELAY_WINDOW, addressed by number; any other shape passes."""
+    seg = 'https://rr1.googlevideo.com/videoplayback/id/x.1/itag/96/sq/{}/dur/1.000/file/seg.ts'
+    yt = ('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:4457\n'
+          + ''.join(f'#EXTINF:1.0,\n{seg.format(n)}\n' for n in (4457, 4458, 4459)))
+    w = app.relay_pl_widen(yt, window=30).splitlines()
+    urls = [l for l in w if l.startswith('http')]
+    assert urls == [seg.format(n) for n in range(4430, 4460)], urls[:2]
+    assert '#EXT-X-MEDIA-SEQUENCE:4430' in w and w.count('#EXT-X-TARGETDURATION:1') == 1 and '#EXTINF:1.000,' in w, w[:6]
+    assert app.relay_pl_widen(yt.replace('/sq/', '/q/')) == yt.replace('/sq/', '/q/'), 'no /sq/N/: passed on as it came'
+    ended = yt + '#EXT-X-ENDLIST\n'
+    assert app.relay_pl_widen(ended) == ended, 'an ended live: nothing invented after it'
+    assert len([l for l in app.relay_pl_widen(yt.replace('4457', '1').replace('4458', '2').replace('4459', '3'), 30).splitlines()
+                if l.startswith('http')]) == 4, 'never below segment 0'
+
+
 def main():
+    widen_scene()
     # ---- off until the server is set up for it ----
     assert 'RESTREAM_PIN' in app.relay_off(), 'no PIN: off'
     app.RESTREAM_PIN = 'test-pin-abc123'
@@ -439,7 +456,9 @@ def main():
     assert '-readrate' not in cmd and '-readrate_catchup' not in cmd and '-re' not in cmd and cmd[cmd.index('-isync') + 1] == '0' and '-shortest' in cmd, \
         'two inputs: the audio is aligned to the video\'s clock, and one of them ending ends the pull'
     assert cmd.index('-isync') > cmd.index('-i'), '-isync belongs to the second input'
-    assert '/itag/234/' in cmd[cmd.index('-i') + 1] and cmd[cmd.index('-map') + 1] == '1:v:0', \
+    first = cmd[cmd.index('-i') + 1]
+    assert first.startswith('http://127.0.0.1:') and '/relaypl/' in first, 'ffmpeg reads the widened copy of the playlist'
+    assert '/itag/234/' in app.RELAY_PL[first.rsplit('/', 1)[1].removesuffix('.m3u8')]['url'] and cmd[cmd.index('-map') + 1] == '1:v:0', \
         'the audio is opened first: seconds of video alone at the head of the stream make MediaMTX close the connection'
     assert cmd.index('-probesize') < cmd.index('-i') and cmd[cmd.index('-probesize') + 1] == '8192'
     assert cmd.index('-analyzeduration') < cmd.index('-i') and cmd[cmd.index('-analyzeduration') + 1] == '200000', \
