@@ -106,6 +106,86 @@ Run each with `docker run --rm --network none -v <dir>:/w -w /w --entrypoint pyt
 - `run_push`: "timestamp discontinuity" / "corrupt input packet" are now expected to be **0**, so any count is a fault signal. Log it loudly, not at 1/100/1000.
 - `-hls_segment_options` instead of `-hls_ts_options`.
 
+### 2b, continued (9 Dec, after the end-to-end test): smooth delivery, the audio hole at a drop, filler cost
+
+**Overrides section 3's "Rules" and step 2's `canvas_tick` / `canvas_publish` text.** An end-to-end test (MediaMTX stack,
+a ticked push to a local RTMP sink, 10 stage drops) found the push's 'ไม่เรียบ' at 50 in 18 min (stalls of 0.4–2.3 s then
+bursts), an audio hole of 51–197 ms at every live→hold switch, and fillers falling behind real time under load.
+
+Measured on ffmpeg 9.1 (image built from this branch, arm64, `--network none`):
+- **Why the push ran dry.** A push reads from 3 pieces back, at real time from the moment it connects (`-live_start_index
+  -3`, `-readrate 1`, plus ffmpeg's 0.5 s initial burst), whatever the canvas does afterwards. Its margin is therefore
+  `(3 pieces − 0.5) + e(t) − e(connect)`, e = published edge − now. e swung from +6.3 (an instance's start burst published
+  at once) to +0.5 on the slate (−2.7 under load): every push that joined during an instance ran dry on the slate.
+  **The level of e changes no push's margin, only its swing does** (sim: identical numbers for a lead of 1, 3 or 6 s).
+- **noise bsf in the copy remux** (`docs/canvas/bsf_timeline.py`): with `-copyts -output_ts_offset X`, a `drop=`
+  expression's `pts` is on the **input** timeline (before the offset), `tb` = 1/90000; `n` counts each stream's packets
+  from 0 in file order. An output `-to` is on the input timeline too and keeps an audio packet that straddles it.
+- **Cost of one publish** (`docs/canvas/publish_cost.py`, a 1.92 s 1080p piece at 4.5 Mbit/s): ffprobe ~70 ms, copy remux
+  ~70 ms idle; with `--cpus 2` and two 1080p x264 encodes alongside: probe ~95 ms, remux median 0.1–0.8 s, max 1.6 s.
+  It is per process, not per second of video (a 0.96 s piece costs the same). Done at the moment a piece is due, all of
+  it comes off every push's margin.
+- **The EOF audio hole:** at EOF an instance's last segment can carry 50–200 ms more picture than sound (the end-to-end
+  test; reproduced here with a source whose sound stops 150 ms early: 4–5 frames over). Inside an instance segments end
+  together (a segment is whole AAC frames: 48 frames at 25 fps = 90, 64 at 30 = 100).
+
+The rule now (`docs/canvas/tick_sim.py`, ported to `app.canvas_tick` as is; `canvas_tick` gets `e − CANVAS_LEAD`):
+- **Gate:** every piece, live or filler, goes out only while e < `CANVAS_LEAD` (env, default 3). Live pieces wait in the
+  instance's queue, fillers likewise; e sits in [lead − tick, lead + one piece] in every state.
+- **Relative thresholds:** cut `late` at lead − 1.5 (`CANVAS_LATE` 1.5, was 2: the push's budget), and what replaces it
+  goes out in the same tick; speculative hold at lead − 0.5; hold wait until lead − 1.5. `ahead` = more than
+  `CANVAS_AHEAD` (10) s waiting in the instance's queue (an instance start burst of ~6 s only waits).
+- **Anchor:** real time for the canvas starts at its first feed, the piece just published being the one playing. A fixed
+  anchor would wait for content an instance with no start burst never delivers (and cut it "late"), or hold back what the
+  first push already counts on after a big burst.
+- **Fillers are one instance segment long** (one GOP: 1.92 s at 25 fps, 2.13 s at 30). With half-length fillers a push that
+  joins on the slate starts only ~2.9 s back and the slate's own steps leave it ~1.2 s, nothing for a slow filler.
+- **The next piece is re-timed ahead, off the tick** (`canvas_stage`): the head of the queue, or the filler the rule would
+  pick when no instance delivers. The gate then lands it with a rename. Its key is (seq, frames so far, path, size,
+  mtime_ns, last-piece flag); a different next piece replaces it and its file is removed, never aired; a stage that
+  failed raises at the gate like any failed piece.
+- **Each filler is probed once** (`canvas_probe`, an `lru_cache` keyed by path, size, mtime_ns; live pieces bypass it).
+- **Ends trimmed together** (`canvas_retime`): the longer stream's last packets are dropped with `noise=drop=gte(n,K)` so
+  that sound and picture end within half an AAC frame - the picture's always, the sound's only on a filler or an
+  instance's last piece (inside an instance the next segment carries that sound on). T advances by the frames kept; the
+  hold is rendered from the published (trimmed) piece. `canvas_enc` adds `-bf 0` (ultrafast has none anyway) so the
+  last packets in file order are the last frames. An instance's last piece with no sound left is not aired (logged);
+  any other piece without sound is a fault.
+- **Connect guard:** `logo_feed` makes a push wait (2–6 s, right after a drop only) while the 3 pieces it would start from
+  include an instance's short last piece (sum < 3 × the longest − 0.5 s): from a 0.05 s piece it would have ~2 s less to
+  go on for as long as it runs.
+- **Stuck** = the edge `CANVAS_STUCK` (4) s under the lead (was: 4 s behind real time).
+
+Sim (`tick_sim.py`, a push connecting at every moment after the first feed, margin ≥ 1 s asserted): the old rule (with
+its half-length fillers) in the same harness stays under 1 s in 12 of 14 scenarios and runs a push dry in 8 (freeze,
+0.9x instance, flapping, 10 drops, the three 0.7x filler cases, load: down to −11.2 s at 25 fps); only "steady" and "no
+start burst" pass. The new rule: ≥ 1.0 s everywhere (lowest: slow hold render 3 s / freeze / 0.9x instance 1.52–1.58 s at 25 fps); fillers at
+0.7x real time for 3 s starting anywhere from 4 s into an outage ≥ 1.49 s (25 fps) / 2.62 s (30 fps). **Limit:** 0.7x
+inside the first ~4 s of an outage, before its first filler can be re-timed ahead (the hold must be rendered first),
+leaves −0.49 s at 25 fps (+1.26 at 30): a stall of about one re-time.
+
+End to end (`docs/canvas/canvas_real.py`: the app's own run_canvas, 3 real copy pushes - one at canvas birth, one started
+mid-instance, one dropped and reconnected mid-slate -, the stage read with a 6 s start burst, live A (its sound 150 ms
+short) / B (720p30 44.1 kHz), 5–7 EOFs of which half with a stage drop, ffmpeg 9.1, arm64 Mac):
+
+| run | 'ไม่เรียบ' (all pushes) | reader margin, min (birth / mid / reconnect) | audio at the 6–15 switches per push | video irregular | A/V | fillers |
+|---|---|---|---|---|---|---|
+| 25 fps | 0 | 3.04 / 3.46 / 4.47 s | −2 … 0 ms | 0 | −17 … −19 ms (+21/+23 first flash after a new source) | e 4.67–4.91 after each |
+| 30 fps | 0 | 3.48 / 3.97 / 4.46 s | −9 … +6 ms | 0 | −13 ms (+21/+24 first flash) | e 4.88–5.11 |
+| 25 fps, `--cpus 2` + a 1080p encode alongside (×2, 5 and 7 EOFs) | 0 | 2.89 / 2.93 / 4.01 s | −2 … 0 ms | 0 | −19/−20 ms | slate re-time p95 ≤ 91 ms, max 216 ms |
+| 30 fps, same load | 0 | 3.69 / 3.51 / 4.41 s | −9 … +6 ms | 0 | −13 ms | slate re-time p95 74 ms, max 295 ms |
+
+- Retries 0 on every push except the one dropped on purpose, joins (discontinuity/corrupt) 0, no canvas fault, no cut.
+  One exception, not reproduced in 3 more load runs: in the first loaded 25 fps run push 1 reconnected once at ~72 s,
+  with its margin ≥ 3.48 s and no 'Resumed reading' (so not starved by the canvas); the harness did not print its reason
+  then (it does now). Suspect the per-push watchdog under CFS throttling.
+- An EOF while the stage still flows (a re-pull) now needs no filler at all when the new instance's start burst arrives in
+  time (0 fillers idle; 1 hold under load).
+- Trimmed: A's last piece 17/21 frames (25 fps) / 20/25 (30 fps) for its 150 ms of missing sound; B's last piece one
+  audio packet. Re-time cost ahead: live median ~80 ms (p95 ~0.3 s under load), fillers ~50 ms; hold render ≤ 0.40 s,
+  slate render ≤ 0.84 s under load.
+- Re-run all of this (and `tick_sim.py`) after changing a canvas rule or command, and before any ffmpeg upgrade.
+
 ## 3. Design decisions (where this differs from design 1's text)
 
 - **Flag `LOGO_CANVAS`** (default 0). When 0, run_logo works exactly as today and `test_logo.py` stays unchanged and green. When 1, `logo_feed` starts `run_canvas` instead. run_logo is deleted later only with your go-ahead.

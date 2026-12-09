@@ -6,6 +6,7 @@ browser, cuts clips with ffmpeg, and uploads them to S3-compatible storage (Wasa
 Stdlib HTTP server on purpose: a handful of editors, one process. See README.md.
 """
 import base64
+import functools
 import gzip
 import hashlib
 import hmac
@@ -1237,13 +1238,19 @@ LOGO_FFPROBE = ['ffprobe']                       # test_canvas.py swaps in a fak
 LOGO_SLATE = HERE / 'slate.png'                 # the picture under the logo while the stage has none (our own file)
 CANVAS_W, CANVAS_H = 1920, 1080
 CANVAS_TICK = 0.25
-CANVAS_FILL_LEAD = 0.5     # a filler goes out once less than this is published ahead of real time
-CANVAS_LATE = 2            # an instance this far behind real time is cut: its source's picture or sound stopped (M8)
-CANVAS_AHEAD = 8           # ... and this far ahead (a burst), checked before publishing: the reader must stay in the window
+# A push reads out.m3u8 from 3 pieces back at real time from the moment it connects, whatever the canvas does after: what
+# keeps it smooth is the published edge never falling much below where it stood then (measured end to end: an edge left
+# to swing +6 s .. -2.7 s ran a push dry 50 times in 18 min). So every piece - live or filler - goes out only while the
+# edge is less than CANVAS_LEAD ahead of real time (real time for the canvas starts at its first feed), and the rule's
+# thresholds are relative to that lead (docs/canvas/tick_sim.py: every push's margin >= 1 s in every scenario). The level
+# itself changes no push's margin, only the swing does.
+CANVAS_LEAD = float(os.environ.get('CANVAS_LEAD') or 3)
+CANVAS_LATE = 1.5          # an instance this far under the lead is cut: its source's picture or sound stopped (M8)
+CANVAS_AHEAD = 10          # an instance with more than this many seconds waiting is cut (a burst): its delay would only grow
 CANVAS_HOLD = float(os.environ.get('CANVAS_HOLD_S') or 8)   # the frozen last frame at most this long, then the slate
-CANVAS_HOLD_WAIT = -1.5    # a hold not rendered by then: the slate goes out instead (never a gap)
-CANVAS_LIST, CANVAS_KEEP = 12, 16   # pieces listed in out.m3u8 / kept on disk (the reader stays inside even ~9 s ahead)
-CANVAS_STUCK = 4           # the published edge this far behind real time: the canvas itself is stuck (its rule keeps it ahead)
+CANVAS_HOLD_WAIT = -1.5    # a hold not rendered by this far under the lead: the slate goes out instead (never a gap)
+CANVAS_LIST, CANVAS_KEEP = 12, 16   # pieces listed in out.m3u8 / kept on disk
+CANVAS_STUCK = 4           # the published edge this far under the lead: the canvas itself is stuck (its rule keeps it there)
 CANVAS_T0 = 10.0           # where the output timeline starts (s). ponytail: 33-bit MPEG-TS wraps it at ~26.5 h; YouTube ends a live at 12 h
 CANVAS_LATE_BAR = 3        # late cuts within 10 minutes that put it in the yellow bar
 CANVAS_SLOW = 60           # an instance under 0.98x for this long: the yellow bar
@@ -2160,13 +2167,18 @@ def logo_feed(stage):
             if LOGO_CANVAS:
                 enc.update(canvas=True, fps=None, inst=None, dying=None, hold=None, out=None, ever=False, edge=None, seq=0,
                            frames=0, items=[], last_live=None, published_at=None, shown=None, shown_since=None, out_at=None,
-                           fills=deque(maxlen=200), lates=deque(maxlen=200), fault=None, slow_since=None)
+                           fills=deque(maxlen=200), lates=deque(maxlen=200), fault=None, slow_since=None, staged=None)
             try:
                 threading.Thread(target=run_canvas if LOGO_CANVAS else run_logo, args=(stage,), daemon=True,
                                  name=f'logo-{stage}').start()
             except BaseException:
                 LOGO_RUN.pop(stage, None)
                 raise
+        last3 = [x for _, x in enc['items'][-3:]] if enc.get('canvas') else []
+        if last3 and sum(last3) < 3 * max(last3) - 0.5:
+            # a push starts 3 pieces back: not from an instance's last piece (as short as 0.05 s), it would have up to 2 s
+            # less to go on for as long as it runs (tick_sim.py). It waits for 3 whole pieces: 2-6 s, right after a drop
+            return None
         return enc['feed']
 
 
@@ -2191,11 +2203,11 @@ def logo_kill(stage, why):
 
 def logo_ok(stage):
     """Is the stage's logo feed there and its encoder not being cut? (A push is judged only while this holds.) The
-    canvas: it has had live picture and its published edge is not CANVAS_STUCK behind real time - whatever its current
+    canvas: it has had live picture and its published edge is not CANVAS_STUCK under its lead - whatever its current
     instance is doing."""
     enc = LOGO_RUN.get(stage)
     if enc and enc.get('canvas'):
-        return bool(enc['feed'] and enc['edge'] and time.time() - enc['edge'] < CANVAS_STUCK)
+        return bool(enc['feed'] and enc['edge'] and enc['edge'] - time.time() > CANVAS_LEAD - CANVAS_STUCK)
     proc = enc and enc.get('proc')
     return bool(enc and enc['feed'] and proc and proc.poll() is None and not proc.why)
 
@@ -2527,9 +2539,11 @@ def logo_live(stage):
 
 
 def canvas_fill(F):
-    """(frames, audio samples) of one filler piece. Its audio must be exactly as long as its video, in whole AAC frames,
-    or the re-timing leaves an overlap or a gap at the next join (measured on 9.1): 25 fps -> 24 frames = 45 AAC frames of
-    1024 at 48 kHz, 30 fps -> 32 = 50. Twice this many frames is the instance's keyframe interval and segment."""
+    """(frames, audio samples) of the shortest stretch whose audio is exactly as long as its video in whole AAC frames
+    (measured on 9.1: otherwise the re-timing leaves an overlap or a gap at the next join): 25 fps -> 24 frames = 45 AAC
+    frames of 1024 at 48 kHz, 30 fps -> 32 = 50. Twice this is the canvas's piece: the instance's keyframe interval and
+    segment, and every filler (a filler as long as a segment: with half-length fillers a push that joins on the slate
+    starts only ~2.9 s back and the slate's own steps eat what is left - tick_sim.py)."""
     n = next((n for n in range(int(F * 0.9), 3 * F) if n * 48000 % (F * 1024) == 0), None)
     if not n:
         raise ClipError(f'ภาพต่อเนื่องใช้ {F} fps ไม่ได้ (ตั้ง LOGO_FPS เป็น 25, 30, 50 หรือ 60 หรือเว้นว่าง)')
@@ -2547,9 +2561,10 @@ def canvas_head(F):
 def canvas_enc(F):
     """The ONE encode of the canvas, used verbatim by the instances, the slate and the hold: a copy push sends the first
     piece's SPS for the whole stream (replay_check_joins), so every piece must carry the same one - h264_metadata forces
-    the VUI whatever the source's colour tags (M2). Audio always AAC 48 kHz stereo."""
+    the VUI whatever the source's colour tags (M2). Audio always AAC 48 kHz stereo. No B-frames ("-bf 0", what ultrafast
+    does anyway, also with another LOGO_PRESET): canvas_publish trims a piece's last frames in file order."""
     g = 2 * canvas_fill(F)[0]
-    return ['-c:v', 'libx264', '-preset', LOGO_PRESET, '-pix_fmt', 'yuv420p',
+    return ['-c:v', 'libx264', '-preset', LOGO_PRESET, '-bf', '0', '-pix_fmt', 'yuv420p',
             '-b:v', f'{LOGO_KBPS}k', '-maxrate', f'{LOGO_KBPS}k', '-bufsize', f'{2 * LOGO_KBPS}k',
             '-g', str(g), '-keyint_min', str(g), '-force_key_frames', f'expr:gte(t,n_forced*{g}/{F})', '-sc_threshold', '0',
             '-bsf:v', 'h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1'
@@ -2576,9 +2591,9 @@ def canvas_cmd(stage, cfg, out, via, F):
 
 def canvas_slate_cmd(cfg, F, out):
     """The slate: our own dark picture (LOGO_SLATE, committed - not an upload, so -loop is fine here) under the stage's
-    logo drawn by logo_filter exactly as on the live picture, with silence, one filler piece long (canvas_fill). No time
+    logo drawn by logo_filter exactly as on the live picture, with silence, one piece long (2 x canvas_fill). No time
     offset: canvas_publish places every piece."""
-    n, smp = canvas_fill(F)
+    n, smp = (2 * x for x in canvas_fill(F))
     return LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-y',
                           '-loop', '1', '-framerate', str(F), '-t', f'{n / F:g}', '-i', str(LOGO_SLATE), '-i', cfg['path'],
                           '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
@@ -2592,7 +2607,7 @@ def canvas_hold_cmd(src, F, out):
     second overlay) frozen for one filler piece, with silence. -sseof and an input -ss give NO frame on 9.1 (M6), hence
     reverse,trim=end_frame=1. ponytail: reverse decodes the whole ~2 s piece into memory (~150-190 MB for ~0.1 s); pick
     the last frame by number (select) if the VM is ever short of RAM."""
-    n, smp = canvas_fill(F)
+    n, smp = (2 * x for x in canvas_fill(F))
     return LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(src),
                           '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-filter_complex',
                           f'[0:v:0]reverse,trim=end_frame=1,loop=loop=-1:size=1,fps={F},trim=end_frame={n},setpts=PTS-STARTPTS[v];'
@@ -2677,33 +2692,64 @@ def canvas_reset(c):
     c.update(items=[], edge=None, last_live=None, shown=None, shown_since=None)
 
 
-def canvas_publish(c, src, kind):
-    """One piece onto the output timeline: re-timed so that its first video frame lands exactly where the last piece's
-    video ended, its audio keeping its own relation to its own video (so A/V cannot drift from join to join), minus the
-    AAC priming packet a fresh encode starts with (1024 samples before its video: it would overlap the last piece). One
-    ffprobe and one copy remux (measured on 9.1: 0 timestamp discontinuities and 0 corrupt packets at the push, A/V
-    -17..-19 ms after 20+ joins, not growing). out.m3u8 has no DISCONTINUITY: there is nothing for the push to correct.
-    A piece that cannot be re-timed raises and is NOT published: T moves only with what went out, never desyncs."""
-    F, stage = c['fps'], c['stage']
+@functools.lru_cache(maxsize=8)
+def canvas_probe(path, size, mtime_ns):
+    """(video pts, audio pts) of a piece, each in file order. The fillers come through the cache (key: path, size,
+    mtime_ns): the slate is the same file all outage long, and its probe cost ~1 s of CPU each time under load (measured
+    end to end). Live pieces are probed once each anyway: canvas_probe.__wrapped__. A failure is raised, never cached."""
+    name = Path(path).name
     try:
-        r = subprocess.run(LOGO_FFPROBE + ['-v', 'error', '-show_entries', 'packet=codec_type,pts_time', '-of', 'json', str(src)],
+        r = subprocess.run(LOGO_FFPROBE + ['-v', 'error', '-show_entries', 'packet=codec_type,pts_time', '-of', 'json', path],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=20)
         pk = (json.loads(r.stdout).get('packets') or []) if not r.returncode else []
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        raise ClipError(f'อ่านเวลาในชิ้นภาพ {src.name} ไม่ได้ ({type(e).__name__}) ชิ้นนี้ไม่ได้ออกอากาศ')
-    v = [float(x['pts_time']) for x in pk if x.get('codec_type') == 'video' and x.get('pts_time') not in (None, 'N/A')]
-    a = [float(x['pts_time']) for x in pk if x.get('codec_type') == 'audio' and x.get('pts_time') not in (None, 'N/A')]
+        raise ClipError(f'อ่านเวลาในชิ้นภาพ {name} ไม่ได้ ({type(e).__name__}) ชิ้นนี้ไม่ได้ออกอากาศ')
+    v = tuple(float(x['pts_time']) for x in pk if x.get('codec_type') == 'video' and x.get('pts_time') not in (None, 'N/A'))
+    a = tuple(float(x['pts_time']) for x in pk if x.get('codec_type') == 'audio' and x.get('pts_time') not in (None, 'N/A'))
     if not v:
         why = tidy(r.stderr.strip().splitlines()[-1])[-160:] if r.stderr.strip() else f'ffprobe จบด้วยรหัส {r.returncode}'
-        raise ClipError(f'ชิ้นภาพ {src.name} ไม่มีภาพให้ต่อ ({why}) ชิ้นนี้ไม่ได้ออกอากาศ')
-    seq, T = c['seq'], CANVAS_T0 + c['frames'] / F
-    name = f'p{seq:06d}.ts'
-    out = c['dir'] / 'pub' / name
-    tmp = out.with_name(name + '.tmp')
-    drop = ['-bsf:a', 'noise=drop=not(n)'] if a and min(a) < min(v) - 0.001 else []
+        raise ClipError(f'ชิ้นภาพ {name} ไม่มีภาพให้ต่อ ({why}) ชิ้นนี้ไม่ได้ออกอากาศ')
+    return v, a
+
+
+def canvas_retime(c, src, kind, tail, T, out):
+    """src re-timed into out (whole or not at all) so that its first video frame lands at T: one probe and one copy
+    remux. Its audio keeps its own relation to its own video (A/V cannot drift from join to join), minus the AAC priming
+    packet a fresh encode starts with (1024 samples before its video: it would overlap the last piece). Its audio and
+    video END together too, within half an AAC frame: an instance that ends at EOF writes 50-200 ms more picture than
+    sound (measured end to end: a hole of that length in the sound at every live->hold switch). The longer stream's last
+    packets are dropped - the picture's always, the sound's only on a filler or an instance's last piece (inside an
+    instance the next piece carries that sound on; its segments end together anyway, being whole AAC frames).
+    Measured on 9.1: the noise bsf's n counts each stream's packets in file order. -> video frames kept (0: nothing worth
+    airing in an instance's last piece; raised for any other piece)"""
+    F, st = c['fps'], src.stat()
+    v, a = (canvas_probe if kind != 'live' else canvas_probe.__wrapped__)(str(src), st.st_size, st.st_mtime_ns)
+    afr, vfr, half, eps = 1024 / 48000, 1 / F, 512 / 48000, 1e-4
+    i0 = 1 if a and a[0] < v[0] - 0.001 else 0
+    kv, i1 = len(v), len(a)
+    if i1 > i0 and a[-1] + afr < v[-1] + vfr - half:          # the sound stops first: the picture is cut to match
+        kv = sum(x + vfr <= a[-1] + afr + half + eps for x in v)
+    if i1 <= i0:
+        kv = 0
+    elif kv and (kind != 'live' or tail):                    # the sound runs on: cut to the (kept) picture
+        i1 = i0 + sum(x + afr <= v[kv - 1] + vfr + half + eps for x in a[i0:])
+    if not kv:
+        if tail:
+            log.info('canvas %s: last piece %s of an instance not aired: %d frames and no sound to go with them',
+                     c['stage'], src.name, len(v))
+            return 0
+        raise ClipError(f'ชิ้นภาพ {src.name} มีภาพ {len(v)} เฟรมแต่ไม่มีเสียงไปด้วย ชิ้นนี้ไม่ได้ออกอากาศ')
+    if kv < len(v) or i1 < len(a):
+        log.info('canvas %s: %s ends with its sound: %d/%d frames, %d/%d audio packets', c['stage'], src.name, kv, len(v),
+                 i1 - i0, len(a) - i0)
+    drop_a = [x for x in ('not(n)' if i0 else '', f'gte(n\\,{i1})' if i1 < len(a) else '') if x]
+    tmp = out.with_name(out.name + '.tmp')
     try:
         r = subprocess.run(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-copyts', '-i', str(src),
-                                          '-map', '0', '-c', 'copy', *drop, '-output_ts_offset', f'{T - min(v):.6f}',
+                                          '-map', '0', '-c', 'copy',
+                                          *(['-bsf:v', f'noise=drop=gte(n\\,{kv})'] if kv < len(v) else []),
+                                          *(['-bsf:a', 'noise=drop=' + '+'.join(drop_a)] if drop_a else []),
+                                          '-output_ts_offset', f'{T - v[0]:.6f}',
                                           '-muxdelay', '0', '-muxpreload', '0', '-mpegts_copyts', '1',
                                           '-mpegts_flags', '+initial_discontinuity', '-f', 'mpegts', str(tmp)],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=20)
@@ -2714,8 +2760,84 @@ def canvas_publish(c, src, kind):
         why = tidy(r.stderr.strip().splitlines()[-1])[-160:] if r.stderr.strip() else f'ffmpeg จบด้วยรหัส {r.returncode}'
         raise ClipError(f'ต่อชิ้นภาพ {src.name} เข้าภาพต่อเนื่องไม่ได้ ({why}) ชิ้นนี้ไม่ได้ออกอากาศ')
     os.replace(tmp, out)
-    dur, now = len(v) / F, time.time()
-    c['seq'], c['frames'] = seq + 1, c['frames'] + len(v)
+    return kv
+
+
+def canvas_key(c, src, tail):
+    """What makes a re-timed piece valid: where it goes (seq, frames so far) and exactly which file it is."""
+    st = src.stat()
+    return c['seq'], c['frames'], str(src), st.st_size, st.st_mtime_ns, tail
+
+
+def canvas_unstage(c):
+    """Forget the piece re-timed ahead (another one goes out at that place): its file goes, now or when it is written."""
+    job, c['staged'] = c.get('staged'), None
+    if job and job['done']:
+        job['path'].unlink(missing_ok=True)
+
+
+def canvas_stage(c, src, kind, tail):
+    """Re-time the piece that will go out next, off the tick, so that the gate later lands it with a rename: the remux
+    costs 0.07 s idle but up to 1.6 s with an encode alongside (measured), and done at the gate every bit of that would
+    come off a push's margin. Only ever one; a different next piece replaces it."""
+    try:
+        key = canvas_key(c, src, tail)
+    except OSError:
+        return
+    job = c.get('staged')
+    if job and job['key'] == key:
+        return
+    canvas_unstage(c)
+    job = c['staged'] = {'key': key, 'path': c['dir'] / 'pub' / f'p{c["seq"]:06d}.ts.stage', 'kept': None, 'err': None, 'done': False}
+    T = CANVAS_T0 + c['frames'] / c['fps']
+
+    def run():
+        try:
+            job['kept'] = canvas_retime(c, src, kind, tail, T, job['path'])
+        except ClipError as e:
+            job['err'] = e
+        except Exception as e:  # noqa: BLE001 - raised at the gate like any other failed piece, never a silent skip
+            job['err'] = ClipError(f'ต่อชิ้นภาพ {src.name} ล่วงหน้าไม่ได้ ({type(e).__name__}: {e}) ชิ้นนี้ไม่ได้ออกอากาศ')
+        finally:
+            job['done'] = True
+            if c.get('staged') is not job:
+                job['path'].unlink(missing_ok=True)
+    job['thread'] = threading.Thread(target=run, daemon=True, name=f'canvas-stage-{c["stage"]}')
+    job['thread'].start()
+
+
+def canvas_publish(c, src, kind, tail=False):
+    """One piece onto the output timeline (canvas_retime: re-timed, its ends trimmed together) and into out.m3u8 -
+    landed by a rename when canvas_stage re-timed exactly it ahead. Measured on 9.1: 0 timestamp discontinuities and 0
+    corrupt packets at the push, A/V -17..-19 ms after 20+ joins, not growing. out.m3u8 has no DISCONTINUITY: there is
+    nothing for the push to correct. A piece that cannot be re-timed raises and is NOT published: T moves only with what
+    went out, never desyncs. tail: the instance's last piece (it may end with picture and no sound)."""
+    F, stage = c['fps'], c['stage']
+    seq, T = c['seq'], CANVAS_T0 + c['frames'] / F
+    name = f'p{seq:06d}.ts'
+    out = c['dir'] / 'pub' / name
+    job = c.get('staged')
+    try:
+        key = canvas_key(c, src, tail)
+    except OSError as e:
+        canvas_unstage(c)
+        raise ClipError(f'ชิ้นภาพ {src.name} หายไปก่อนออกอากาศ ({type(e).__name__}) ชิ้นนี้ไม่ได้ออกอากาศ')
+    if job and job['key'] == key:
+        job['thread'].join()
+        c['staged'] = None
+        if job['err']:
+            job['path'].unlink(missing_ok=True)
+            raise job['err']
+        kept = job['kept']
+        if kept:
+            os.replace(job['path'], out)
+    else:
+        canvas_unstage(c)
+        kept = canvas_retime(c, src, kind, tail, T, out)
+    if not kept:
+        return
+    dur, now = kept / F, time.time()
+    c['seq'], c['frames'] = seq + 1, c['frames'] + kept
     c['items'] = (c['items'] + [(name, dur)])[-CANVAS_KEEP:]
     listed = c['items'][-CANVAS_LIST:]
     pl = c['dir'] / 'pub' / 'out.m3u8'
@@ -2749,20 +2871,21 @@ def canvas_publish(c, src, kind):
 
 
 def canvas_tick(e, inst, hold, out):
-    """The canvas's rule, every CANVAS_TICK (the fixed version of docs/canvas/tick_sim.py, ported as is). e: published edge
-    minus now (None before the first live publish). inst: None or {'alive', 'produced', 'ready': [segments]}. hold: None |
-    'rendering' | 'ready'. out: None or {'hold_s', 'slate'} of this outage so far. -> list of actions"""
+    """The canvas's rule, every CANVAS_TICK (docs/canvas/tick_sim.py's, ported as is). e: published edge minus now minus
+    CANVAS_LEAD - where it stands against the lead (None before the first live publish). inst: None or {'alive',
+    'produced', 'ready': [segments], 'seg': s per segment}. hold: None | 'rendering' | 'ready'. out: None or {'hold_s',
+    'slate'} of this outage so far. -> list of actions ('live', n) / ('cut', why) / ('hold',) / ('fill', kind) / ('wait',)"""
     producing = bool(inst and inst['alive'] and inst['produced'])
-    if producing and e > CANVAS_AHEAD:
-        return [('cut', 'ahead')]            # before publishing: a burst must not run the reader out of the window
+    if producing and len(inst['ready']) * inst['seg'] > CANVAS_AHEAD:
+        return [('cut', 'ahead')]            # its queue, before publishing: what a sender let out at once only adds delay
     if inst and inst['ready']:
-        return [('live', inst['ready'])]
+        return [('live', 1)] if e is None or e < 0 else []    # the gate: a piece goes out only while under the lead
     acts = []
     if producing and e < -CANVAS_LATE:
-        return [('cut', 'late'), ('hold',)] if hold is None else [('cut', 'late')]
-    if producing and e < -1 and hold is None:
+        return [('cut', 'late')] + canvas_tick(e, None, hold, out)      # and what replaces it, in the same tick
+    if producing and e < -0.5 and hold is None:
         acts.append(('hold',))               # speculative: the instance may be about to fall over
-    if producing or e is None or e >= CANVAS_FILL_LEAD:
+    if producing or e is None or e >= 0:
         return acts
     out = out or {'hold_s': 0, 'slate': False}
     if not out['slate'] and out['hold_s'] < CANVAS_HOLD:
@@ -2774,6 +2897,17 @@ def canvas_tick(e, inst, hold, out):
         if e > CANVAS_HOLD_WAIT:
             return acts + [('wait',)]
     return acts + [('fill', 'slate')]
+
+
+def canvas_next(c, inst, hold, e):
+    """What goes out next, if that is known now: the head of the instance's queue, or - with no instance delivering
+    (or one about to be cut) - the filler the rule would pick. -> (src, kind, tail) or None"""
+    if inst and inst['ready']:
+        return inst['dir'] / inst['ready'][0], 'live', not inst['alive'] and len(inst['ready']) == 1
+    if inst and inst['alive'] and inst['produced'] and (e is None or e >= -1):
+        return None
+    kind = next((a[1] for a in canvas_tick(-1e-3, None, hold, c['out']) if a[0] == 'fill'), None)
+    return kind and (c['dir'] / 'slate.ts' if kind == 'slate' else c['hold']['path'], kind, False)
 
 
 def canvas_holding(stage):
@@ -2814,7 +2948,7 @@ def canvas_spawn(c, stage, cfg, k):
     proc.why = None      # why it was cut, if it is (logo_cut)
     c.update(out_s=0.0, advance_at=None, speed=None, dec_err=0, fed_at=None, bad_at=0.0)
     inst = {'proc': proc, 'dir': out, 'k': k, 'spawned': time.time(), 'alive': True, 'produced': False, 'ready': [],
-            'last': -1, 'tail': ()}
+            'last': -1, 'tail': (), 'seg': 2 * canvas_fill(c['fps'])[0] / c['fps']}
 
     def read():
         try:
@@ -2897,9 +3031,10 @@ def run_canvas(stage):
                     job['said'] = True
                     canvas_fault(c, f'ทำภาพค้างไม่ได้ ({job["err"]}) ออกภาพพักแทน')
                 hold = job and ('ready' if job['state'] == 'ready' else 'rendering')
-                e = None if c['edge'] is None else c['edge'] - now
+                e = None if c['edge'] is None else c['edge'] - now - CANVAS_LEAD
                 # before the first live picture nobody reads it: pieces as they come, never a filler
-                acts = canvas_tick(e, inst, hold, c['out']) if c['ever'] else [('live', inst['ready'])] if inst and inst['ready'] else []
+                acts = (canvas_tick(e, inst, hold, c['out']) if c['ever']
+                        else [('live', len(inst['ready']))] if inst and inst['ready'] else [])
                 for act in acts:
                     if act[0] == 'cut':
                         logo_cut(inst['proc'], act[1])
@@ -2910,12 +3045,18 @@ def run_canvas(stage):
                                                        'เครื่องส่งขาด) เริ่มตัวใหม่ ระหว่างนี้ออกภาพค้าง' if act[1] == 'late' else
                                  'ตัดตัวใส่โลโก้: ภาพมาเร็วกว่าเวลาจริง (เครื่องส่งปล่อยภาพที่ค้างไว้ออกมารวด) เริ่มตัวใหม่ที่ภาพสด')
                     elif act[0] == 'live':
-                        while inst['ready']:
-                            canvas_publish(c, inst['dir'] / inst['ready'].pop(0), 'live')
-                            inst['produced'] = True
-                            c['fed_at'] = c['fed_at'] or time.time()
+                        for _ in range(act[1]):
+                            seq = c['seq']
+                            src = inst['dir'] / inst['ready'].pop(0)
+                            canvas_publish(c, src, 'live', tail=not inst['alive'] and not inst['ready'])
+                            if c['seq'] > seq:
+                                inst['produced'] = True
+                                c['fed_at'] = c['fed_at'] or time.time()
                         if not c['ever'] and len(c['items']) >= LOGO_MIN_SEGS:
                             c.update(ever=True, feed=str(d / 'pub' / 'out.m3u8'), status='streaming', text=None, since=time.time())
+                            # real time for the canvas starts here, with the piece just published the one playing now: the
+                            # lead is held from what this instance delivers, however much it let out at its start
+                            c['edge'] = time.time() + CANVAS_LEAD + c['items'][-1][1]
                     elif act[0] == 'hold' and not c['hold']:
                         canvas_hold_start(c)
                     elif act[0] == 'fill':
@@ -2964,6 +3105,10 @@ def run_canvas(stage):
                                             'ช่องที่ใส่โลโก้ออกภาพพักไว้ ระบบลองใหม่เรื่อย ๆ')
                     if c['ever'] and not c['hold']:
                         canvas_hold_start(c)         # at once, not first when the edge runs out (bug A)
+                nxt = c['ever'] and canvas_next(c, c['inst'], c['hold'] and ('ready' if c['hold']['state'] == 'ready' else 'rendering'),
+                                                None if c['edge'] is None else c['edge'] - time.time() - CANVAS_LEAD)
+                if nxt:
+                    canvas_stage(c, *nxt)
                 # the yellow bar: keys of their own, so each new condition (and every RECONNECT_MIN of slate) is an alert
                 bar = {}
                 if c['shown'] == 'slate' and now - c['shown_since'] > CANVAS_SLATE_BAR:
@@ -3024,14 +3169,14 @@ def restream_watch_once(now=None):
         runs = list(RESTREAM_RUN.values())
         encs = list(LOGO_RUN.values())
     now = now or time.time()
-    # a canvas keeps its published edge ahead of real time whatever the stage does: an edge fallen behind is the canvas
-    # itself stuck (a hung ffmpeg, its thread). Not "nothing published for a while": while the edge is ahead nothing is
-    # published by design (measured end to end: 4-7 s at most stage drops, the edge still ahead). Judged here, outside
-    # it. (Before the early return: an ended canvas takes its bar with it.)
+    # a canvas holds its published edge CANVAS_LEAD ahead of real time whatever the stage does: an edge fallen CANVAS_STUCK
+    # under that is the canvas itself stuck (a hung ffmpeg, its thread). Not "nothing published for a while": between two
+    # pieces (2 s each) nothing is published by design. Judged here, outside it. (Before the early return: an ended
+    # canvas takes its bar with it.)
     sync_warnings('canvas-stuck:', {f'canvas-stuck:{c["stage"]}': f'ตัวต่อภาพต่อเนื่องของเวที {c["stage"]} ค้าง: ไม่มีภาพใหม่ออกมา '
                                     f'{now - c["published_at"]:.0f} วินาทีแล้ว ช่องที่ใส่โลโก้จะค้างตาม แจ้งผู้ดูแล'
                                     for c in encs if c.get('canvas') and c['ever'] and c['edge']
-                                    and now - c['edge'] > CANVAS_STUCK})
+                                    and c['edge'] - now < CANVAS_LEAD - CANVAS_STUCK})
     if not runs and not encs:
         return
     sample_stages()

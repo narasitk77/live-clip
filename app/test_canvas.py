@@ -82,13 +82,13 @@ if '-loop' in a:
     if os.path.exists(d + '/slatefail'):
         print('[Parsed_overlay_3 @ 0x8] slate refused on purpose', file=sys.stderr)
         sys.exit(1)
-    open(out, 'w').write('slate 32 1.400000')
+    open(out, 'w').write('slate %s 1.400000' % a[a.index('-frames:v') + 1])
     sys.exit(0)
 if 'anullsrc=r=48000:cl=stereo' in a:
     rec('holds', a)
     if os.path.exists(d + '/holdslow'):
         time.sleep(30)
-    open(out, 'w').write('hold 32 1.400000')
+    open(out, 'w').write('hold %s 1.400000' % a[a.index('-frames:v') + 1])
     sys.exit(0)
 if '-frames:v' in a:
     open(out, 'wb').write(b'\x89PNG-preview')
@@ -132,7 +132,8 @@ while True:
     time.sleep(0.02)
 ''')
 # ffprobe: the packets of a piece from what the fakes wrote into it (a fresh encode - an instance's first segment, every
-# filler - starts with an AAC priming packet 1024 samples before its video, as a real one does), or a stage's frame rate
+# filler - starts with an AAC priming packet 1024 samples before its video, as a real one does; "a=N": N audio packets
+# after it, to make a piece whose sound ends early or late), or a stage's frame rate. Every packet probe is recorded.
 PFAKE = tmp / 'fake_probe.py'
 PFAKE.write_text(r'''
 import json, os, sys
@@ -146,14 +147,32 @@ if 'stream=r_frame_rate' in a:
 if os.path.exists(d + '/probefail'):
     print('[mpegts @ 0x9] probe refused on purpose', file=sys.stderr)
     sys.exit(1)
+with open(d + '/probes', 'a') as f:
+    f.write(a[-1] + '\n')
 w = open(a[-1]).read().split()
+na = next((int(x[2:]) for x in w if x.startswith('a=')), None)
+w = [x for x in w if not x.startswith('a=')]
 frames, v0 = int(w[-2]), float(w[-1])
-a0 = v0 - 1024 / 48000 if w[0] != 'live' or w[2] == '0' else v0
+prime = w[0] != 'live' or w[2] == '0'
+a0 = v0 - 1024 / 48000 if prime else v0
 pk = [{'codec_type': 'video', 'pts_time': '%.6f' % (v0 + i / 30)} for i in range(frames)]
-pk += [{'codec_type': 'audio', 'pts_time': '%.6f' % (a0 + i * 1024 / 48000)} for i in range(int(frames / 30 * 48000 / 1024) + 1)]
+pk += [{'codec_type': 'audio', 'pts_time': '%.6f' % (a0 + i * 1024 / 48000)}
+       for i in range(int(frames / 30 * 48000 / 1024) + 1 if na is None else na + prime)]
 print(json.dumps({'packets': pk}))
 ''')
 app.REPLAY_FFMPEG = [sys.executable, str(FAKE)]
+AIRED, _publish = [], app.canvas_publish
+
+
+def aired_publish(c, src, kind, tail=False):
+    """Every piece that went out (its seq moved), in order: (when, what the fakes wrote into it, kind)."""
+    body, seq = Path(src).read_text() if Path(src).exists() else '', c['seq']
+    _publish(c, src, kind, tail)
+    if c['seq'] > seq:
+        AIRED.append({'t': time.time(), 'body': body, 'kind': kind, 'tail': tail})
+
+
+app.canvas_publish = aired_publish
 app.LOGO_FFMPEG = [sys.executable, str(LFAKE)]
 app.LOGO_FFPROBE = [sys.executable, str(PFAKE)]
 app.REPLAY_STEADY = 0.4
@@ -204,9 +223,10 @@ def stage_off(name): READY.discard(name); DELIVERING.discard(name); (tmp / f'off
 
 
 def plan(push=None, logo=None):
-    for pat in ('count-*', 'calls-*', 'lcount-*', 'lcalls-*', 'remux', 'slates', 'holds'):
+    for pat in ('count-*', 'calls-*', 'lcount-*', 'lcalls-*', 'remux', 'slates', 'holds', 'probes'):
         for f in tmp.glob(pat):
             f.unlink()
+    AIRED.clear()
     (tmp / 'plan.json').write_text(json.dumps(push or {}))
     (tmp / 'logoplan.json').write_text(json.dumps(logo or {}))
 
@@ -221,7 +241,7 @@ def remux(): return jlines('remux')
 def kinds():
     """What went out, in order: ('live', instance) / 'hold' / 'slate'."""
     out = []
-    for r in remux():
+    for r in list(AIRED):
         w = r['body'].split()
         out.append(('live', int(w[1])) if w[0] == 'live' else w[0])
     return out
@@ -285,29 +305,60 @@ def stop_all():
         (tmp / f).unlink(missing_ok=True)
 
 
-def sim(script, T=90, hold_secs=1.0):
-    """docs/canvas/tick_sim.py's loop, driving app.canvas_tick (2 s instance segments, 1 s fillers here, as in the sim)."""
-    now, e, inst, hold, hold_at, out, k, log, emin, emax, nxt = 0.0, None, None, None, 0, None, 0, [], 9, -9, None
+def sim(script, T=100, seg=2.0, hold_secs=0.5, fill_cost=lambda t: 0.07):
+    """docs/canvas/tick_sim.py's loop, driving app.canvas_tick (pieces of 2 s, fillers as long as a segment): instances
+    with their start burst (3 segments within 0.9 s), the gate, the anchor at the first feed, the next piece re-timed
+    ahead. -> (log, samples): samples are (wall time, content published so far, the last 3 pieces, pieces, e)"""
+    now, edge, inst, hold, hold_at, out, k, ever, staged, pieces, samples, log = 0.0, None, None, None, 0.0, None, 0, False, None, [], [], []
+
+    def sample():
+        samples.append((now, sum(d for _, d, _ in pieces), sum(d for _, d, _ in pieces[-3:]), len(pieces), edge - now))
+
+    def publish(dur, kind, ident, cost):
+        nonlocal now, edge, staged
+        if staged and staged[:3] == (len(pieces), kind, ident):
+            cost = max(0.0, staged[3] - now) + 0.01
+        staged = None
+        now += cost
+        if edge is not None:
+            sample()
+        edge = (now if edge is None else edge) + dur
+        pieces.append((now, dur, kind))
+        sample()
+        log.append((now, kind, ident))
     while now < T:
         st = script(now)
         if inst is None and st != 'down':
             k += 1
-            inst, nxt = {'alive': True, 'produced': False, 'ready': [], 'k': k}, now + 4.0
-        if inst and st == 'down' and inst['alive']:
-            inst['alive'] = False
-        if inst and st == 'freeze':
-            nxt = max(nxt, now + 2.0)
-        if inst and inst['alive'] and now >= nxt and st != 'freeze':
-            inst['ready'].append(2.0)
-            nxt += 2.0 / {'slow': 0.9, 'burst': 2.0}.get(st, 1.0)
+            inst = {'alive': True, 'produced': False, 'ready': [], 'k': k, 'seg': seg, 'nxt': now + 3.0, 'boost': 2, 'last': None}
+        if inst and inst['alive']:
+            if st == 'down':
+                inst['alive'] = False
+                if inst['last'] is not None and min(seg, now - inst['last']) - 0.2 > 0:
+                    inst['ready'].append(min(seg, now - inst['last']) - 0.2)
+            elif st == 'freeze':
+                inst['nxt'] = max(inst['nxt'], now + seg)
+            elif now >= inst['nxt']:
+                inst['ready'].append(seg)
+                inst['last'] = now
+                if inst['boost'] > 0:
+                    inst['boost'] -= 1
+                    inst['nxt'] += 0.45
+                else:
+                    inst['nxt'] += seg / {'slow': 0.9, 'burst': 2.0}.get(st, 1.0)
         if hold == 'rendering' and now >= hold_at:
             hold = 'ready'
-        for a in app.canvas_tick(e, inst, hold, out):
+        if edge is not None:
+            sample()
+        acts = (app.canvas_tick(edge - now - app.CANVAS_LEAD, inst, hold, out) if ever
+                else [('live', len(inst['ready']))] if inst and inst['ready'] else [])
+        for a in acts:
             if a[0] == 'live':
-                for x in a[1]:
-                    e = (e or 0) + x
-                    log.append((now, 'live', inst['k']))
-                inst['ready'], inst['produced'], out, hold = [], True, None, None
+                for _ in range(a[1]):
+                    publish(inst['ready'].pop(0), 'live', inst['k'], 0.14)
+                inst['produced'], out, hold = True, None, None
+                if not ever and len(pieces) >= 3:
+                    ever, edge = True, now + app.CANVAS_LEAD + pieces[-1][1]
             elif a[0] == 'cut':
                 log.append((now, 'cut-' + a[1], inst['k']))
                 inst = None
@@ -315,23 +366,30 @@ def sim(script, T=90, hold_secs=1.0):
                 hold, hold_at = 'rendering', now + hold_secs
             elif a[0] == 'fill':
                 out = out or {'hold_s': 0, 'slate': False}
-                out['hold_s' if a[1] == 'hold' else 'slate'] = (out['hold_s'] + 1.0) if a[1] == 'hold' else True
-                e += 1.0
-                log.append((now, a[1], None))
+                out['hold_s' if a[1] == 'hold' else 'slate'] = (out['hold_s'] + seg) if a[1] == 'hold' else True
+                publish(seg, a[1], None, fill_cost(now))
         if inst and not inst['alive'] and not inst['ready']:
             inst = None
-            if hold is None:
+            if ever and hold is None:
                 hold, hold_at = 'rendering', now + hold_secs
-        if e is not None:
-            emin, emax = min(emin, e), max(emax, e)
+        if ever:
+            if inst and inst['ready']:
+                want = (len(pieces), 'live', inst['k'])
+            elif inst and inst['alive'] and inst['produced'] and edge - now - app.CANVAS_LEAD >= -1:
+                want = None
+            else:
+                want = next(((len(pieces), a[1], None) for a in app.canvas_tick(-1e-3, None, hold, out) if a[0] == 'fill'), None)
+            if want and (not staged or staged[:3] != want):
+                staged = want + (now + (0.14 if want[1] == 'live' else fill_cost(now)),)
         now += 0.25
-        if e is not None:
-            e -= 0.25
-    return log, emin, emax
+    return log, samples
 
 
-def sim_check(name, script, emax_ok=4.0, **kw):
-    log, emin, emax = sim(script, **kw)
+def sim_check(name, script, floor=1.0, **kw):
+    """The sim's rules hold, and a push connecting at ANY moment after the first feed (3 pieces back, then real time,
+    ffmpeg's 0.5 s initial burst; not while those 3 are not whole: logo_feed) never has less than floor seconds published
+    ahead of where it reads."""
+    log, samples = sim(script, **kw)
     cut, seen_slate = set(), False
     for t, kind, k in log:
         if kind.startswith('cut'):
@@ -341,40 +399,64 @@ def sim_check(name, script, emax_ok=4.0, **kw):
             seen_slate = False
         seen_slate = seen_slate or kind == 'slate'
         assert not (kind == 'hold' and seen_slate), f'{name}: a hold after the slate in one outage'
-    assert -2.6 < emin and emax < emax_ok, f'{name}: e in [{emin:.2f}, {emax:.2f}]'
-    return [x[1] for x in log]
+    feed = next(i for i, x in enumerate(samples) if x[3] >= 3)
+    worst = (99, 0, 0)
+    for i in range(feed, len(samples)):
+        tc, pos_c, last3 = samples[i][:3]
+        if last3 < 3 * kw.get('seg', 2.0) - 0.5:
+            continue
+        low = min((pos - (pos_c - last3 + 0.5 + t - tc), t) for t, pos, _, _, _ in samples[i:] if t - tc <= 60)
+        worst = min(worst, (low[0], tc, low[1]))
+    assert worst[0] >= floor, f'{name}: a push that joined at {worst[1]:.1f}s has {worst[0]:.2f}s ahead of it at {worst[2]:.1f}s'
+    es = [x[4] for x in samples[feed + 1:]]
+    return [x[1] for x in log], min(es), max(es)
 
 
 def main():
-    # ---- the rule (canvas_tick): the sim's scenarios, and the two bugs and the burst case it found ----
+    # ---- the rule (canvas_tick): the sim's scenarios with a push joining at every moment (the margin it reads with),
+    # the two bugs and the burst case the first sim found, and the gate ----
     T = app.canvas_tick
-    assert app.CANVAS_HOLD == 8 and app.CANVAS_LATE == 2 and app.CANVAS_AHEAD == 8, 'the sim was run with these'
-    sim_check('steady', lambda t: 'up')
-    k = sim_check('drop 20-40 s', lambda t: 'down' if 20 <= t < 40 else 'up')
+    assert (app.CANVAS_LEAD, app.CANVAS_HOLD, app.CANVAS_LATE, app.CANVAS_AHEAD, app.CANVAS_HOLD_WAIT) == (3, 8, 1.5, 10, -1.5), \
+        'the sim was run with these'
+    LEAD, drop = app.CANVAS_LEAD, (lambda t: 'down' if 20 <= t < 60 else 'up')
+    for name, script, kw in (('steady', lambda t: 'up', {}), ('drop 20-40 s', lambda t: 'down' if 20 <= t < 40 else 'up', {}),
+                             ('drop, slow hold render 3 s', lambda t: 'down' if 20 <= t < 40 else 'up', {'hold_secs': 3.0}),
+                             ('slow 0.9x', lambda t: 'slow', {}), ('flapping every 7 s', lambda t: 'down' if int(t) % 7 < 2 else 'up', {}),
+                             ('10 drops', lambda t: 'down' if t > 15 and t % 15 < 6 else 'up', {}),
+                             ('fillers at 0.7x for 3 s at the slate', drop, {'fill_cost': lambda t: 2.0 / 0.7 if 30 <= t < 33 else 0.07}),
+                             ('fillers at 0.7x for 3 s mid-slate', drop, {'fill_cost': lambda t: 2.0 / 0.7 if 36 <= t < 39 else 0.07}),
+                             ('fillers at 0.7x for 3 s on the hold', drop, {'fill_cost': lambda t: 2.0 / 0.7 if 24 <= t < 27 else 0.07})):
+        k, emin, emax = sim_check(name, script, **kw)
+        assert LEAD - 2 <= emin and emax <= LEAD + 2.0 + 0.05, f'{name}: the edge left its lead: e in [{emin:.2f}, {emax:.2f}]'
+    k = sim_check('drop 20-40 s', lambda t: 'down' if 20 <= t < 40 else 'up')[0]
     assert 'hold' in k and 'slate' in k, k
-    k = sim_check('short drop (repull)', lambda t: 'down' if 20 <= t < 23 else 'up')
+    k = sim_check('short drop (repull)', lambda t: 'down' if 20 <= t < 23 else 'up')[0]
     assert 'hold' in k and 'slate' not in k, f'a re-pull of ~3 s is covered by the hold alone (8 s): {k}'
-    sim_check('drop, slow hold render 3 s', lambda t: 'down' if 20 <= t < 40 else 'up', hold_secs=3.0)
-    assert 'cut-late' in sim_check('freeze 30-50 s', lambda t: 'freeze' if 30 <= t < 50 else 'up')
-    sim_check('slow 0.9x', lambda t: 'slow')
-    sim_check('flapping every 7 s', lambda t: 'down' if int(t) % 7 < 2 else 'up')
-    assert 'cut-ahead' in sim_check('burst 2x 30-60 s', lambda t: 'burst' if 30 <= t < 60 else 'up', emax_ok=10.5)
-    live = {'alive': True, 'produced': True, 'ready': []}
-    # bug B: "ahead" is decided BEFORE what is ready is published (a burst would otherwise grow e to 15 s)
-    assert T(8.5, {**live, 'ready': ['s1', 's2']}, None, None) == [('cut', 'ahead')]
-    assert T(7.5, {**live, 'ready': ['s1']}, None, None) == [('live', ['s1'])]
+    assert 'cut-late' in sim_check('freeze 30-50 s', lambda t: 'freeze' if 30 <= t < 50 else 'up')[0]
+    assert 'cut-ahead' in sim_check('burst 2x 30-60 s', lambda t: 'burst' if 30 <= t < 60 else 'up')[0]
+    live = {'alive': True, 'produced': True, 'ready': [], 'seg': 2.0}
+    # the gate: a piece goes out only while the edge is under the lead (e here is edge - now - LEAD)
+    assert T(-0.1, {**live, 'ready': ['s1']}, None, None) == [('live', 1)]
+    assert T(0.1, {**live, 'ready': ['s1', 's2']}, None, None) == [], 'at the lead: it waits in the queue'
+    # bug B: "ahead" is decided BEFORE what is ready is published - and it is the queue, not the edge
+    assert T(-0.1, {**live, 'ready': ['s'] * 6}, None, None) == [('cut', 'ahead')], '12 s waiting: a burst'
+    assert T(-0.1, {**live, 'ready': ['s'] * 4, 'seg': 2.1333}, None, None) == [('live', 1)], 'a start burst (8.5 s) only waits'
+    assert T(-0.1, {**live, 'produced': False, 'ready': ['s'] * 6}, None, None) == [('live', 1)], 'nothing out yet: never cut'
     # bug A: the instance ended at EOF with nothing left: the hold is started now, and the slate waits for it
-    ended = {'alive': False, 'produced': True, 'ready': []}
-    assert T(0.2, ended, None, None) == [('hold',), ('wait',)], T(0.2, ended, None, None)
-    assert T(0.2, ended, 'ready', None) == [('fill', 'hold')]
+    ended = {'alive': False, 'produced': True, 'ready': [], 'seg': 2.0}
+    assert T(-0.2, ended, None, None) == [('hold',), ('wait',)], T(-0.2, ended, None, None)
+    assert T(-0.2, ended, 'ready', None) == [('fill', 'hold')]
+    assert T(0.1, ended, 'ready', None) == [], 'a filler waits for the lead too'
     assert T(-1.6, ended, 'rendering', None) == [('fill', 'slate')], 'not rendered by -1.5: the slate, never a gap'
-    assert T(0.2, None, 'ready', {'hold_s': 0, 'slate': True}) == [('fill', 'slate')], 'no hold after the slate'
-    assert T(0.2, None, 'ready', {'hold_s': 8.5, 'slate': False}) == [('fill', 'slate')], 'the hold is 8 s at most'
-    assert T(0.6, None, 'ready', None) == [], 'enough published ahead: nothing'
-    assert T(-2.1, live, None, None) == [('cut', 'late'), ('hold',)] and T(-2.1, live, 'ready', None) == [('cut', 'late')]
-    assert T(-1.2, live, None, None) == [('hold',)], 'speculative hold: the instance may be about to fall over'
-    assert T(None, {'alive': True, 'produced': False, 'ready': []}, None, None) == [], 'nothing before the first picture'
-    app.CANVAS_HOLD = 2.0       # (the scenes below: 2 hold pieces of 1.07 s, then the slate)
+    assert T(-0.2, None, 'ready', {'hold_s': 0, 'slate': True}) == [('fill', 'slate')], 'no hold after the slate'
+    assert T(-0.2, None, 'ready', {'hold_s': 8.5, 'slate': False}) == [('fill', 'slate')], 'the hold is 8 s at most'
+    # late: cut, and what replaces it in the same tick
+    assert T(-1.6, live, None, None) == [('cut', 'late'), ('hold',), ('fill', 'slate')]
+    assert T(-1.6, live, 'ready', None) == [('cut', 'late'), ('fill', 'hold')]
+    assert T(-1.4, live, 'ready', None) == [], 'within LATE: the push\'s margin carries it'
+    assert T(-0.6, live, None, None) == [('hold',)], 'speculative hold: the instance may be about to fall over'
+    assert T(None, {'alive': True, 'produced': False, 'ready': [], 'seg': 2.0}, None, None) == [], 'nothing before the first picture'
+    app.CANVAS_HOLD = 2.0       # (the scenes below: 1 hold piece of 2.13 s, then the slate)
 
     # ---- the filler length and the one encode (measured: audio exactly as long as video, in whole AAC frames) ----
     assert app.canvas_fill(25) == (24, 46080) and app.canvas_fill(30) == (32, 51200) and app.canvas_fill(50) == (48, 46080)
@@ -438,6 +520,99 @@ def main():
         'a failed piece moves nothing: T, the playlist and the edge are as before (no silent desync)'
     assert not list((c['dir'] / 'pub').glob('*.tmp'))
 
+    # ---- a piece's sound and picture END together (within half an AAC frame): an instance that ends at EOF writes more
+    # picture than sound (measured 50-200 ms: a hole in the sound at every live->hold switch). The longer stream's last
+    # packets go - the picture's always, the sound's only on a filler or an instance's last piece; T moves by the frames kept
+    def published(fn):
+        n = len(remux())
+        fn()
+        return remux()[n:]
+    p = src / 'tail_short_audio.ts'
+    p.write_text('live 1 7 15 4.900000 a=18')             # 0.500 s of picture, 0.384 s of sound
+    f0 = c['frames']
+    r, = published(lambda: app.canvas_publish(c, p, 'live', tail=True))
+    av = r['argv']
+    assert av[av.index('-bsf:v') + 1] == 'noise=drop=gte(n\\,11)' and av[av.index('-bsf:a') + 1] == 'noise=drop=gte(n\\,17)', av
+    assert c['frames'] == f0 + 11 and c['items'][-1][1] == round(11 / 30, 9) or abs(c['items'][-1][1] - 11 / 30) < 1e-9, c['items'][-1]
+    v_end, a_end = 4.9 + 11 / 30, 4.9 + 17 * 1024 / 48000
+    assert abs(v_end - a_end) <= 512 / 48000, 'the ends meet within half an AAC frame'
+    r, = published(lambda: app.canvas_publish(c, src / 'seg_00002.ts', 'live'))
+    assert abs(float(r['off']) + 2.4 - (app.CANVAS_T0 + c['frames'] / 30 - 15 / 30)) < 2e-6, 'the next piece starts where the kept frames end'
+    p.write_text('live 1 8 15 5.400000 a=26')             # 0.555 s of sound for 0.5 s of picture
+    r, = published(lambda: app.canvas_publish(c, p, 'live'))
+    assert '-bsf:a' not in r['argv'] and '-bsf:v' not in r['argv'], 'inside an instance the next piece carries that sound on'
+    p.write_text('live 1 9 15 5.900000 a=26')
+    r, = published(lambda: app.canvas_publish(c, p, 'live', tail=True))
+    assert r['argv'][r['argv'].index('-bsf:a') + 1] == 'noise=drop=gte(n\\,23)' and '-bsf:v' not in r['argv'], r['argv']  # 23 x 21.3 ms = 0.491 s
+    p.write_text('slate 32 1.400000 a=52')               # a filler whose sound runs 43 ms long, after its priming packet
+    r, = published(lambda: app.canvas_publish(c, p, 'slate'))
+    assert r['argv'][r['argv'].index('-bsf:a') + 1] == 'noise=drop=not(n)+gte(n\\,51)', r['argv']
+    p.write_text('live 1 10 3 6.400000 a=0')              # an instance's last 0.1 s, with no sound left to go with it
+    before = (c['seq'], c['frames'], list(c['items']))
+    assert not published(lambda: app.canvas_publish(c, p, 'live', tail=True)) and (c['seq'], c['frames'], c['items']) == before, \
+        'not aired, and nothing moves'
+    why = refused(lambda: app.canvas_publish(c, p, 'live'))
+    assert 'ไม่มีเสียง' in why and (c['seq'], c['frames'], c['items']) == before, 'anywhere else that is a fault, said'
+
+    # ---- each filler file is probed once (path, size, mtime_ns): the slate is the same file all outage long ----
+    sl = src / 'slate.ts'
+    sl.write_text('slate 64 1.400000')
+    (tmp / 'probes').unlink(missing_ok=True)
+    for _ in range(3):
+        app.canvas_publish(c, sl, 'slate')
+    app.canvas_publish(c, src / 'seg_00003.ts', 'live')
+    app.canvas_publish(c, src / 'seg_00003.ts', 'live')
+    probes = (tmp / 'probes').read_text().split()
+    assert probes.count(str(sl)) == 1 and probes.count(str(src / 'seg_00003.ts')) == 2, probes
+    time.sleep(0.01)
+    sl.write_text('slate 64 1.400000 ')                    # re-rendered: another file
+    app.canvas_publish(c, sl, 'slate')
+    assert (tmp / 'probes').read_text().split().count(str(sl)) == 2
+
+    # ---- the next piece is re-timed ahead, off the tick (canvas_stage), and landed by a rename at the gate; one that
+    # another piece took the place of is thrown away, never aired; one that could not be re-timed is said at the gate ----
+    def staged_done():
+        until(lambda: c['staged'] is None or c['staged']['done'], 'the stage thread')
+    c['staged'] = None
+    n, seq = len(remux()), c['seq']
+    app.canvas_stage(c, sl, 'slate', False)
+    staged_done()
+    assert len(remux()) == n + 1 and remux()[-1]['out'].endswith(f'p{seq:06d}.ts.stage.tmp')
+    app.canvas_publish(c, sl, 'slate')
+    assert len(remux()) == n + 1 and c['seq'] == seq + 1 and (c['dir'] / 'pub' / f'p{seq:06d}.ts').is_file(), 'landed, not re-timed again'
+    assert not list((c['dir'] / 'pub').glob('*.stage*'))
+    app.canvas_stage(c, sl, 'slate', False)
+    staged_done()
+    stale = c['staged']['path']
+    assert stale.is_file()
+    app.canvas_publish(c, src / 'seg_00004.ts', 'live')      # live came back: it takes that place
+    assert not stale.exists() and c['staged'] is None and 'live 1 4 ' in (c['dir'] / 'pub' / c['items'][-1][0]).read_text()
+    app.canvas_stage(c, sl, 'slate', False)
+    app.canvas_publish(c, src / 'seg_00005.ts', 'live')      # ... also while it is still being written
+    until(lambda: not list((c['dir'] / 'pub').glob('*.stage*')), 'the stale stage to remove its own file')
+    (tmp / 'remuxfail').touch()
+    app.canvas_stage(c, sl, 'slate', False)
+    staged_done()
+    before = (c['seq'], c['frames'], list(c['items']))
+    why = refused(lambda: app.canvas_publish(c, sl, 'slate'))
+    assert 'remux refused' in why and (c['seq'], c['frames'], c['items']) == before and c['staged'] is None, why
+    (tmp / 'remuxfail').unlink()
+
+    # ---- a push never starts 3 pieces back from an instance's short last piece (it would have ~2 s less to go on for
+    # as long as it runs): logo_feed waits for 3 whole pieces ----
+    g = {'stage': 'guard', 'canvas': True, 'feed': '/x/pub/out.m3u8', 'items': [('a', 2.133), ('b', 2.133), ('c', 0.3)]}
+    app.LOGO_RUN['guard'] = g
+    try:
+        assert app.logo_feed('guard') is None
+        g['items'] += [('d', 2.133)]
+        assert app.logo_feed('guard') is None
+        g['items'] += [('e', 2.133), ('f', 2.133)]
+        assert app.logo_feed('guard') == '/x/pub/out.m3u8'
+        g['items'] = [('a', 0.5), ('b', 0.5), ('c', 0.5)]
+        assert app.logo_feed('guard') == '/x/pub/out.m3u8', 'whole pieces of any length'
+    finally:
+        app.LOGO_RUN.pop('guard', None)
+
     # ---- "stuck" is the edge fallen behind real time, not a pause in publishing: at a stage drop the canvas publishes
     # nothing for 4-7 s while its edge is still ahead (measured end to end), and that is no reason to call the admin ----
     now = time.time()
@@ -477,13 +652,23 @@ def main():
     assert len([x for x in kinds() if x[0] == 'live']) >= 3, 'the first feed waits for 3 live pieces, as today'
     raw = app.logo_live('main')
     assert raw.startswith(b'\xff\xd8JPEG-of-p0') and raw.endswith(b'.ts'), 'the page sees the newest published piece'
-    stage_off('main')
+    keep_min, app.RECONNECT_MIN = app.RECONNECT_MIN, 0.2   # (the slate now comes ~2 pieces after the drop, past 1.8 s: the
+    stage_off('main')                                       # clean row must still be waiting when the stage returns)
     rows, end = set(), time.time() + 10
+    es = []
     while time.time() < end and 'slate' not in rows:
         rows.add(shown('main', a))
+        es.append(canvas()['edge'] - time.time())
         assert view('main', a)['status'] == 'streaming' and view('main', b)['status'] == 'streaming', view('main', a)
         time.sleep(0.02)
     assert rows >= {'live', 'hold', 'slate'}, rows
+    for _ in range(150):                    # and a few slate pieces
+        es.append(canvas()['edge'] - time.time())
+        time.sleep(0.02)
+    LEAD = app.CANVAS_LEAD
+    assert LEAD - 1.0 <= min(es) and max(es) <= LEAD + 64 / 30 + 0.3, \
+        f'the edge held at the lead through live, hold and slate: e in [{min(es):.2f}, {max(es):.2f}], lead {LEAD}'
+    assert any(r['out'].endswith('.stage.tmp') for r in remux()), 'fillers re-timed ahead, off the tick'
     raw = app.logo_live('main')
     wait('main', cl, 'waiting')
     assert 'เวทีไม่มีสัญญาณ' in view('main', cl)['text'], 'the clean row waits for the stage, exactly as before'
@@ -491,6 +676,7 @@ def main():
     until(lambda: shown('main', a) == 'live', 'live again')
     until(lambda: len(lcalls('main')) == 2, 'a second instance')
     wait('main', cl, 'streaming')
+    app.RECONNECT_MIN = keep_min
     assert count('k-yt') == 1 and count('k-fb') == 1, 'the platform connection was never touched'
     ks = kinds()
     i_hold, i_slate = ks.index('hold'), ks.index('slate')
@@ -511,9 +697,10 @@ def main():
         assert any(cmd[i:i + len(enc)] == enc for i in range(len(cmd))), cmd
         assert '-sseof' not in cmd and '-output_ts_offset' not in cmd, 'no -sseof (no frame on 9.1), no 80000 offset on a piece'
     assert enc[enc.index('-g') + 1] == '64' and enc[enc.index('-force_key_frames') + 1] == 'expr:gte(t,n_forced*64/30)'
+    assert enc[enc.index('-bf') + 1] == '0', 'no B-frames: a piece is trimmed by its last frames in file order'
     assert 'h264_metadata=video_full_range_flag=0:colour_primaries=1' in enc[enc.index('-bsf:v') + 1]
-    for cmd in (sl, ho):
-        assert cmd[cmd.index('-frames:v') + 1] == '32' and 'atrim=end_sample=51200' in cmd[cmd.index('-filter_complex') + 1], cmd
+    for cmd in (sl, ho):     # a filler is one instance segment (one GOP): 64 frames, 100 AAC frames at 30 fps
+        assert cmd[cmd.index('-frames:v') + 1] == '64' and 'atrim=end_sample=102400' in cmd[cmd.index('-filter_complex') + 1], cmd
         assert cmd[cmd.index('-mpegts_flags') + 1] == '+initial_discontinuity'
     assert sl[sl.index('-loop') + 3] == '30' and str(app.LOGO_SLATE) in sl and cfg['path'] in sl, 'the slate: our PNG + the stage logo'
     assert app.logo_filter(cfg, app.canvas_head(30)) in sl[sl.index('-filter_complex') + 1], 'its logo drawn by logo_filter'
@@ -555,6 +742,7 @@ def main():
     assert 1.9 <= cut_at - last1 <= 3.6, f'cut {cut_at - last1:.2f} s after its last piece (LATE {app.CANVAS_LATE} + up to 0.5 published ahead)'
     until(lambda: ('live', 2) in kinds(), 'the next instance on air')
     assert not [r for r in remux() if r['body'].startswith('live 1 ') and r['t'] > cut_at], 'a cut instance never goes out again'
+    assert not [r for r in AIRED if r['body'].startswith('live 1 ') and r['t'] > cut_at], 'a cut instance never goes out again'
     assert count('k-yt') == 1 and view('main', a)['status'] == 'streaming'
     stop_all()
 
@@ -585,7 +773,8 @@ def main():
         if canvas().get('edge'):
             emax = max(emax, canvas()['edge'] - time.time())
         time.sleep(0.01)
-    assert any('ภาพมาเร็วกว่าเวลาจริง' in x for x in texts_since('main', t0)) and emax < app.CANVAS_AHEAD + 1.5, emax
+    assert any('ภาพมาเร็วกว่าเวลาจริง' in x for x in texts_since('main', t0)) and emax < app.CANVAS_LEAD + 0.5 + 0.3, \
+        f'the burst waited in the queue, the edge stayed at the lead: e max {emax:.2f}'
     until(lambda: ('live', 2) in kinds(), 'a fresh instance at the live edge')
     stop_all()
 
@@ -607,11 +796,11 @@ def main():
     keep_stuck, app.CANVAS_STUCK = app.CANVAS_STUCK, 2.5
     real_pub, boom = app.canvas_publish, []
 
-    def flaky(c, src, kind):
+    def flaky(c, src, kind, tail=False):
         if c['ever'] and not boom:
             boom.append(1)
             raise ClipError('ทดสอบ: ต่อชิ้นภาพไม่ได้หนึ่งครั้ง')
-        return real_pub(c, src, kind)
+        return real_pub(c, src, kind, tail)
     plan()
     app.canvas_publish = flaky
     try:
@@ -621,7 +810,7 @@ def main():
         n = len(remux())
         until(lambda: len(remux()) > n + 2, 'the canvas carrying on')
 
-        def dead(c, src, kind):
+        def dead(c, src, kind, tail=False):
             raise ClipError('ทดสอบ: ต่อไม่ได้เลย')
         app.canvas_publish = dead
         until(lambda: 'canvas-stuck:main' in app.WARNINGS, 'the stuck bar', timeout=8)
