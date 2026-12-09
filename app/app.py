@@ -1243,7 +1243,7 @@ CANVAS_AHEAD = 8           # ... and this far ahead (a burst), checked before pu
 CANVAS_HOLD = float(os.environ.get('CANVAS_HOLD_S') or 8)   # the frozen last frame at most this long, then the slate
 CANVAS_HOLD_WAIT = -1.5    # a hold not rendered by then: the slate goes out instead (never a gap)
 CANVAS_LIST, CANVAS_KEEP = 12, 16   # pieces listed in out.m3u8 / kept on disk (the reader stays inside even ~9 s ahead)
-CANVAS_STUCK = 4           # nothing published for this long: the canvas itself is stuck
+CANVAS_STUCK = 4           # the published edge this far behind real time: the canvas itself is stuck (its rule keeps it ahead)
 CANVAS_T0 = 10.0           # where the output timeline starts (s). ponytail: 33-bit MPEG-TS wraps it at ~26.5 h; YouTube ends a live at 12 h
 CANVAS_LATE_BAR = 3        # late cuts within 10 minutes that put it in the yellow bar
 CANVAS_SLOW = 60           # an instance under 0.98x for this long: the yellow bar
@@ -2191,10 +2191,11 @@ def logo_kill(stage, why):
 
 def logo_ok(stage):
     """Is the stage's logo feed there and its encoder not being cut? (A push is judged only while this holds.) The
-    canvas: it has had live picture and published within CANVAS_STUCK - whatever its current instance is doing."""
+    canvas: it has had live picture and its published edge is not CANVAS_STUCK behind real time - whatever its current
+    instance is doing."""
     enc = LOGO_RUN.get(stage)
     if enc and enc.get('canvas'):
-        return bool(enc['feed'] and enc['published_at'] and time.time() - enc['published_at'] < CANVAS_STUCK)
+        return bool(enc['feed'] and enc['edge'] and time.time() - enc['edge'] < CANVAS_STUCK)
     proc = enc and enc.get('proc')
     return bool(enc and enc['feed'] and proc and proc.poll() is None and not proc.why)
 
@@ -3023,12 +3024,14 @@ def restream_watch_once(now=None):
         runs = list(RESTREAM_RUN.values())
         encs = list(LOGO_RUN.values())
     now = now or time.time()
-    # a canvas publishes every second or two whatever the stage does: a still edge is the canvas itself stuck (a hung
-    # ffmpeg, its thread). Judged here, outside it. (Before the early return: an ended canvas takes its bar with it.)
+    # a canvas keeps its published edge ahead of real time whatever the stage does: an edge fallen behind is the canvas
+    # itself stuck (a hung ffmpeg, its thread). Not "nothing published for a while": while the edge is ahead nothing is
+    # published by design (measured end to end: 4-7 s at most stage drops, the edge still ahead). Judged here, outside
+    # it. (Before the early return: an ended canvas takes its bar with it.)
     sync_warnings('canvas-stuck:', {f'canvas-stuck:{c["stage"]}': f'ตัวต่อภาพต่อเนื่องของเวที {c["stage"]} ค้าง: ไม่มีภาพใหม่ออกมา '
                                     f'{now - c["published_at"]:.0f} วินาทีแล้ว ช่องที่ใส่โลโก้จะค้างตาม แจ้งผู้ดูแล'
-                                    for c in encs if c.get('canvas') and c['ever'] and c['published_at']
-                                    and now - c['published_at'] > CANVAS_STUCK})
+                                    for c in encs if c.get('canvas') and c['ever'] and c['edge']
+                                    and now - c['edge'] > CANVAS_STUCK})
     if not runs and not encs:
         return
     sample_stages()

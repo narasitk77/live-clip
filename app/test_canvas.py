@@ -438,6 +438,22 @@ def main():
         'a failed piece moves nothing: T, the playlist and the edge are as before (no silent desync)'
     assert not list((c['dir'] / 'pub').glob('*.tmp'))
 
+    # ---- "stuck" is the edge fallen behind real time, not a pause in publishing: at a stage drop the canvas publishes
+    # nothing for 4-7 s while its edge is still ahead (measured end to end), and that is no reason to call the admin ----
+    now = time.time()
+    su = {'stage': 'stuckunit', 'canvas': True, 'ever': True, 'feed': 'x', 'published_at': now - 6, 'edge': now + 1}
+    app.LOGO_RUN['stuckunit'] = su
+    try:
+        app.restream_watch_once(now)
+        assert 'canvas-stuck:stuckunit' not in app.WARNINGS and app.logo_ok('stuckunit'), 'a pause with the edge ahead'
+        su['edge'] = now - app.CANVAS_STUCK - 1
+        app.restream_watch_once(now)
+        assert 'ค้าง' in app.WARNINGS.get('canvas-stuck:stuckunit', '') and not app.logo_ok('stuckunit')
+    finally:
+        app.LOGO_RUN.pop('stuckunit', None)
+    app.restream_watch_once()
+    assert 'canvas-stuck:stuckunit' not in app.WARNINGS
+
     # ---- the stage's logo, three destinations: two ticked, one clean ----
     stage_on('main')
     plan()
