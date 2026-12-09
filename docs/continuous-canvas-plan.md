@@ -207,7 +207,9 @@ short) / B (720p30 44.1 kHz), 5–7 EOFs of which half with a stage drop, ffmpeg
   - At session start the rule is as today: 2 starts that never produced, or `LOGO_CONNECT` = refuse.
   - After the first live picture, the canvas never gives up by itself (slate plus bar).
 - **No automatic stop on the slate**, as you asked. Alerts escalate instead (section 7).
-- **Pin the base image** (step 1) and set the code defaults `LOGO_PRESET='ultrafast'` and `LOGO_KBPS=4500`, matching the production `.env`.
+- **Pin the base image** (step 1). ~~Set the code defaults `LOGO_PRESET='ultrafast'` and `LOGO_KBPS=4500`~~ - reverted after review: with
+  `LOGO_CANVAS=0` the branch must behave exactly as main, so the defaults stay veryfast / 6000 here; changing them is a separate change for you
+  to approve (production's `.env` is said to set ultrafast / 4500 already, which would make it a no-op there).
 - **No apk packages added.** Only the image's own ffmpeg/ffprobe is used. The slate is a PNG committed to the repo; no fonts or drawtext.
 
 ## 4. Steps in order
@@ -261,7 +263,8 @@ COPY app/app.py app/index.html app/logo-thestandard.png app/slate.png ./
 ```
 
 - A missing slate.png or a changed ffmpeg minor version fails the build loudly.
-- The `LOGO_PRESET` / `LOGO_KBPS` comments in all 3 compose files change to ultrafast / 4500.
+- (Reverted: the `LOGO_PRESET` / `LOGO_KBPS` defaults in the compose files stay veryfast / 6000.) The compose files pass `LOGO_CANVAS`,
+  `LOGO_FPS`, `CANVAS_HOLD_S`, `CANVAS_LEAD` to web (without them the flag could not be turned on from `.env` / Portainer).
 
 ### Step 2: code (app/app.py), about 400 lines
 

@@ -77,8 +77,12 @@ services:
       RESTREAM_PIN: ${RESTREAM_PIN:-}   # unset = Restream off; 12+ chars, not only digits
       RESTREAM_MAX: ${RESTREAM_MAX:-4}
       LOGO_MAX_STAGES: ${LOGO_MAX_STAGES:-1}   # stages re-encoded with a logo at once (CPU: ~1.9 cores each at 1080p veryfast)
-      LOGO_PRESET: ${LOGO_PRESET:-ultrafast}    # x264 preset of the logo encoder (veryfast: ~1.9 cores, sharper)
-      LOGO_KBPS: ${LOGO_KBPS:-4500}             # video bitrate of the logo channels
+      LOGO_PRESET: ${LOGO_PRESET:-veryfast}     # x264 preset of the logo encoder (superfast: ~1.3 cores, softer)
+      LOGO_KBPS: ${LOGO_KBPS:-6000}             # video bitrate of the logo channels
+      LOGO_CANVAS: ${LOGO_CANVAS:-0}            # 1 = continuous canvas for the logo channels (README "ภาพต่อเนื่อง")
+      LOGO_FPS: ${LOGO_FPS:-}                   # the canvas's frame rate: empty (from the stage), 25, 30, 50 or 60
+      CANVAS_HOLD_S: ${CANVAS_HOLD_S:-}         # the canvas's frozen last frame at most this long (s), then the slate; empty = 8
+      CANVAS_LEAD: ${CANVAS_LEAD:-}             # how far ahead of real time the canvas publishes (s); empty = 3
       RESTREAM_SOURCE: ${RESTREAM_SOURCE:-}
       REPLAY_ALLOW_HOSTS: ${REPLAY_ALLOW_HOSTS:-}
       NOTIFY_WEBHOOK: ${NOTIFY_WEBHOOK:-}   # a Discord webhook: yellow-bar warnings and Relay events also go there

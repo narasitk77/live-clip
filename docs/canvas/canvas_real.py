@@ -1,7 +1,10 @@
 # The real thing, offline: app.run_canvas + two real copy pushes on the image's own ffmpeg. The "stage" is a file read in
 # real time after a start burst (-readrate_initial_burst BURST: like an instance reading MediaMTX, which gets its first
-# ~6 s at once), cycling live A (1080p50 bt709 48 kHz) and live B (720p30 untagged 44.1 kHz); each live spell ends at EOF
-# (the instance's last piece has more picture than sound) and every other one is followed by a stage drop (hold, slate).
+# ~6 s at once), cycling live A (1080p50 bt709 48 kHz), live B (720p30 untagged 44.1 kHz) and live C (1440x1080 SAR 4:3 -
+# anamorphic, 16:9 on screen - with 5 of its AAC frames lost, timestamps kept: a sender's lost packets; the A/V line of
+# a push must stay flat through C); each live spell ends at EOF (the instance's last piece has more picture than sound)
+# and every other one is followed by a stage drop (hold, slate). Each source's picture area on the canvas is printed
+# (canvas_head + cropdetect: all three must fill 1920:1080).
 # Push 1 starts at the canvas's birth, push 2 during the second instance; push 3 starts with it and is dropped in the
 # middle of the first slate, so that it connects again mid-slate (a push cannot START on a stage without signal:
 # start_restream refuses). The pushes write FLV files instead of RTMP (push 3's holds what it sent after reconnecting).
@@ -18,6 +21,9 @@ F = int(os.environ.get('F', '25'))
 CYCLES = int(os.environ.get('CYCLES', '5'))
 BURST = os.environ.get('BURST', '6')
 os.environ.update(DATA_DIR='/w/data', LOGO_TMP='/w/feed', LOGO_CANVAS='1', LOGO_FPS=str(F), MEDIAMTX_API_PASS='x')
+# the encode the plan's measurements used (production's .env per the plan); the code's defaults are main's veryfast/6000
+os.environ.setdefault('LOGO_PRESET', 'ultrafast')
+os.environ.setdefault('LOGO_KBPS', '4500')
 os.chdir('/w')
 sys.path.insert(0, '/app')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,9 +31,9 @@ import app  # noqa: E402
 FF = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y']
 
 
-def src(name, size, rate, ar, tagged, secs, short):
+def src(name, size, rate, ar, tagged, secs, short, sar='1'):
     tag = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] if tagged else []
-    subprocess.run(FF + ['-f', 'lavfi', '-i', rf'color=c=black:s={size}:r={rate},geq=lum=if(lt(mod(T\,1)\,0.08)\,235\,16):cb=128:cr=128',
+    subprocess.run(FF + ['-f', 'lavfi', '-i', rf'color=c=black:s={size}:r={rate},geq=lum=if(lt(mod(T\,1)\,0.08)\,235\,16):cb=128:cr=128,setsar={sar}',
                          '-f', 'lavfi', '-t', str(secs - short), '-i', rf'aevalsrc=if(lt(mod(t\,1)\,0.08)\,0.8*sin(2*PI*1000*t)\,0):s={ar}',
                          '-t', str(secs), '-c:v', 'libx264', '-preset', 'ultrafast', '-g', str(rate), *tag, '-c:a', 'aac', '-f', 'mpegts', name],
                    check=True)
@@ -35,6 +41,13 @@ def src(name, size, rate, ar, tagged, secs, short):
 
 src('A.ts', '1920x1080', 50, 48000, True, 20, 0.15)       # its sound ends 150 ms before its picture (as a sender that stops)
 src('B.ts', '1280x720', 30, 44100, False, 16, 0)
+src('C0.ts', '1440x1080', 25, 48000, True, 18, 0, sar='4/3')
+subprocess.run(FF + ['-i', 'C0.ts', '-map', '0', '-c', 'copy', '-bsf:a', 'noise=drop=' + '+'.join(rf'eq(n\,{n})' for n in (117, 164, 211, 258, 305)),
+                     '-f', 'mpegts', 'C.ts'], check=True)
+for name in ('A.ts', 'B.ts', 'C.ts'):
+    r = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-i', name, '-filter_complex', app.canvas_head(F) + ',cropdetect=limit=0.5:round=2:reset=0[v]',
+                        '-map', '[v]', '-f', 'null', '-'], capture_output=True, text=True)
+    print(f'picture area of {name} on the canvas: {(re.findall(r"crop=[0-9:]+", r.stderr) or ["?"])[-1]} (want 1920:1080:0:0)', flush=True)
 load = None
 if os.environ.get('LOAD') == '1':
     load = subprocess.Popen(FF + ['-re', '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=50', '-vf', 'fps=25', '-c:v', 'libx264',
@@ -134,7 +147,7 @@ for i in range(CYCLES):
             wait_for(lambda: app.RESTREAM_RUN[('main', d3)]['retries'] == 1 and app.RESTREAM_RUN[('main', d3)]['status'] == 'streaming',
                      '   push 3 dropped and back, mid-slate', 30)
         time.sleep(6)
-        CUR[0] = 'B.ts' if CUR[0] == 'A.ts' else 'A.ts'
+        CUR[0] = {'A.ts': 'B.ts', 'B.ts': 'C.ts', 'C.ts': 'A.ts'}[CUR[0]]
         READY.add('main')
     wait_for(lambda: inst_k() > k, f'cycle {i + 1}: live {CUR[0]} from instance {k + 1}'
              + ('' if i % 2 else ' (the last one ended at EOF while the stage flowed)'), 90)

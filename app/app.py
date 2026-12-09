@@ -1214,8 +1214,8 @@ LOGOS = DATA / 'logos'             # <stage>.png as uploaded, .json {corner, siz
 LOGO_TMP = Path(os.environ.get('LOGO_TMP') or ('/dev/shm/live-clip-logo' if os.path.isdir('/dev/shm')
                                                else os.path.join(tempfile.gettempdir(), 'live-clip-logo')))
 LOGO_MAX_STAGES = int(os.environ.get('LOGO_MAX_STAGES') or 1)   # stages encoded at once: the CPU's limit, not a taste
-LOGO_PRESET = os.environ.get('LOGO_PRESET') or 'ultrafast'       # as production's .env (veryfast: ~1.9 cores, sharper)
-LOGO_KBPS = int(os.environ.get('LOGO_KBPS') or 4500)
+LOGO_PRESET = os.environ.get('LOGO_PRESET') or 'veryfast'        # superfast: ~1.3 cores, a softer picture
+LOGO_KBPS = int(os.environ.get('LOGO_KBPS') or 6000)
 LOGO_SEG, LOGO_LIST, LOGO_MIN_SEGS = 2, 6, 3   # s per segment; segments listed; listed before a push may read (it starts 3 back)
 LOGO_CONNECT = 30                  # the feed not readable this long after the encoder started: kill it
 LOGO_CALM = 600                    # a feed steady this long clears the "encoder restarted" bar
@@ -1694,6 +1694,7 @@ def run_push(stage, did):
                     continue
             run.update(spawned=time.time(), advance_at=None, rate=None, lag=None, killed=None, sent=0.0, bytes=0,
                        kbps=None, ts_warn=0, joins=0)
+            set_warning(f'canvas-joins:{stage}:{did}', None)    # (its text counts "in this connection")
             rs_status(run, 'connecting', run['text'] if run['status'] == 'retrying' else None)
             tail = deque(maxlen=8)    # the cause is several lines up: the last ones only say "I/O error"
             rc, api_err = None, False
@@ -2167,7 +2168,8 @@ def logo_feed(stage):
             if LOGO_CANVAS:
                 enc.update(canvas=True, fps=None, inst=None, dying=None, hold=None, out=None, ever=False, edge=None, seq=0,
                            frames=0, items=[], last_live=None, published_at=None, shown=None, shown_since=None, out_at=None,
-                           fills=deque(maxlen=200), lates=deque(maxlen=200), fault=None, slow_since=None, staged=None)
+                           fills=deque(maxlen=200), lates=deque(maxlen=200), ends=deque(maxlen=200), end_why=None, fault=None,
+                           slow_since=None, staged=None)
             try:
                 threading.Thread(target=run_canvas if LOGO_CANVAS else run_logo, args=(stage,), daemon=True,
                                  name=f'logo-{stage}').start()
@@ -2553,8 +2555,9 @@ def canvas_fill(F):
 def canvas_head(F):
     """The stage's picture made the canvas's: 1920x1080 whatever comes in (letterboxed, never stretched), square pixels,
     F fps from 0. Every instance and the slate go through it, so all pieces share one SPS (M2) and a resolution change
-    mid-show leaves the logo exactly where it was (M4)."""
-    return (f'[0:v:0]scale={CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=decrease,pad={CANVAS_W}:{CANVAS_H}:-1:-1,'
+    mid-show leaves the logo exactly where it was (M4). reset_sar=1: the fit is by the source's DISPLAY aspect (measured
+    on 9.1: without it 1440x1080 SAR 4:3 aired as a squeezed 4:3 picture, 720x576 SAR 64:45 1350 wide)."""
+    return (f'[0:v:0]scale={CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=decrease:reset_sar=1,pad={CANVAS_W}:{CANVAS_H}:-1:-1,'
             f'setsar=1,fps={F}:start_time=0')
 
 
@@ -2577,14 +2580,17 @@ def canvas_cmd(stage, cfg, out, via, F):
     to 48 kHz from 0, one encode (canvas_enc), HLS with program dates into out/ (parse_playlist reads it). The audio is
     mandatory ([a], no "?"): a video-only stretch followed by audio would move the push's timeline, and start_restream
     refuses a stage without audio anyway. "-reinit_filter 0" as in logo_cmd: on 9.1 a size change goes on with the logo
-    intact and a sample-rate change ends the instance (M4) - both safe."""
+    intact and a sample-rate change ends the instance (M4) - both safe. min_hard_comp=0.02: a lost source AAC frame
+    (21.3 ms) is filled with silence; at the default 0.1 each one moved the sound 21 ms earlier, up to -100 ms (measured
+    on 9.1). No omit_endlist: an instance that ends writes #EXT-X-ENDLIST, which is how its last piece is known (one that
+    is cut never writes it, and is never aired)."""
     g = 2 * canvas_fill(F)[0]
     return LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2',
                           '-reinit_filter', '0', *restream_input(stage, via), '-i', cfg['path'],
-                          '-filter_complex', logo_filter(cfg, canvas_head(F)) + ';[0:a:0]aresample=48000:async=1:first_pts=0[a]',
+                          '-filter_complex', logo_filter(cfg, canvas_head(F)) + ';[0:a:0]aresample=48000:async=1:min_hard_comp=0.02:first_pts=0[a]',
                           '-map', '[v]', '-map', '[a]', *canvas_enc(F), '-max_muxing_queue_size', '1024',
                           '-f', 'hls', '-hls_time', f'{g / F:g}', '-hls_list_size', str(LOGO_LIST), '-hls_delete_threshold', '2',
-                          '-hls_flags', 'delete_segments+omit_endlist+temp_file+independent_segments+program_date_time',
+                          '-hls_flags', 'delete_segments+temp_file+independent_segments+program_date_time',
                           '-hls_segment_options', 'mpegts_flags=+initial_discontinuity',
                           '-hls_segment_filename', str(out / 'seg_%05d.ts'), str(out / 'index.m3u8')]
 
@@ -2671,11 +2677,14 @@ def canvas_fault(c, text):
 
 
 def canvas_new(c, inst):
-    """The instance's segments not taken yet, in order (its playlist lists finished segments only: temp_file)."""
+    """The instance's segments not taken yet, in order (its playlist lists finished segments only: temp_file), and
+    whether it has ended: #EXT-X-ENDLIST, written with its last segment - before its process is gone."""
     try:
-        names = [x.name for x in parse_playlist((inst['dir'] / 'index.m3u8').read_text())]
+        text = (inst['dir'] / 'index.m3u8').read_text()
     except FileNotFoundError:
         return []
+    inst['ended'] = '#EXT-X-ENDLIST' in text
+    names = [x.name for x in parse_playlist(text)]
     new = [n for n in names if int(n[4:-3]) > inst['last']]
     if new:
         if inst['last'] >= 0 and int(new[0][4:-3]) > inst['last'] + 1:
@@ -2718,8 +2727,10 @@ def canvas_retime(c, src, kind, tail, T, out):
     packet a fresh encode starts with (1024 samples before its video: it would overlap the last piece). Its audio and
     video END together too, within half an AAC frame: an instance that ends at EOF writes 50-200 ms more picture than
     sound (measured end to end: a hole of that length in the sound at every live->hold switch). The longer stream's last
-    packets are dropped - the picture's always, the sound's only on a filler or an instance's last piece (inside an
-    instance the next piece carries that sound on; its segments end together anyway, being whole AAC frames).
+    packets are dropped - the picture's always, the sound's only on a filler, an instance's last piece, or a piece whose
+    picture was just cut to its sound (that is an instance's end even when one more piece follows it: a last piece of 1
+    frame and no sound is not aired, and this one's sound must not run on into the hold - measured −16 ms end to end).
+    Inside an instance the next piece carries that sound on; its segments end together anyway, being whole AAC frames.
     Measured on 9.1: the noise bsf's n counts each stream's packets in file order. -> video frames kept (0: nothing worth
     airing in an instance's last piece; raised for any other piece)"""
     F, st = c['fps'], src.stat()
@@ -2731,7 +2742,7 @@ def canvas_retime(c, src, kind, tail, T, out):
         kv = sum(x + vfr <= a[-1] + afr + half + eps for x in v)
     if i1 <= i0:
         kv = 0
-    elif kv and (kind != 'live' or tail):                    # the sound runs on: cut to the (kept) picture
+    elif kv and (kind != 'live' or tail or kv < len(v)):     # the sound runs on: cut to the (kept) picture
         i1 = i0 + sum(x + afr <= v[kv - 1] + vfr + half + eps for x in a[i0:])
     if not kv:
         if tail:
@@ -2779,7 +2790,9 @@ def canvas_unstage(c):
 def canvas_stage(c, src, kind, tail):
     """Re-time the piece that will go out next, off the tick, so that the gate later lands it with a rename: the remux
     costs 0.07 s idle but up to 1.6 s with an encode alongside (measured), and done at the gate every bit of that would
-    come off a push's margin. Only ever one; a different next piece replaces it."""
+    come off a push's margin. Only ever one; a different next piece replaces it. Each job has a file of its own (the
+    same seq is staged again when the next piece changes while a remux still runs: on one shared path the old ffmpeg
+    went on writing into the piece the gate had just aired, and its cleanup deleted the new job's file)."""
     try:
         key = canvas_key(c, src, tail)
     except OSError:
@@ -2788,7 +2801,8 @@ def canvas_stage(c, src, kind, tail):
     if job and job['key'] == key:
         return
     canvas_unstage(c)
-    job = c['staged'] = {'key': key, 'path': c['dir'] / 'pub' / f'p{c["seq"]:06d}.ts.stage', 'kept': None, 'err': None, 'done': False}
+    job = c['staged'] = {'key': key, 'path': c['dir'] / 'pub' / f'p{c["seq"]:06d}.{uuid.uuid4().hex[:8]}.ts.stage',
+                         'kept': None, 'err': None, 'done': False}
     T = CANVAS_T0 + c['frames'] / c['fps']
 
     def run():
@@ -2859,7 +2873,9 @@ def canvas_publish(c, src, kind, tail=False):
         if not c['out']:
             c['out'], c['out_at'] = {'hold_s': 0.0, 'slate': False, 'slate_s': 0.0}, now
             c['fills'].append(now)
-            rs_event(stage, 'ภาพต่อเนื่อง', f'สัญญาณเวทีขาด {fmt_time(now)}: ออก{CANVAS_SHOWN[kind]}แทน ช่องที่ใส่โลโก้ยังต่ออยู่')
+            late_hold = kind == 'slate' and c['hold'] and c['hold']['state'] == 'rendering'
+            rs_event(stage, 'ภาพต่อเนื่อง', f'สัญญาณเวทีขาด {fmt_time(now)}: ออก{CANVAS_SHOWN[kind]} แทน ช่องที่ใส่โลโก้ยังต่ออยู่'
+                     + (' (ข้ามภาพค้าง: ทำภาพค้างไม่เสร็จทันเวลา เครื่องอาจช้า)' if late_hold else ''))
         elif kind == 'slate' and not c['out']['slate']:
             rs_event(stage, 'ภาพต่อเนื่อง', f'ภาพค้างครบ {c["out"]["hold_s"]:.0f} วินาที: ออกภาพพัก "รอสัญญาณ" แทน')
         if kind == 'hold':
@@ -2919,10 +2935,15 @@ def canvas_holding(stage):
 
 def canvas_not_live(stage, did):
     """A live-set member that carries the logo while its canvas airs the hold or the slate is not ready for Go Live: a set
-    must not go live onto the slate by itself. -> the reason, or None"""
+    must not go live onto the slate by itself. Nor in the first moments of live picture: a push plays what is published
+    about 3 pieces late (it reads 3 back at real time; measured 3.3-5.6 s with 2 s pieces), so live counts once it has
+    been published for as long as the last 3 pieces last. -> the reason, or None"""
     run, c = RESTREAM_RUN.get((stage, did)), LOGO_RUN.get(stage)
-    if LOGO_CANVAS and run and run.get('logo') and c and c.get('canvas') and c['shown'] != 'live':
-        return 'เวทียังไม่มีภาพสด (ช่องนี้ออกภาพพักอยู่)'
+    if LOGO_CANVAS and run and run.get('logo') and c and c.get('canvas'):
+        if c['shown'] != 'live':
+            return 'เวทียังไม่มีภาพสด (ช่องนี้ออกภาพพักอยู่)'
+        if time.time() - c['shown_since'] < sum(x for _, x in c['items'][-3:]):
+            return 'ภาพสดเพิ่งกลับมา รออีกไม่กี่วินาทีให้ภาพสดถึงปลายทาง'
     return None
 
 
@@ -2940,14 +2961,19 @@ def canvas_hold_start(c):
 
 
 def canvas_spawn(c, stage, cfg, k):
-    """Start instance k into enc-k/. Its stderr is read off the tick, by the same reader as run_logo's (logo_read)."""
+    """Start instance k into enc-k/. Its stderr is read off the tick, by the same reader as run_logo's (logo_read).
+    A start that fails raises, with its directory gone."""
     out = c['dir'] / f'enc-{k}'
-    out.mkdir()
-    proc = subprocess.Popen(canvas_cmd(stage, cfg, out, c['via'], c['fps']), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace')
+    try:
+        out.mkdir()
+        proc = subprocess.Popen(canvas_cmd(stage, cfg, out, c['via'], c['fps']), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace')
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
     proc.why = None      # why it was cut, if it is (logo_cut)
     c.update(out_s=0.0, advance_at=None, speed=None, dec_err=0, fed_at=None, bad_at=0.0)
-    inst = {'proc': proc, 'dir': out, 'k': k, 'spawned': time.time(), 'alive': True, 'produced': False, 'ready': [],
+    inst = {'proc': proc, 'dir': out, 'spawned': time.time(), 'alive': True, 'ended': False, 'produced': False, 'ready': [],
             'last': -1, 'tail': (), 'seg': 2 * canvas_fill(c['fps'])[0] / c['fps']}
 
     def read():
@@ -2960,6 +2986,36 @@ def canvas_spawn(c, stage, cfg, k):
     inst['reader'] = threading.Thread(target=read, daemon=True, name=f'canvas-{stage}-{k}')
     inst['reader'].start()
     return inst
+
+
+def canvas_bar(c, now):
+    """The canvas's yellow bar, built every tick - also one whose work raised, or a fault repeating every tick would never
+    reach it (or leave it frozen on an old reason). Keys of their own, so each new condition (and every RECONNECT_MIN of
+    slate) is an alert."""
+    stage, inst, bar = c['stage'], c['inst'], {}
+    if c['shown'] == 'slate' and now - c['shown_since'] > CANVAS_SLATE_BAR:
+        mins = (now - c['shown_since']) / 60
+        n = int(mins // (RECONNECT_MIN or 1))
+        bar[f'canvas:{stage}:slate{n}'] = (
+            f'เวที {stage}: ช่องที่ใส่โลโก้ออกภาพพัก "รอสัญญาณ" มาตั้งแต่ {fmt_time(c["shown_since"])[:5]} '
+            + (f'นาน {mins:.0f} นาทีแล้ว ระบบไม่หยุดส่งให้เอง กดหยุดถ้าจบรายการแล้ว' if n else
+               '(เวทีไม่มีสัญญาณ ช่องยังต่ออยู่ ภาพสดกลับมาเมื่อไรออกต่อเอง)'))
+    late = sum(now - t < 600 for t in c['lates'])
+    if late >= CANVAS_LATE_BAR:
+        bar[f'canvas:{stage}:late'] = (f'เวที {stage}: ภาพหรือเสียงจากเครื่องส่งขาดเป็นช่วง ๆ ตัดตัวใส่โลโก้แล้วเริ่มใหม่ {late} ครั้ง'
+                                       'ใน 10 นาที (ผู้ชมเห็นภาพค้าง/ภาพพักสั้น ๆ) ตรวจเครื่องส่งและเน็ตของเวที')
+    ends = sum(now - t < 600 for t in c['ends'])
+    if ends >= CANVAS_LATE_BAR:
+        bar[f'canvas:{stage}:ends'] = (f'เวที {stage}: ตัวใส่โลโก้จบเองทั้งที่เวทียังส่งอยู่ {ends} ครั้งใน 10 นาที (ผู้ชมเห็นภาพค้าง/ภาพพักสั้น ๆ) '
+                                       f'ล่าสุด: {c["end_why"]}')
+    slow = bool(inst and inst['produced'] and c['speed'] is not None and c['speed'] < 0.98)
+    c['slow_since'] = (c['slow_since'] or now) if slow else None
+    if slow and now - c['slow_since'] > CANVAS_SLOW:
+        bar[f'canvas:{stage}:slow'] = (f'เวที {stage}: ตัวใส่โลโก้ทำงานช้ากว่าเวลาจริง (ความเร็ว {c["speed"]}x นานกว่า '
+                                       f'{CANVAS_SLOW:g} วินาที): ภาพหรือเสียงจากเครื่องส่งขาดเป็นช่วง หรือเครื่องเข้ารหัสไม่ทัน')
+    if c['fault'] and now - c['fault'][0] < 60:
+        bar[f'canvas:{stage}:fault'] = f'ภาพต่อเนื่องของเวที {stage}: {c["fault"][1]}'
+    return bar
 
 
 def run_canvas(stage):
@@ -3000,9 +3056,12 @@ def run_canvas(stage):
                 flow = stage_flow(stage)['flowing']
                 inst = c['inst']
                 if inst:
-                    # whether it lives is looked at BEFORE its playlist is read: an end seen here has nothing left unread
+                    # whether it lives is looked at BEFORE its playlist is read: an end seen here has nothing left unread.
+                    # Its ENDLIST ends it too: the playlist is final while ffmpeg still tears down, and the last piece must
+                    # go out as the last (its sound trimmed to its picture), not as one more inside the instance
                     inst['alive'] = inst['proc'].poll() is None
                     inst['ready'] += canvas_new(c, inst)
+                    inst['alive'] = inst['alive'] and not inst['ended']
                     if inst['alive'] and not (c['ever'] and inst['produced']) and now - inst['spawned'] > LOGO_CONNECT:
                         logo_cut(inst['proc'], 'connect')
                 dying = c['dying']
@@ -3020,9 +3079,26 @@ def run_canvas(stage):
                                 fatal = str(e)
                                 return
                             k += 1
-                            inst = c['inst'] = canvas_spawn(c, stage, cfg, k)
-                            if not c['ever']:        # (as run_logo: a retry's reason stays on the page until the feed is there)
-                                c.update(status='starting', text=c['text'] if c['status'] == 'retrying' else None)
+                            try:
+                                inst = c['inst'] = canvas_spawn(c, stage, cfg, k)
+                            except Exception as e:  # noqa: BLE001 - a start that fails is an instance that failed: counted, backed off, said
+                                log.exception('canvas %s: starting instance %d failed', stage, k)
+                                err = f'เริ่ม ffmpeg ไม่ได้ ({type(e).__name__}: {redact(str(e), MEDIAMTX_API_PASS)})'
+                                ended_at, fails, fail_since = now, fails + 1, fail_since or now
+                                if not c['ever']:    # run_logo's rule before the first picture: 2 tries, or RESTREAM_GIVEUP
+                                    if fails >= 2 or now - fail_since > RESTREAM_GIVEUP:
+                                        fatal = err
+                                        return
+                                    text = f'ตัวใส่โลโก้ของเวที {stage} เริ่มไม่ขึ้น: {err} (ครั้งที่ {fails} กำลังลองใหม่)'
+                                    c.update(status='retrying', text=text, warned=True)
+                                    set_warning(f'logo:{stage}', text)
+                                    rs_event(stage, 'โลโก้', text)
+                                else:                # the hold and the slate go on below, in this same tick
+                                    canvas_fault(c, f'ตัวใส่โลโก้เริ่มไม่ขึ้น ({fails} ครั้งติดกัน): {err} · ช่องที่ใส่โลโก้ออกภาพค้าง/ภาพพักไว้ '
+                                                    'ระบบลองใหม่เรื่อย ๆ')
+                            else:
+                                if not c['ever']:    # (as run_logo: a retry's reason stays on the page until the feed is there)
+                                    c.update(status='starting', text=c['text'] if c['status'] == 'retrying' else None)
                     elif not c['ever']:
                         c.update(status='waiting', text='รอสัญญาณเวที')     # (the pushes wait for the stage themselves)
                         fails, fail_since = 0, None
@@ -3060,7 +3136,12 @@ def run_canvas(stage):
                     elif act[0] == 'hold' and not c['hold']:
                         canvas_hold_start(c)
                     elif act[0] == 'fill':
-                        canvas_publish(c, d / 'slate.ts' if act[1] == 'slate' else c['hold']['path'], act[1])
+                        try:
+                            canvas_publish(c, d / 'slate.ts' if act[1] == 'slate' else c['hold']['path'], act[1])
+                        except ClipError as e:
+                            if act[1] == 'hold':     # not tried again every tick: failed, so the slate goes out instead
+                                c['hold'].update(state='failed', err=str(e))
+                            raise
                 if inst and not inst['alive'] and not inst['ready'] and not inst['reader'].is_alive():
                     c['inst'], ended_at = None, now
                     shutil.rmtree(inst['dir'], ignore_errors=True)
@@ -3096,7 +3177,9 @@ def run_canvas(stage):
                             rs_event(stage, 'โลโก้', text)
                     elif inst['produced']:
                         fails, fail_since = 0, None
-                        if flowing is True:
+                        if flowing is True:          # (counted for the bar: one that keeps ending is said, as run_logo does)
+                            c['ends'].append(now)
+                            c['end_why'] = err
                             rs_event(stage, 'ภาพต่อเนื่อง', f'ตัวใส่โลโก้จบ ({err}) เริ่มตัวใหม่ทันที ระหว่างนี้ช่องที่ใส่โลโก้ออกภาพค้าง/ภาพพัก')
                     elif flowing is not False:
                         fails += 1
@@ -3109,32 +3192,12 @@ def run_canvas(stage):
                                                 None if c['edge'] is None else c['edge'] - time.time() - CANVAS_LEAD)
                 if nxt:
                     canvas_stage(c, *nxt)
-                # the yellow bar: keys of their own, so each new condition (and every RECONNECT_MIN of slate) is an alert
-                bar = {}
-                if c['shown'] == 'slate' and now - c['shown_since'] > CANVAS_SLATE_BAR:
-                    mins = (now - c['shown_since']) / 60
-                    n = int(mins // (RECONNECT_MIN or 1))
-                    bar[f'canvas:{stage}:slate{n}'] = (
-                        f'เวที {stage}: ช่องที่ใส่โลโก้ออกภาพพัก "รอสัญญาณ" มาตั้งแต่ {fmt_time(c["shown_since"])[:5]} '
-                        + (f'นาน {mins:.0f} นาทีแล้ว ระบบไม่หยุดส่งให้เอง กดหยุดถ้าจบรายการแล้ว' if n else
-                           '(เวทีไม่มีสัญญาณ ช่องยังต่ออยู่ ภาพสดกลับมาเมื่อไรออกต่อเอง)'))
-                late = sum(now - t < 600 for t in c['lates'])
-                if late >= CANVAS_LATE_BAR:
-                    bar[f'canvas:{stage}:late'] = (f'เวที {stage}: ภาพหรือเสียงจากเครื่องส่งขาดเป็นช่วง ๆ ตัดตัวใส่โลโก้แล้วเริ่มใหม่ {late} ครั้ง'
-                                                   'ใน 10 นาที (ผู้ชมเห็นภาพค้าง/ภาพพักสั้น ๆ) ตรวจเครื่องส่งและเน็ตของเวที')
-                slow = bool(inst and inst['produced'] and c['speed'] is not None and c['speed'] < 0.98)
-                c['slow_since'] = (c['slow_since'] or now) if slow else None
-                if slow and now - c['slow_since'] > CANVAS_SLOW:
-                    bar[f'canvas:{stage}:slow'] = (f'เวที {stage}: ตัวใส่โลโก้ทำงานช้ากว่าเวลาจริง (ความเร็ว {c["speed"]}x นานกว่า '
-                                                   f'{CANVAS_SLOW:g} วินาที): ภาพหรือเสียงจากเครื่องส่งขาดเป็นช่วง หรือเครื่องเข้ารหัสไม่ทัน')
-                if c['fault'] and now - c['fault'][0] < 60:
-                    bar[f'canvas:{stage}:fault'] = f'ภาพต่อเนื่องของเวที {stage}: {c["fault"][1]}'
-                sync_warnings(f'canvas:{stage}:', bar)
             except ClipError as e:
                 canvas_fault(c, str(e))
             except Exception as e:  # noqa: BLE001 - said in the bar; the next tick carries on (the slate stays an option)
                 log.exception('canvas %s: tick failed', stage)
                 canvas_fault(c, f'ตัวต่อภาพขัดข้อง ({type(e).__name__}: {redact(str(e), MEDIAMTX_API_PASS)}) ลองต่อในรอบถัดไป')
+            sync_warnings(f'canvas:{stage}:', canvas_bar(c, now))     # every tick, also one whose work raised
             time.sleep(CANVAS_TICK)
     except Exception as e:  # noqa: BLE001 - said on every logo destination, never left "connecting"
         log.exception('canvas %s crashed', stage)
@@ -3181,11 +3244,9 @@ def restream_watch_once(now=None):
         return
     sample_stages()
     for enc in encs:
-        if enc.get('canvas'):
-            continue        # its instances are judged inside run_canvas (late / ahead / LOGO_CONNECT), never cut from here
         proc = enc.get('proc')
         if not proc or proc.poll() is not None or proc.why:
-            continue
+            continue        # (a canvas has none: its instances are judged inside run_canvas - late / ahead / LOGO_CONNECT)
         with RESTREAM_LOCK:
             idle = not logo_users(enc['stage'])
         if idle:
@@ -7498,6 +7559,9 @@ def check_config():
     partial = [k for k in S3_REQUIRED if not S3[k]]
     if 0 < len(partial) < len(S3_REQUIRED):
         problems.append('S3 is half-configured, missing: ' + ', '.join('S3_' + k for k in partial))
+    if LOGO_CANVAS and LOGO_FPS not in ('', '25', '30', '50', '60'):
+        # (canvas_fill cuts every piece to whole AAC frames: 24/48 fps would make 5.3 s pieces, 29.97 is no int at all)
+        problems.append(f'LOGO_FPS must be empty, 25, 30, 50 or 60 (got {LOGO_FPS!r})')
     if problems:
         raise SystemExit('live-clip refuses to start: ' + '; '.join(problems))
 
@@ -7521,7 +7585,8 @@ def main():
     threading.Thread(target=yt_startup, daemon=True, name='ytapi-check').start()
     threading.Thread(target=fb_startup, daemon=True, name='fbapi-check').start()
     port = int(os.environ.get('PORT', '8080'))
-    log.info('live-clip on :%d, storage=%s', port, 'wasabi' if S3_ON else 'local only')
+    log.info('live-clip on :%d, storage=%s, logo canvas %s', port, 'wasabi' if S3_ON else 'local only',
+             f'ON (LOGO_FPS {LOGO_FPS or "from the stage"})' if LOGO_CANVAS else 'off')
     ThreadingHTTPServer(('0.0.0.0', port), Handler).serve_forever()
 
 

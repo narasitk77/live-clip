@@ -30,6 +30,9 @@ for name in ('calls-', 'allcalls-'):
     with open(d + '/' + name + key, 'a') as f:
         f.write(json.dumps(sys.argv[1:]) + '\n')
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(255))
+if step == 'fail':                                       # the platform refuses every connection
+    print('[flv @ 0x4] Error writing trailer: Broken pipe', file=sys.stderr, flush=True)
+    sys.exit(1)
 src = sys.argv[sys.argv.index('-i') + 1]
 if src.endswith('.m3u8') and not os.path.exists(src):
     print(f'[in#0 @ 0x3] Error opening input: No such file or directory', file=sys.stderr)
@@ -69,10 +72,15 @@ if '-copyts' in a:
     src = a[a.index('-i') + 1]
     rec('remux', {'t': time.time(), 'src': src, 'out': out, 'off': a[a.index('-output_ts_offset') + 1],
                   'drop': '-bsf:a' in a, 'body': open(src).read(), 'argv': a})
-    if os.path.exists(d + '/remuxfail'):
-        print('[mpegts @ 0x7] remux refused on purpose', file=sys.stderr)
+    fail = d + '/remuxfail'
+    if os.path.exists(fail) or (os.path.basename(src).startswith('hold-') and os.path.exists(d + '/holdremuxfail')):
+        why = open(fail).read().strip() if os.path.exists(fail) else ''
+        print('[mpegts @ 0x7] ' + (why or 'remux refused on purpose'), file=sys.stderr)
         sys.exit(1)
-    open(out, 'w').write(open(src).read())
+    with open(out, 'w') as f:      # opened first, written as it goes (as a real ffmpeg): a slow one holds it open meanwhile
+        if os.path.exists(d + '/remuxslow') and open(d + '/remuxslow').read() == src:
+            time.sleep(1.5)
+        f.write(open(src).read())
     sys.exit(0)
 if out == 'pipe:1':
     sys.stdout.buffer.write(b'\xff\xd8JPEG-of-' + os.path.basename(a[a.index('-i') + 1]).encode())
@@ -82,6 +90,8 @@ if '-loop' in a:
     if os.path.exists(d + '/slatefail'):
         print('[Parsed_overlay_3 @ 0x8] slate refused on purpose', file=sys.stderr)
         sys.exit(1)
+    if os.path.exists(d + '/slatepng'):
+        print('[png @ 0x5] IHDR: invalid image size', file=sys.stderr)
     open(out, 'w').write('slate %s 1.400000' % a[a.index('-frames:v') + 1])
     sys.exit(0)
 if 'anullsrc=r=48000:cl=stereo' in a:
@@ -110,25 +120,39 @@ if step == 'badlogo':
     sys.exit(69)
 rate = {'slow': 0.5, 'burst': 4.0}.get(step, 1.0)
 t0, seg = time.time(), 0
+def playlist(last, end=False):
+    first = max(0, last - 5)
+    open(out + '.tmp', 'w').write('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:%d\n'
+                                  '#EXT-X-PROGRAM-DATE-TIME:2026-12-09T10:00:00.000+0700\n' % first
+                                  + ''.join('#EXTINF:0.500,\nseg_%05d.ts\n' % i for i in range(first, last + 1))
+                                  + ('#EXT-X-ENDLIST\n' if end else ''))
+    os.replace(out + '.tmp', out)
+def ends():         # ended by itself: the trailer ends its playlist with #EXT-X-ENDLIST (not with omit_endlist: run_logo's)
+    if seg and 'omit_endlist' not in a[a.index('-hls_flags') + 1]:
+        playlist(seg - 1, True)
+    sys.exit(0)
 while True:
     t = time.time() - t0
     frozen = step == 'freeze' and t > 1.6
+    if step.startswith('last') and t > float(step[4:].split(':')[0]):
+        # "last<s>:<audio packets>:<linger s>": its last segment, its playlist final, then ffmpeg still tearing down
+        na, linger = step[4:].split(':')[1:]
+        open(os.path.join(encdir, 'seg_%05d.ts' % seg), 'w').write('live %d %d 15 %.6f a=%s' % (k, seg, 1.4 + seg * 0.5, na))
+        playlist(seg, True)
+        time.sleep(float(linger))
+        sys.exit(0)
     if step != 'nofeed' and not frozen and t >= (seg + 1) * 0.5 / rate:
         open(os.path.join(encdir, 'seg_%05d.ts' % seg), 'w').write('live %d %d 15 %.6f' % (k, seg, 1.4 + seg * 0.5))
-        first = max(0, seg - 5)
-        open(out + '.tmp', 'w').write('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:%d\n'
-                                      '#EXT-X-PROGRAM-DATE-TIME:2026-12-09T10:00:00.000+0700\n' % first
-                                      + ''.join('#EXTINF:0.500,\nseg_%05d.ts\n' % i for i in range(first, seg + 1)))
-        os.replace(out + '.tmp', out)
+        playlist(seg)
         seg += 1
     if not frozen:
         print('out_time_us=%d' % int(t * rate * 1e6), file=sys.stderr)
     print('speed=%4.2fx' % rate, file=sys.stderr)
     print('progress=continue', file=sys.stderr, flush=True)
     if step.startswith('end') and t > float(step[3:]):
-        sys.exit(0)
+        ends()
     if os.path.exists(d + '/off-' + stage):
-        sys.exit(0)
+        ends()
     time.sleep(0.02)
 ''')
 # ffprobe: the packets of a piece from what the fakes wrote into it (a fresh encode - an instance's first segment, every
@@ -165,11 +189,11 @@ AIRED, _publish = [], app.canvas_publish
 
 
 def aired_publish(c, src, kind, tail=False):
-    """Every piece that went out (its seq moved), in order: (when, what the fakes wrote into it, kind)."""
+    """Every piece that went out (its seq moved), in order: (when, what the fakes wrote into it, kind, its seq)."""
     body, seq = Path(src).read_text() if Path(src).exists() else '', c['seq']
     _publish(c, src, kind, tail)
     if c['seq'] > seq:
-        AIRED.append({'t': time.time(), 'body': body, 'kind': kind, 'tail': tail})
+        AIRED.append({'t': time.time(), 'body': body, 'kind': kind, 'tail': tail, 'seq': seq})
 
 
 app.canvas_publish = aired_publish
@@ -220,6 +244,13 @@ def png(w=40, h=20):
 def b64(raw): return base64.b64encode(raw).decode()
 def stage_on(name): READY.add(name); DELIVERING.add(name); (tmp / f'off-{name}').unlink(missing_ok=True)
 def stage_off(name): READY.discard(name); DELIVERING.discard(name); (tmp / f'off-{name}').touch()
+
+
+def stage_up(name):
+    """stage_on, then until MediaMTX's byte count has been seen moving: a start right after stage_on() could find the stage
+    not sampled twice yet (flowing None) and be refused 'ติดต่อ MediaMTX ไม่ได้' - seen under CPU load."""
+    stage_on(name)
+    until(lambda: (app.sample_stages(), app.stage_flow(name)['flowing'])[1] is True, f'stage {name} seen delivering')
 
 
 def plan(push=None, logo=None):
@@ -301,7 +332,7 @@ def stop_all():
     for (stage, did) in list(app.RESTREAM_RUN):
         gone(stage, did)
     until(lambda: not app.LOGO_RUN, lambda: 'every canvas to end: ' + repr({k: (v.get('status'), v.get('ever')) for k, v in app.LOGO_RUN.items()}))
-    for f in ('remuxfail', 'slatefail', 'holdslow', 'probefail'):
+    for f in ('remuxfail', 'slatefail', 'holdslow', 'probefail', 'holdremuxfail', 'slatepng', 'remuxslow'):
         (tmp / f).unlink(missing_ok=True)
 
 
@@ -461,6 +492,33 @@ def main():
     # ---- the filler length and the one encode (measured: audio exactly as long as video, in whole AAC frames) ----
     assert app.canvas_fill(25) == (24, 46080) and app.canvas_fill(30) == (32, 51200) and app.canvas_fill(50) == (48, 46080)
     assert 'LOGO_FPS' in refused(lambda: app.canvas_fill(29))
+    # ... and refused at boot (check_config): 24/48 fps fit a filler only as 5.3 s pieces, 29.97 is no int at all
+    keep = app.LOGO_FPS
+    try:
+        for bad in ('24', '48', '20', '29.97', 'abc'):
+            app.LOGO_FPS = bad
+            assert f'LOGO_FPS must be empty, 25, 30, 50 or 60 (got {bad!r})' in refused(app.check_config, SystemExit), bad
+        for good in ('', '25', '30', '50', '60'):
+            app.LOGO_FPS = good
+            assert 'LOGO_FPS' not in refused(app.check_config, SystemExit), good
+    finally:
+        app.LOGO_FPS = keep
+    # LOGO_CANVAS=0 must stay main exactly: the logo encoder's defaults are main's (a change of them is its own decision)
+    if not os.environ.get('LOGO_PRESET') and not os.environ.get('LOGO_KBPS'):
+        assert (app.LOGO_PRESET, app.LOGO_KBPS) == ('veryfast', 6000), (app.LOGO_PRESET, app.LOGO_KBPS)
+    # the flag and its knobs reach the container: every compose file passes them to web (run with the compose files
+    # mounted next to app/, as /docker-compose*.yml or ../docker-compose*.yml - otherwise said, not passed silently)
+    composes = sorted(Path(app.__file__).resolve().parent.parent.glob('docker-compose*.yml'))
+    composes = [x for x in composes if x.name != 'docker-compose.rtmp.yml']
+    if not composes:
+        print('test_canvas: NOT CHECKED - the compose files are not mounted next to app/ (the env they pass to web)')
+    for f in composes:
+        web = re.search(r'\n  web:\n(.*?)(?=\n  \w[\w-]*:\n|\Z)', f.read_text(), re.S).group(1)
+        for line in ('LOGO_CANVAS: ${LOGO_CANVAS:-0}', 'LOGO_FPS: ${LOGO_FPS:-}', 'CANVAS_HOLD_S: ${CANVAS_HOLD_S:-}',
+                     'CANVAS_LEAD: ${CANVAS_LEAD:-}', 'LOGO_PRESET: ${LOGO_PRESET:-veryfast}', 'LOGO_KBPS: ${LOGO_KBPS:-6000}'):
+            assert re.search(r'^\s+' + re.escape(line) + r'(\s|$)', web, re.M), f'{f.name}: web has no "{line}"'
+    if composes:
+        assert len(composes) == 3, [x.name for x in composes]
     assert app.png_check(app.LOGO_SLATE.read_bytes()) == (1920, 1080, False), 'the committed slate is a plain 1920x1080 PNG'
 
     # ---- canvas_fps: LOGO_FPS, else the stage's newest DVR segment: 25/50 -> 25, anything else -> 30, unknown -> 30, said ----
@@ -533,17 +591,22 @@ def main():
     r, = published(lambda: app.canvas_publish(c, p, 'live', tail=True))
     av = r['argv']
     assert av[av.index('-bsf:v') + 1] == 'noise=drop=gte(n\\,11)' and av[av.index('-bsf:a') + 1] == 'noise=drop=gte(n\\,17)', av
-    assert c['frames'] == f0 + 11 and c['items'][-1][1] == round(11 / 30, 9) or abs(c['items'][-1][1] - 11 / 30) < 1e-9, c['items'][-1]
+    assert c['frames'] == f0 + 11 and abs(c['items'][-1][1] - 11 / 30) < 1e-9, (c['frames'] - f0, c['items'][-1])
     v_end, a_end = 4.9 + 11 / 30, 4.9 + 17 * 1024 / 48000
     assert abs(v_end - a_end) <= 512 / 48000, 'the ends meet within half an AAC frame'
     r, = published(lambda: app.canvas_publish(c, src / 'seg_00002.ts', 'live'))
-    assert abs(float(r['off']) + 2.4 - (app.CANVAS_T0 + c['frames'] / 30 - 15 / 30)) < 2e-6, 'the next piece starts where the kept frames end'
+    assert abs(float(r['off']) + 2.4 - (app.CANVAS_T0 + (f0 + 11) / 30)) < 2e-6, 'the next piece starts where the kept frames end'
     p.write_text('live 1 8 15 5.400000 a=26')             # 0.555 s of sound for 0.5 s of picture
     r, = published(lambda: app.canvas_publish(c, p, 'live'))
     assert '-bsf:a' not in r['argv'] and '-bsf:v' not in r['argv'], 'inside an instance the next piece carries that sound on'
     p.write_text('live 1 9 15 5.900000 a=26')
     r, = published(lambda: app.canvas_publish(c, p, 'live', tail=True))
     assert r['argv'][r['argv'].index('-bsf:a') + 1] == 'noise=drop=gte(n\\,23)' and '-bsf:v' not in r['argv'], r['argv']  # 23 x 21.3 ms = 0.491 s
+    p.write_text('live 1 11 20 7.000000 a=29')            # NOT the last piece: 0.667 s of picture, its sound stops at 0.619 s
+    r, = published(lambda: app.canvas_publish(c, p, 'live'))
+    av = r['argv']   # picture to 18 frames (0.600 s); the 18.7 ms of sound past it would run on into the next piece or the hold
+    assert av[av.index('-bsf:v') + 1] == 'noise=drop=gte(n\\,18)' and av[av.index('-bsf:a') + 1] == 'noise=drop=gte(n\\,28)', av
+    assert abs(28 * 1024 / 48000 - 18 / 30) <= 512 / 48000, 'the ends meet within half an AAC frame'
     p.write_text('slate 32 1.400000 a=52')               # a filler whose sound runs 43 ms long, after its priming packet
     r, = published(lambda: app.canvas_publish(c, p, 'slate'))
     assert r['argv'][r['argv'].index('-bsf:a') + 1] == 'noise=drop=not(n)+gte(n\\,51)', r['argv']
@@ -577,7 +640,7 @@ def main():
     n, seq = len(remux()), c['seq']
     app.canvas_stage(c, sl, 'slate', False)
     staged_done()
-    assert len(remux()) == n + 1 and remux()[-1]['out'].endswith(f'p{seq:06d}.ts.stage.tmp')
+    assert len(remux()) == n + 1 and re.search(rf'/p{seq:06d}\.[0-9a-f]{{8}}\.ts\.stage\.tmp$', remux()[-1]['out']), remux()[-1]['out']
     app.canvas_publish(c, sl, 'slate')
     assert len(remux()) == n + 1 and c['seq'] == seq + 1 and (c['dir'] / 'pub' / f'p{seq:06d}.ts').is_file(), 'landed, not re-timed again'
     assert not list((c['dir'] / 'pub').glob('*.stage*'))
@@ -597,6 +660,35 @@ def main():
     why = refused(lambda: app.canvas_publish(c, sl, 'slate'))
     assert 'remux refused' in why and (c['seq'], c['frames'], c['items']) == before and c['staged'] is None, why
     (tmp / 'remuxfail').unlink()
+    # the same seq staged again while the first remux still runs (the next piece changed: the slate, then live is back):
+    # each job writes its own file - the old one never writes into the piece the gate airs, nor deletes the new one's file
+    (tmp / 'remuxslow').write_text(str(sl))
+    seq, live6 = c['seq'], src / 'seg_00006.ts'
+    t_slow = time.time()
+    app.canvas_stage(c, sl, 'slate', False)
+    old = c['staged']
+    until(lambda: any(r['src'] == str(sl) and r['t'] >= t_slow for r in remux()), 'the slow remux to start')
+    time.sleep(0.2)                                          # (it has its file open now, and sleeps)
+    app.canvas_stage(c, live6, 'live', False)
+    new = c['staged']
+    staged_done()
+    app.canvas_publish(c, live6, 'live')
+    aired = c['dir'] / 'pub' / f'p{seq:06d}.ts'
+    body = aired.read_text()
+    assert body.startswith('live 1 6 ') and c['seq'] == seq + 1, body
+    until(lambda: old['done'], 'the old remux to end', timeout=5)
+    time.sleep(0.05)
+    assert aired.read_text() == body, f'the aired piece was written into after it went out: {aired.read_text()!r}'
+    assert not list((c['dir'] / 'pub').glob('*.stage*')), list((c['dir'] / 'pub').glob('*.stage*'))
+    assert new is not old and new['path'] != old['path'] and old['err'] is None and old['kept'], (old, new)
+    (tmp / 'remuxslow').unlink()
+
+    # ---- canvas_fault: in the event log (once a minute per reason: a fault repeating every tick must not bury it) ----
+    fu = {'stage': 'faultunit', 'fault': None}
+    app.canvas_fault(fu, 'ทดสอบ: ข้อขัดข้องของภาพต่อเนื่อง')
+    app.canvas_fault(fu, 'ทดสอบ: ข้อขัดข้องของภาพต่อเนื่อง')
+    assert [e['text'] for e in app.rs_log('faultunit')].count('ทดสอบ: ข้อขัดข้องของภาพต่อเนื่อง') == 1, app.rs_log('faultunit')
+    assert fu['fault'][1] == 'ทดสอบ: ข้อขัดข้องของภาพต่อเนื่อง'
 
     # ---- a push never starts 3 pieces back from an instance's short last piece (it would have ~2 s less to go on for
     # as long as it runs): logo_feed waits for 3 whole pieces ----
@@ -630,7 +722,7 @@ def main():
     assert 'canvas-stuck:stuckunit' not in app.WARNINGS
 
     # ---- the stage's logo, three destinations: two ticked, one clean ----
-    stage_on('main')
+    stage_up('main')
     plan()
     app.save_logo('main', {'corner': 'tr', 'size': 12, 'data': b64(png())})
     cfg = app.logo_conf('main')
@@ -711,7 +803,13 @@ def main():
     assert inst[inst.index('-hls_segment_options') + 1] == 'mpegts_flags=+initial_discontinuity' and '-hls_ts_options' not in inst
     assert inst[inst.index('-map') + 3] == '[a]' and '0:a:0?' not in inst, 'the audio is mandatory in an instance'
     assert 'program_date_time' in inst[inst.index('-hls_flags') + 1] and inst[inst.index('-hls_time') + 1] == '2.13333'
-    assert app.logo_filter(cfg, app.canvas_head(30)) + ';[0:a:0]aresample=48000:async=1:first_pts=0[a]' == inst[inst.index('-filter_complex') + 1]
+    # min_hard_comp=0.02: each lost source AAC frame filled with silence (at the default 0.1 the sound crept 21 ms earlier
+    # per lost frame, up to -100 ms: measured on 9.1)
+    assert app.logo_filter(cfg, app.canvas_head(30)) + ';[0:a:0]aresample=48000:async=1:min_hard_comp=0.02:first_pts=0[a]' \
+        == inst[inst.index('-filter_complex') + 1]
+    assert 'scale=1920:1080:force_original_aspect_ratio=decrease:reset_sar=1,pad=' in app.canvas_head(30), \
+        'fit by the display aspect: an anamorphic source (1440x1080 SAR 4:3) must not air squeezed'
+    assert 'omit_endlist' not in inst[inst.index('-hls_flags') + 1], 'its ENDLIST tells its last piece'
     assert inst[inst.index('-loglevel') + 1] == 'warning' and sl[sl.index('-loglevel') + 1] == 'warning', 'the PNG decoder must be heard'
     assert 'scale=w=230:h=-1' in app.logo_filter(cfg, app.canvas_head(30)) and 'rw*12/100' in app.logo_filter(cfg), \
         'the canvas sizes the logo against 1920; the old path keeps its own string'
@@ -728,6 +826,25 @@ def main():
     between = ks[max(i for i, x in enumerate(ks) if x == ('live', 1)) + 1:ks.index(('live', 2))]
     assert between and all(x in ('hold', 'slate') for x in between), ks
     assert count('k-yt') == 1 and any('เริ่มตัวใหม่ทันที' in x for x in texts_since('main', t0)), texts_since('main', t0)
+    stop_all()
+
+    # ---- an instance's last piece is known by its playlist's ENDLIST, not by its process being gone: ffmpeg tears down
+    # after its trailer, and a last piece seen meanwhile went out as one more inside the instance, its long sound untrimmed ----
+    plan(logo={'main': ['last2.6:26:1.5', 'ok']})       # its last segment: 0.5 s of picture, 0.555 s of sound
+    start('main', [a])
+    wait('main', a, 'streaming')
+    until(lambda: any(r['body'].startswith('live 1 ') and 'a=26' in r['body'] for r in remux()), 'its last piece re-timed')
+    r = next(r for r in remux() if r['body'].startswith('live 1 ') and 'a=26' in r['body'])
+    assert '-bsf:a' in r['argv'] and r['argv'][r['argv'].index('-bsf:a') + 1] == 'noise=drop=gte(n\\,23)', r['argv']
+    stop_all()
+    # ... and a last piece with no sound at all (1 frame of an EOF): not aired, logged - not a fault in the bar
+    plan(logo={'main': ['last2.6:0:0', 'ok']})
+    t0 = time.time()
+    start('main', [a])
+    wait('main', a, 'streaming')
+    until(lambda: ('live', 2) in kinds(), 'the next instance on air')
+    assert not any('a=0' in x['body'] for x in AIRED), 'the soundless last piece never went out'
+    assert not any('ไม่มีเสียง' in x for x in texts_since('main', t0)) and 'canvas:main:fault' not in app.WARNINGS, texts_since('main', t0)
     stop_all()
 
     # ---- an instance whose source stops (picture or sound: M8) is cut "late" ~LATE after its last piece, and nothing it
@@ -780,7 +897,7 @@ def main():
 
     # ---- push join lines (expected 0 with the canvas): counted, said in the event log and the bar, kept out of the
     # lines that explain a failure, and the push stays "streaming" ----
-    plan(push={'k-yt': ['joins']})
+    plan(push={'k-yt': ['joins', 'hang']})
     t0 = time.time()
     start('main', [a])
     wait('main', a, 'streaming')
@@ -788,6 +905,11 @@ def main():
     run = app.RESTREAM_RUN[('main', a)]
     assert run['joins'] == 2 and view('main', a)['status'] == 'streaming' and 'discontinuity' not in (view('main', a)['text'] or '')
     assert any('ควรเป็น 0' in x for x in texts_since('main', t0)) and 'ควรเป็น 0' in app.WARNINGS[f'canvas-joins:main:{a}']
+    # its text counts "in this connection": a new connection without join faults clears it
+    (tmp / 'pushdrop-k-yt').touch()
+    until(lambda: count('k-yt') == 2 and view('main', a)['status'] == 'streaming', 'the push connected again')
+    time.sleep(0.5)
+    assert f'canvas-joins:main:{a}' not in app.WARNINGS and app.RESTREAM_RUN[('main', a)]['joins'] == 0, app.WARNINGS
     stop_all()
     assert f'canvas-joins:main:{a}' not in app.WARNINGS, 'the bar goes with the push'
 
@@ -822,6 +944,96 @@ def main():
         app.canvas_publish, app.CANVAS_STUCK = real_pub, keep_stuck
     stop_all()
 
+    # ---- a fault that repeats every tick reaches the bar with its CURRENT reason: on the slate every tick publishes, so
+    # once nothing can be re-timed every tick raises - the bar is built after the tick's work, not inside it ----
+    plan()
+    start('main', [a])
+    wait('main', a, 'streaming')
+    stage_off('main')
+    until(lambda: shown('main', a) == 'slate', 'on the slate')
+    (tmp / 'remuxfail').write_text('ทดสอบ เหตุผลที่หนึ่ง')
+    until(lambda: 'ทดสอบ เหตุผลที่หนึ่ง' in app.WARNINGS.get('canvas:main:fault', ''), 'the fault in the bar', timeout=8)
+    (tmp / 'remuxfail').write_text('ทดสอบ เหตุผลที่สอง')
+    until(lambda: 'ทดสอบ เหตุผลที่สอง' in app.WARNINGS.get('canvas:main:fault', ''), 'the bar following the current reason', timeout=8)
+    (tmp / 'remuxfail').unlink()
+    stage_on('main')
+    stop_all()
+
+    # ---- a hold that cannot be published is not tried again every tick for ever: failed and said, the slate goes out ----
+    plan()
+    t0 = time.time()
+    start('main', [a])
+    wait('main', a, 'streaming')
+    (tmp / 'holdremuxfail').touch()
+    stage_off('main')
+    until(lambda: 'slate' in kinds(), 'the slate after a hold that cannot go out', timeout=10)
+    assert 'hold' not in kinds() and any('ทำภาพค้างไม่ได้' in x for x in texts_since('main', t0)), (kinds(), texts_since('main', t0))
+    assert count('k-yt') == 1 and view('main', a)['status'] == 'streaming'
+    (tmp / 'holdremuxfail').unlink()
+    stage_on('main')
+    stop_all()
+
+    # ---- an instance that cannot even be started (ffmpeg missing, out of memory). Before the first picture: run_logo's
+    # rule, tried twice and the ticked rows stop with the reason - never "connecting" for ever ----
+    real_cmd = app.canvas_cmd
+    try:
+        app.canvas_cmd = lambda *x: ['/nonexistent/lccanvas-ffmpeg']
+        plan()
+        start('main', [a])
+        v = gone('main', a, timeout=15)
+        assert v['status'] == 'stopped' and 'ใส่โลโก้ไม่ได้' in v['text'] and 'เริ่ม ffmpeg ไม่ได้' in v['text'] and not calls('k-yt'), v
+        stop_all()
+        # after it: said in the bar, its directory gone, and the hold and the slate keep going out in the same ticks
+        app.canvas_cmd = real_cmd
+        plan()
+        start('main', [a])
+        wait('main', a, 'streaming')
+        app.canvas_cmd = lambda *x: ['/nonexistent/lccanvas-ffmpeg']
+        stage_off('main')
+        until(lambda: canvas().get('inst') is None and shown('main', a) in ('hold', 'slate'), 'off live picture')
+        stage_on('main')
+        until(lambda: 'เริ่ม ffmpeg ไม่ได้' in app.WARNINGS.get('canvas:main:fault', ''), 'the failed start in the bar', timeout=8)
+        n = len(AIRED)
+        until(lambda: len(AIRED) >= n + 3, 'fillers still going out while every start fails', timeout=10)
+        assert all(x['kind'] in ('hold', 'slate') for x in AIRED[n:]), kinds()
+        assert not list(canvas()['dir'].glob('enc-*')), list(canvas()['dir'].glob('enc-*'))
+        assert count('k-yt') == 1 and view('main', a)['status'] == 'streaming'
+        app.canvas_cmd = real_cmd
+        until(lambda: shown('main', a) == 'live', 'live again once an instance starts')
+    finally:
+        app.canvas_cmd = real_cmd
+    stop_all()
+
+    # ---- an instance that keeps ending by itself while the stage delivers (after the first picture): counted, and at
+    # CANVAS_LATE_BAR in 10 minutes the yellow bar says so with ffmpeg's last reason (run_logo bars every one) ----
+    plan(logo={'main': ['end2.2']})
+    start('main', [a])
+    until(lambda: 'canvas:main:ends' in app.WARNINGS, 'the bar of an instance that keeps ending', timeout=25)
+    w = app.WARNINGS['canvas:main:ends']
+    assert '3 ครั้ง' in w and 'ทั้งที่เวทียังส่งอยู่' in w and 'ล่าสุด: การอ่านสัญญาณเวที' in w, w
+    assert count('k-yt') == 1 and view('main', a)['status'] == 'streaming'
+    stop_all()
+
+    # ---- the hold is rendered anew for every outage, from live that went out AFTER the last outage ended (a hold left
+    # from an earlier outage would air a stale frame) ----
+    plan()
+    start('main', [a])
+    wait('main', a, 'streaming')
+    stage_off('main')
+    until(lambda: 'hold' in kinds(), 'the first outage on hold')
+    stage_on('main')
+    until(lambda: ('live', 2) in kinds(), 'live after the first outage')
+    first_end = max(x['seq'] for x in AIRED if x['kind'] != 'live')
+    until(lambda: len([x for x in AIRED if x['kind'] == 'live' and x['seq'] > first_end]) >= 2, 'live pieces after it')
+    t_off = time.time()
+    stage_off('main')
+    until(lambda: any(x['kind'] == 'hold' and x['t'] > t_off for x in AIRED), 'the second outage on hold')
+    h = jlines('holds')[-1]
+    seq2 = int(Path(h[h.index('-i') + 1]).name[1:7])
+    assert seq2 > first_end and next(x for x in AIRED if x['seq'] == seq2)['body'].startswith('live 2 '), (h, first_end)
+    stage_on('main')
+    stop_all()
+
     # ---- a long outage (RECONNECT_MIN shortened): the ticked rows are NOT stopped - the slate stays on, and the alert
     # escalates with a new key - while the clean row of the same stage stops exactly as before ----
     keep_bar, app.CANVAS_SLATE_BAR = app.CANVAS_SLATE_BAR, 1.0
@@ -837,17 +1049,26 @@ def main():
     assert 'canvas:main:slate0' not in app.WARNINGS and any('กดหยุดถ้าจบรายการแล้ว' in w for k, w in app.WARNINGS.items() if k.startswith('canvas:main:'))
     assert view('main', a)['status'] == 'streaming' and shown('main', a) == 'slate' and count('k-yt') == 1
     # the platform drops the ticked push meanwhile: it reconnects to the canvas at once, it does not wait for the stage
+    r0, t_drop = app.RESTREAM_RUN[('main', a)]['retries'], time.time()
     (tmp / 'pushdrop-k-yt').touch()
     until(lambda: count('k-yt') == 2 and view('main', a)['status'] == 'streaming', 'the ticked push back on the canvas', timeout=8)
+    assert app.RESTREAM_RUN[('main', a)]['retries'] == r0 + 1 and any(
+        e['text'].startswith('ช่องนี้หลุด: ') and 'Broken pipe' in e['text'] for e in events_since('main', t_drop)), \
+        ('the platform dropping it is the destination\'s failure, counted and said with its reason', events_since('main', t_drop))
     time.sleep(app.RECONNECT_MIN * 60 + 0.5)
     argv = calls('k-yt')[-1]
     assert 'main' not in READY and view('main', a)['status'] == 'streaming' and argv[argv.index('-i') + 1] == canvas()['feed'], view('main', a)
+    # ... and a platform that keeps refusing it on the slate fails it after RESTREAM_GIVEUP, exactly as without a canvas
+    (tmp / 'plan.json').write_text(json.dumps({'k-yt': ['fail']}))
+    (tmp / 'pushdrop-k-yt').touch()
+    v = gone('main', a, timeout=10)
+    assert v['status'] == 'failed' and 'Broken pipe' in v['text'] and 'main' not in READY, v
     app.CANVAS_SLATE_BAR = keep_bar
 
     # ---- a live set: a member on the slate is not ready, and the set's auto Go Live waits and says why ----
     stop_all()
     sid = app.save_show('main', {'name': 'ชุดภาพต่อเนื่อง', 'dests': [a], 'golive': 'auto'})['id']
-    stage_on('main')
+    stage_up('main')
     plan()
     app.show_start('main', sid)
     wait('main', a, 'streaming')
@@ -861,6 +1082,9 @@ def main():
     assert 'เวทียังไม่มีภาพสด' in app.WARNINGS.get(f'show:{sid}', '') and not next(y for y in app.load_shows() if y['id'] == sid).get('went')
     stage_on('main')
     until(lambda: shown('main', a) == 'live', 'live again')
+    # ... nor in its first moments: a push plays what is published ~3 pieces late, a Go Live now would air more slate
+    assert 'ภาพสดเพิ่งกลับมา' in (app.canvas_not_live('main', a) or ''), app.canvas_not_live('main', a)
+    until(lambda: app.canvas_not_live('main', a) is None, 'live published for as long as the last 3 pieces', timeout=8)
     assert app.show_golive('main', sid)['ok']
     app.show_stop('main', sid)
     gone('main', a)
@@ -868,6 +1092,7 @@ def main():
 
     # ---- session end: stopping the last ticked row ends the instance and a hold still rendering, and the directory goes ----
     plan()
+    t0 = time.time()
     start('main', [a])
     wait('main', a, 'streaming')
     (tmp / 'holdslow').touch()
@@ -875,10 +1100,13 @@ def main():
     stage_off('main')
     until(lambda: (canvas().get('hold') or {}).get('proc') is not None, 'a hold rendering')
     hold_proc = canvas()['hold']['proc']
+    # (a hold not rendered in time - a slow machine: the slate at once, never a gap, and the event log says why)
+    until(lambda: any('ข้ามภาพค้าง' in x for x in texts_since('main', t0)), 'the slate saying it skipped the hold', timeout=10)
+    assert any('ออกภาพพัก "รอสัญญาณ" แทน ช่องที่ใส่โลโก้ยังต่ออยู่' in x for x in texts_since('main', t0)), texts_since('main', t0)
     app.stop_restream('main', [a])
     stop_all()
     until(lambda: hold_proc.poll() is not None and inst_proc.poll() is not None and not d.exists(), 'everything of the canvas gone')
-    stage_on('main')
+    stage_up('main')
 
     # ---- a slate that cannot be made: the ticked row is refused with the reason (nothing aired), and an unticked row of
     # the same stage starts with exactly the command of before ----
@@ -892,6 +1120,13 @@ def main():
     wait('main', cl, 'streaming')
     assert calls('k-clean')[0] == ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2', *app.restream_input('main', 'srt'),
                                    '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', *app.rtmp_out_args(app.rtmp_dest(YT, 'k-clean'))]
+    stop_all()
+    # ... and a slate the logo's PNG decoder said anything about, ffmpeg ending 0 all the same: refused just the same
+    plan()
+    (tmp / 'slatepng').touch()
+    start('main', [a])
+    v = gone('main', a)
+    assert v['status'] == 'stopped' and 'ใส่โลโก้ไม่ได้' in v['text'] and '[png] IHDR' in v['text'] and not calls('k-yt'), v
     stop_all()
 
     # ---- the logo is checked again at every respawn: changed on disk, the ticked rows stop with that reason ----
@@ -920,6 +1155,17 @@ def main():
     assert not remux() and not calls('k-yt'), 'nothing published, nothing pushed: no slate before the first live picture'
     stop_all()
 
+    # ---- an instance that ends before the first feed takes what it published with it (canvas_reset): the first push
+    # reads the next instance's pieces only ----
+    plan(logo={'main': ['end0.8', 'ok']})
+    start('main', [a])
+    wait('main', a, 'streaming')
+    assert ('live', 1) in kinds(), 'the first instance did publish before it ended'
+    pl = Path(calls('k-yt')[0][calls('k-yt')[0].index('-i') + 1])
+    listed = [x for x in pl.read_text().splitlines() if x and not x.startswith('#')]
+    assert listed and all((pl.parent / x).read_text().startswith('live 2 ') for x in listed), [(pl.parent / x).read_text() for x in listed]
+    stop_all()
+
     # ---- the stage drops before the first live picture: the row waits as today (no slate), RECONNECT_MIN applies;
     # and after a restart with the stage down, the same ----
     plan(logo={'main': ['end0.8']})       # (ends before 3 pieces: there is never a feed)
@@ -936,7 +1182,7 @@ def main():
     v = gone('main', a, timeout=15)
     assert v['status'] == 'stopped' and v['by'] == 'system' and 'เกิน' in v['text'] and not calls('k-yt') and not remux(), v
     stop_all()
-    stage_on('main')
+    stage_up('main')
 
     # ---- LOGO_CANVAS=0: the encoder of before, its own feed, nothing of the canvas ----
     app.LOGO_CANVAS = False
@@ -946,6 +1192,8 @@ def main():
         wait('main', a, 'streaming')
         e = lcalls('main')[0]
         assert e[e.index('-c:a') + 1] == 'copy' and '/enc-' not in e[-1] and e[-1].endswith('/index.m3u8') and not remux(), e
+        assert e[e.index('-preset') + 1] == app.LOGO_PRESET and e[e.index('-b:v') + 1] == f'{app.LOGO_KBPS}k' and \
+            'omit_endlist' in e[e.index('-hls_flags') + 1], 'run_logo exactly as main (its defaults are checked above)'
         argv = calls('k-yt')[0]
         assert argv[argv.index('-i') + 1] == e[-1] and 'canvas' not in app.logo_view('main') and 'canvas' not in view('main', a)
         stop_all()

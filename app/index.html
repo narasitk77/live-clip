@@ -827,7 +827,8 @@ function renderRestream() {
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
         ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
           ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
-        ${run && d.logo_on ? '<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที)</div>' : ''}
+        ${run && d.logo_on ? `<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที${
+          d.canvas ? ' · หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที' : ''})</div>` : ''}
         ${run && d.canvas ? `<div><span class="chip ${d.canvas.shown === 'live' ? 'st-done' : 'st-failed'}">${CV_SHOWN[d.canvas.shown] || esc(d.canvas.shown)}</span>${
           d.canvas.shown === 'live' ? '' : ` ตั้งแต่ ${hm(d.canvas.since * 1000)} · ช่องยังต่ออยู่`}</div>` : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
@@ -1296,7 +1297,8 @@ function rsOpenForm(d) {
   $('rsLogoLabel').textContent = state.restream.canvas ? 'ใส่โลโก้ + ภาพต่อเนื่อง (สัญญาณเวทีขาดแล้วไลฟ์ไม่หลุด)' : 'ใส่โลโก้ของเวที';
   const lg = ((state.restream.stages[rsStage()] || {}).logo) || {};
   $('rsLogoNote').textContent = (lg.has ? '' : 'เวทีนี้ยังไม่ได้ตั้งโลโก้ (ตั้งที่กล่อง "โลโก้ของเวที" ก่อนเริ่มส่ง) · ')
-    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที';
+    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที'
+    + (state.restream.canvas ? ' (หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที)' : '');
   const kind = d && RS_API[d.kind] ? d.kind : '';
   for (const [k, a] of Object.entries(RS_API)) {
     $(a.opt).hidden = !(d ? d.kind === k : rsApiState(k).connected);
