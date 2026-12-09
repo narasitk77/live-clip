@@ -34,7 +34,7 @@ setenv() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else prin
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 setenv PUBLIC_HOST "$HOST"
 setenv SRT_PUBLIC_HOST "$HOST"
-setenv IMAGE_TAG sha-c39987f   # relay follow (source ends -> same topic, same day) + paced widened playlist, SRT latency 1 s + logo on restream, THE STANDARD logo built in (8 Dec 2026); mediamtx/dvr.sh: SRT latency 1 s (sha-94fab7d)
+setenv IMAGE_TAG sha-c8c2952   # continuous canvas for logo channels behind LOGO_CANVAS (default 0) + base image pinned to alpine3.25 / ffmpeg 9.1 by digest (9 Dec 2026); relay follow, paced widened playlist, SRT latency 1 s, THE STANDARD logo built in as before
 setenv COMPOSE_FILE docker-compose.cloud.yml:docker-compose.rtmp.yml
 for v in MAIN_PUBLISH_PASS XSTAGE_PUBLISH_PASS RELAY_PUBLISH_PASS; do
   [ -n "$(val "$v")" ] || setenv "$v" "$(gen 32)"

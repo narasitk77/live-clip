@@ -298,7 +298,7 @@
             <span>การมองเห็น</span> <select id="rsPrivacy"></select>
             <input class="name" id="rsTitle" placeholder="ชื่อไลฟ์ (เว้นว่าง = ใช้ชื่อไลฟ์ที่ดึงมา หรือชื่อเวที + เวลา)" maxlength="100">
           </div>
-          <div class="row"><label><input type="checkbox" id="rsLogo"> ใส่โลโก้ของเวที</label> <span class="dim" id="rsLogoNote"></span></div>
+          <div class="row"><label><input type="checkbox" id="rsLogo"> <span id="rsLogoLabel">ใส่โลโก้ของเวที</span></label> <span class="dim" id="rsLogoNote"></span></div>
           <div class="row"><button class="primary" id="rsSave">บันทึก</button> <button id="rsCancel">ยกเลิก</button>
             <span id="rsFormMsg" class="err"></span></div>
           <p class="dim" id="rsPresetNote" style="margin:4px 0 0"></p>
@@ -726,6 +726,7 @@ $('rpStart').onclick = async () => {
 const RS = { off: 'ยังไม่ได้ส่ง', connecting: 'กำลังเชื่อมต่อ', streaming: 'ส่งถึงปลายทางแล้ว', stalled: 'ไม่มีข้อมูลออก',
   retrying: 'ช่องนี้หลุด กำลังต่อใหม่', waiting: 'รอสัญญาณเวที', stopping: 'กำลังหยุด', stopped: 'หยุดส่งแล้ว', failed: 'ล้มเหลว' };
 const RS_ON = ['connecting', 'streaming', 'stalled', 'retrying', 'waiting', 'stopping'];
+const CV_SHOWN = { live: 'ภาพสด', hold: 'ภาพค้าง (สัญญาณเวทีขาด)', slate: 'ภาพพัก "รอสัญญาณ"' };   // what a logo row's canvas airs
 const RS_PLATFORM = [
   [/youtube\.com/, 'YouTube: ตั้ง Auto-start ปิด (ภาพจะเข้าแค่ preview จนกด Go Live ใน Studio) และ Auto-stop ปิด · จบรายการต้องกดจบใน Studio เอง'],
   [/facebook\.com/, 'Facebook: ก่อนกด Go Live ทุกครั้ง ปิด "Allow encoder to end stream" ที่ Settings → Stream ใน Live Producer (ค่านี้กลับมาเปิดเองทุกไลฟ์) ถ้าเปิดค้างไว้ สัญญาณเวทีหลุดครั้งเดียวไลฟ์จะจบทันที ต้องสร้างไลฟ์และ key ใหม่ · ต้องกด Go Live ใน Live Producer เอง · ถ้าสัญญาณขาดเกิน 2–3 นาที ไลฟ์เดิมจะจบ · ไลฟ์ได้ไม่เกิน 8 ชม.'],
@@ -826,7 +827,10 @@ function renderRestream() {
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
         ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
           ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
-        ${run && d.logo_on ? '<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที)</div>' : ''}
+        ${run && d.logo_on ? `<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที${
+          d.canvas ? ' · หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที' : ''})</div>` : ''}
+        ${run && d.canvas ? `<div><span class="chip ${d.canvas.shown === 'live' ? 'st-done' : 'st-failed'}">${CV_SHOWN[d.canvas.shown] || esc(d.canvas.shown)}</span>${
+          d.canvas.shown === 'live' ? '' : ` ตั้งแต่ ${hm(d.canvas.since * 1000)} · ช่องยังต่ออยู่`}</div>` : ''}
         ${d.note ? `<div style="color:var(--warn)">${esc(d.note)}</div>` : ''}
         ${shOf(st, d.id) ? `<div class="dim">อยู่ในชุด "${esc(shOf(st, d.id).name)}" ที่กำลังส่ง: หยุดช่องนี้ = หยุดทั้งชุด</div>` : ''}
         ${d.text ? `<div class="${cls === 'st-failed' || d.status === 'retrying' ? 'err' : 'dim'}">${esc(d.text)}</div>` : ''}</td>
@@ -851,7 +855,9 @@ function renderLogo(stage, st) {
   $('lgState').textContent = lg.error ? lg.error
     : [lg.has ? `มุม${LG_CORNER[lg.corner] || ''} กว้าง ${lg.size}% · ไฟล์ ${lg.w}x${lg.h}${lg.alpha ? '' : ' (ไม่มีพื้นโปร่งใส)'}` : 'ยังไม่ได้ตั้ง',
       ticked ? `ติ๊กใส่โลโก้ ${ticked} ช่อง` : 'ยังไม่มีช่องที่ติ๊กใส่โลโก้',
-      enc ? 'ตัวใส่โลโก้: ' + ({ streaming: `ทำงานอยู่ ${using} ช่อง${enc.speed ? ` · ความเร็ว ${enc.speed}x` : ''}`, starting: 'กำลังเริ่ม', waiting: 'รอสัญญาณเวที', retrying: 'กำลังเริ่มใหม่' }[enc.status] || enc.status) : ''].filter(Boolean).join(' · ');
+      enc ? 'ตัวใส่โลโก้: ' + ({ streaming: `ทำงานอยู่ ${using} ช่อง${enc.speed ? ` · ความเร็ว ${enc.speed}x` : ''}`, starting: 'กำลังเริ่ม', waiting: 'รอสัญญาณเวที', retrying: 'กำลังเริ่มใหม่' }[enc.status] || enc.status) : '',
+      lg.canvas && lg.canvas.fps ? `ภาพต่อเนื่อง ${lg.canvas.fps} fps · แทรกภาพค้าง/ภาพพัก ${lg.canvas.fills_10m} ครั้งใน 10 นาที`
+        + (lg.canvas.late_10m ? ` · ภาพจากเวทีขาดเป็นช่วง ${lg.canvas.late_10m} ครั้ง` : '') : ''].filter(Boolean).join(' · ');
   $('lgState').className = lg.error || (enc && enc.status === 'retrying') ? 'err' : 'dim';
   const busy = !!enc || using > 0, key = `${stage}|${lg.sig || ''}|${lg.corner || ''}|${lg.size || ''}`;
   if (lgFor !== key) {      // only when the saved logo changes: never while someone is choosing a corner
@@ -1288,9 +1294,11 @@ function rsOpenForm(d) {
   rsEdit = d ? d.id : '';
   $('rsForm').hidden = false;
   $('rsLogo').checked = !!(d && d.logo);
+  $('rsLogoLabel').textContent = state.restream.canvas ? 'ใส่โลโก้ + ภาพต่อเนื่อง (สัญญาณเวทีขาดแล้วไลฟ์ไม่หลุด)' : 'ใส่โลโก้ของเวที';
   const lg = ((state.restream.stages[rsStage()] || {}).logo) || {};
   $('rsLogoNote').textContent = (lg.has ? '' : 'เวทีนี้ยังไม่ได้ตั้งโลโก้ (ตั้งที่กล่อง "โลโก้ของเวที" ก่อนเริ่มส่ง) · ')
-    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที';
+    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที'
+    + (state.restream.canvas ? ' (หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที)' : '');
   const kind = d && RS_API[d.kind] ? d.kind : '';
   for (const [k, a] of Object.entries(RS_API)) {
     $(a.opt).hidden = !(d ? d.kind === k : rsApiState(k).connected);
