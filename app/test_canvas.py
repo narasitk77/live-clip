@@ -157,7 +157,9 @@ while True:
 ''')
 # ffprobe: the packets of a piece from what the fakes wrote into it (a fresh encode - an instance's first segment, every
 # filler - starts with an AAC priming packet 1024 samples before its video, as a real one does; "a=N": N audio packets
-# after it, to make a piece whose sound ends early or late), or a stage's frame rate. Every packet probe is recorded.
+# after it, to make a piece whose sound ends early or late; "lead=S": its sound starts S seconds before that - an
+# instance's first piece, whose read got the sound before the sender's first keyframe), or a stage's frame rate. Every
+# packet probe is recorded.
 PFAKE = tmp / 'fake_probe.py'
 PFAKE.write_text(r'''
 import json, os, sys
@@ -175,13 +177,14 @@ with open(d + '/probes', 'a') as f:
     f.write(a[-1] + '\n')
 w = open(a[-1]).read().split()
 na = next((int(x[2:]) for x in w if x.startswith('a=')), None)
-w = [x for x in w if not x.startswith('a=')]
+lead = next((float(x[5:]) for x in w if x.startswith('lead=')), 0.0)
+w = [x for x in w if not x.startswith(('a=', 'lead='))]
 frames, v0 = int(w[-2]), float(w[-1])
 prime = w[0] != 'live' or w[2] == '0'
-a0 = v0 - 1024 / 48000 if prime else v0
+a0 = (v0 - 1024 / 48000 if prime else v0) - lead
 pk = [{'codec_type': 'video', 'pts_time': '%.6f' % (v0 + i / 30)} for i in range(frames)]
 pk += [{'codec_type': 'audio', 'pts_time': '%.6f' % (a0 + i * 1024 / 48000)}
-       for i in range(int(frames / 30 * 48000 / 1024) + 1 if na is None else na + prime)]
+       for i in range((int(frames / 30 * 48000 / 1024) + 1 if na is None else na + prime) + round(lead * 48000 / 1024))]
 print(json.dumps({'packets': pk}))
 ''')
 app.REPLAY_FFMPEG = [sys.executable, str(FAKE)]
@@ -616,6 +619,34 @@ def main():
         'not aired, and nothing moves'
     why = refused(lambda: app.canvas_publish(c, p, 'live'))
     assert 'ไม่มีเสียง' in why and (c['seq'], c['frames'], c['items']) == before, 'anywhere else that is a fault, said'
+
+    # ---- a return of live picture starts where the picture really is: an instance's read of MediaMTX gets the sound at
+    # once and the picture only from the sender's next keyframe (measured 0.1-3.6 s later, end to end; YouTube: a
+    # keyframe every 5 s). No picture is made up for that stretch (fps start_time=0 back-filled it with copies of the
+    # first frame: the picture frozen on a frame up to a GOP early, a flash 32-437 ms before its beep) and the sound
+    # before the first picture is dropped with it (more than half an AAC frame before it), not aired over nothing ----
+    assert 'start_time' not in app.canvas_head(30) and 'start_time' not in app.canvas_head(25), app.canvas_head(30)
+    cmd = app.canvas_cmd('main', {'path': str(tmp / 'logo.png'), 'corner': 'tr', 'size': 12}, tmp / 'enc-x', 'srt', 30)
+    assert cmd[cmd.index('-fps_mode') + 1] == 'passthrough' and cmd.index('-fps_mode') < cmd.index('-f', cmd.index('-fps_mode')), \
+        "ffmpeg's own CFR sync (the default for HLS) back-fills the first picture just the same"
+    # it starts at the first frame that also starts an AAC frame: the instance's keyframes (every 64 frames from it) and its
+    # sound then split into pieces that end together (measured: 0.0 ms at every join; without it 14.7 ms of sound ran on)
+    assert app.canvas_head(30).endswith(',fps=30,select=gt(selected_n\\,0)+not(mod(round(t*30)\\,16))'), app.canvas_head(30)
+    assert app.canvas_head(25).endswith(',fps=25,select=gt(selected_n\\,0)+not(mod(round(t*25)\\,8))'), app.canvas_head(25)
+    for F in (25, 30, 50, 60):
+        step = int(app.canvas_head(F).rsplit(',', 1)[1].rstrip(')'))
+        assert step * 48000 % (F * 1024) == 0 and 2 * app.canvas_fill(F)[0] % step == 0, (F, step)
+    p.write_text('live 1 0 40 2.766667 lead=1.3')         # instance 1's first piece: picture from 2.767 s, sound from 1.445 s
+    f0 = c['frames']
+    r, = published(lambda: app.canvas_publish(c, p, 'live'))
+    av = r['argv']   # 62 packets start more than half an AAC frame before the picture: 61 x 21.3 ms of sound + the priming one
+    assert av[av.index('-bsf:a') + 1] == 'noise=drop=lt(n\\,62)' and '-bsf:v' not in av, av
+    assert c['frames'] == f0 + 40, 'every frame of it airs, its first one at T'
+    kept_a0 = 2.766667 - 1024 / 48000 - 1.3 + 62 * 1024 / 48000
+    assert abs(kept_a0 - 2.766667) <= 512 / 48000, ('the first sound kept starts with the first picture', kept_a0)
+    p.write_text('live 1 1 64 4.233333')                  # its next piece: nothing of its sound is dropped
+    r, = published(lambda: app.canvas_publish(c, p, 'live'))
+    assert '-bsf:a' not in r['argv'], r['argv']
 
     # ---- each filler file is probed once (path, size, mtime_ns): the slate is the same file all outage long ----
     sl = src / 'slate.ts'

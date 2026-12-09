@@ -2554,11 +2554,21 @@ def canvas_fill(F):
 
 def canvas_head(F):
     """The stage's picture made the canvas's: 1920x1080 whatever comes in (letterboxed, never stretched), square pixels,
-    F fps from 0. Every instance and the slate go through it, so all pieces share one SPS (M2) and a resolution change
+    F fps. Every instance and the slate go through it, so all pieces share one SPS (M2) and a resolution change
     mid-show leaves the logo exactly where it was (M4). reset_sar=1: the fit is by the source's DISPLAY aspect (measured
-    on 9.1: without it 1440x1080 SAR 4:3 aired as a squeezed 4:3 picture, 720x576 SAR 64:45 1350 wide)."""
+    on 9.1: without it 1440x1080 SAR 4:3 aired as a squeezed 4:3 picture, 720x576 SAR 64:45 1350 wide).
+    No picture is made up before the first one (no fps start_time, and canvas_cmd's -fps_mode passthrough: ffmpeg's own
+    CFR sync, the default for HLS, pads the same way). An instance's read of MediaMTX gets the sound at once but the
+    picture only from the sender's next keyframe (measured 0.1-1.0 s later with a 1 s GOP, 1.8-3.6 s from YouTube, 5 s
+    between its keyframes); that stretch was filled with copies of the first picture, so every return of live picture
+    began frozen on a frame that belongs up to a GOP later, over sound without picture (end to end: a flash 32-437 ms
+    before its beep; 2-4.4 s of frozen picture at the platform with a YouTube source). The picture now starts at the
+    first frame that also starts an AAC frame (every 16 frames at 30 fps, 8 at 25: <= 0.53 s after the keyframe), so
+    the instance's keyframes - every 2 x canvas_fill(F) frames from its first frame - and its sound still split into
+    pieces that end together; canvas_retime drops the sound before that first picture."""
+    step = next(n for n in range(1, 3 * F) if n * 48000 % (F * 1024) == 0)
     return (f'[0:v:0]scale={CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=decrease:reset_sar=1,pad={CANVAS_W}:{CANVAS_H}:-1:-1,'
-            f'setsar=1,fps={F}:start_time=0')
+            f'setsar=1,fps={F},select=gt(selected_n\\,0)+not(mod(round(t*{F})\\,{step}))')
 
 
 def canvas_enc(F):
@@ -2588,7 +2598,7 @@ def canvas_cmd(stage, cfg, out, via, F):
     return LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2',
                           '-reinit_filter', '0', *restream_input(stage, via), '-i', cfg['path'],
                           '-filter_complex', logo_filter(cfg, canvas_head(F)) + ';[0:a:0]aresample=48000:async=1:min_hard_comp=0.02:first_pts=0[a]',
-                          '-map', '[v]', '-map', '[a]', *canvas_enc(F), '-max_muxing_queue_size', '1024',
+                          '-map', '[v]', '-map', '[a]', *canvas_enc(F), '-fps_mode', 'passthrough', '-max_muxing_queue_size', '1024',
                           '-f', 'hls', '-hls_time', f'{g / F:g}', '-hls_list_size', str(LOGO_LIST), '-hls_delete_threshold', '2',
                           '-hls_flags', 'delete_segments+temp_file+independent_segments+program_date_time',
                           '-hls_segment_options', 'mpegts_flags=+initial_discontinuity',
@@ -2723,8 +2733,10 @@ def canvas_probe(path, size, mtime_ns):
 
 def canvas_retime(c, src, kind, tail, T, out):
     """src re-timed into out (whole or not at all) so that its first video frame lands at T: one probe and one copy
-    remux. Its audio keeps its own relation to its own video (A/V cannot drift from join to join), minus the AAC priming
-    packet a fresh encode starts with (1024 samples before its video: it would overlap the last piece). Its audio and
+    remux. Its audio keeps its own relation to its own video (A/V cannot drift from join to join), minus whatever sound
+    comes before its first picture (more than half an AAC frame before it): the AAC priming packet a fresh encode starts
+    with (1024 samples before its video: it would overlap the last piece), and in an instance's first piece the sound
+    that reached it before the sender's first keyframe (canvas_head: no picture is made up for it). Its audio and
     video END together too, within half an AAC frame: an instance that ends at EOF writes 50-200 ms more picture than
     sound (measured end to end: a hole of that length in the sound at every live->hold switch). The longer stream's last
     packets are dropped - the picture's always, the sound's only on a filler, an instance's last piece, or a piece whose
@@ -2736,7 +2748,7 @@ def canvas_retime(c, src, kind, tail, T, out):
     F, st = c['fps'], src.stat()
     v, a = (canvas_probe if kind != 'live' else canvas_probe.__wrapped__)(str(src), st.st_size, st.st_mtime_ns)
     afr, vfr, half, eps = 1024 / 48000, 1 / F, 512 / 48000, 1e-4
-    i0 = 1 if a and a[0] < v[0] - 0.001 else 0
+    i0 = sum(x < v[0] - half for x in a)
     kv, i1 = len(v), len(a)
     if i1 > i0 and a[-1] + afr < v[-1] + vfr - half:          # the sound stops first: the picture is cut to match
         kv = sum(x + vfr <= a[-1] + afr + half + eps for x in v)
@@ -2753,7 +2765,7 @@ def canvas_retime(c, src, kind, tail, T, out):
     if kv < len(v) or i1 < len(a):
         log.info('canvas %s: %s ends with its sound: %d/%d frames, %d/%d audio packets', c['stage'], src.name, kv, len(v),
                  i1 - i0, len(a) - i0)
-    drop_a = [x for x in ('not(n)' if i0 else '', f'gte(n\\,{i1})' if i1 < len(a) else '') if x]
+    drop_a = [x for x in ('' if not i0 else 'not(n)' if i0 == 1 else f'lt(n\\,{i0})', f'gte(n\\,{i1})' if i1 < len(a) else '') if x]
     tmp = out.with_name(out.name + '.tmp')
     try:
         r = subprocess.run(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-copyts', '-i', str(src),

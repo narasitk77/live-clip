@@ -186,6 +186,33 @@ short) / B (720p30 44.1 kHz), 5–7 EOFs of which half with a stage drop, ffmpeg
   slate render ≤ 0.84 s under load.
 - Re-run all of this (and `tick_sim.py`) after changing a canvas rule or command, and before any ffmpeg upgrade.
 
+### 2b, continued (9 Dec, evening): the first seconds after live returns, root cause and fix
+
+The end-to-end test had seen the first flash after a return lead its beep by 32-437 ms (or no beep), flash spacing 1.08-2.3 s.
+Measured on ffmpeg 9.1 / MediaMTX 1.21.2 (local stack: the app's own path, a real Relay of a YouTube live, synthetic flash/beep
+sources published over RTMP; an exact replica of `canvas_cmd` with a `-c copy` second output = what the instance's own demuxer got):
+- **What an instance reads first:** MediaMTX gives a new reader the sound at once and the picture from the sender's next keyframe.
+  The first video packet IS a keyframe (nothing is dropped by the decoder - the "mid-GOP decode" guess was wrong). Video started
+  0.1-1.0 s after audio with a 1 s GOP source, 1.8-3.6 s with the YouTube live (TPchannel10, a keyframe every 5 s, 1080p30, 44.1 kHz).
+- **Why the picture freezes:** ffmpeg's start offset is the earliest stream (audio). Then `fps=F:start_time=0` and, independently,
+  ffmpeg's own CFR sync (`-fps_mode auto` = cfr for the HLS muxer) fill 0..first-frame with copies of the first frame; `aresample
+  first_pts=0` keeps the sound where it is. The first frame thus shows early, frozen, over sound that has no picture. Per instance the
+  first flash's beep offset equalled the measured audio lead within 1 ms (226 -> 227, 330 -> 331, 525 -> 525 ...), spacing = 1 + lead.
+  At the sink (synthetic): 12/12 returns glitched, +226..+490 ms or no beep, spacing 1.23-1.83 s. Real YouTube source at the sink: the
+  picture frozen 2.1-4.4 s after each of 7 returns (instance segments: copies of the first frame for 1.6-3.6 s = its audio lead).
+- **Removing `start_time=0` alone changes nothing** (measured: video still starts at 0; the CLI's CFR sync pads it).
+- **Fix:** no `start_time`; the instance gets `-fps_mode passthrough` (the fps filter is already CFR); `canvas_retime` drops every
+  audio packet starting more than half an AAC frame before the piece's first frame (it used to drop the priming packet only).
+- **Alignment is needed too:** `-force_key_frames expr:` counts `t` from the instance's FIRST frame (not from 0), so without
+  alignment a late first frame puts every keyframe off the AAC grid: measured, each segment's sound ran 14.7 ms past its picture (it
+  would overlap the hold after a late/ahead cut). `canvas_head` therefore starts at the first frame that also starts an AAC frame:
+  `select=gt(selected_n\,0)+not(mod(round(t*F)\,P))`, P = 16 at 30 fps, 8 at 25 (<= 0.53 s of the first picture). Measured: every
+  segment's sound and picture end together again (0.0 ms), the SPS is bit-identical to the slate's.
+- **After the fix (same runs):** synthetic 12/12 returns (10 drops of 3-25 s, 2 sender freezes = late cuts): first flash -16..+14 ms
+  from its beep, spacing 1.00 s; steady A/V -17..+15 ms; one sink session, 0 arrival stalls, 0 irregular video steps, audio steps at
+  switches within half an AAC frame (as before), push warnings 0. The return is later by the stretch that used to be frozen (the
+  hold/slate covers it), and what returns is moving live picture with its own sound.
+
 ## 3. Design decisions (where this differs from design 1's text)
 
 - **Flag `LOGO_CANVAS`** (default 0). When 0, run_logo works exactly as today and `test_logo.py` stays unchanged and green. When 1, `logo_feed` starts `run_canvas` instead. run_logo is deleted later only with your go-ahead.
