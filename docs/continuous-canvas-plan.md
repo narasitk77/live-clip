@@ -212,6 +212,12 @@ sources published over RTMP; an exact replica of `canvas_cmd` with a `-c copy` s
   from its beep, spacing 1.00 s; steady A/V -17..+15 ms; one sink session, 0 arrival stalls, 0 irregular video steps, audio steps at
   switches within half an AAC frame (as before), push warnings 0. The return is later by the stretch that used to be frozen (the
   hold/slate covers it), and what returns is moving live picture with its own sound.
+- **Guard for an ffmpeg upgrade:** `docs/canvas/late_video.py` (offline, the image's own `canvas_cmd`/`canvas_retime`, a read whose
+  sound leads its keyframe-first picture by 0.3-4.9 s at 30 fps/48 kHz and 25 fps/44.1 kHz; exit 1 on any failure). On 9.1 it passes;
+  each half undone fails it: no `-fps_mode passthrough` (CFR sync) -> the picture starts at the sound's 0, beeps without flashes; no
+  `select` -> inner segments' sound off their picture by +2.7..+18.7 ms depending on where the picture starts (the 14.7 ms above is one
+  such case); the old priming-only drop -> the first published piece's sound starts 0.53-5.3 s before its picture. The first segment
+  carries picture even with a 5.3 s lead (the HLS muxer does not cut an audio-only piece ahead of it).
 
 ## 3. Design decisions (where this differs from design 1's text)
 

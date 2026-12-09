@@ -629,6 +629,9 @@ def main():
     cmd = app.canvas_cmd('main', {'path': str(tmp / 'logo.png'), 'corner': 'tr', 'size': 12}, tmp / 'enc-x', 'srt', 30)
     assert cmd[cmd.index('-fps_mode') + 1] == 'passthrough' and cmd.index('-fps_mode') < cmd.index('-f', cmd.index('-fps_mode')), \
         "ffmpeg's own CFR sync (the default for HLS) back-fills the first picture just the same"
+    # (the check above holds wherever -fps_mode sits; before an -i it is an input option and 9.1 refuses to start: rc 234,
+    # "cannot be applied to input url" - no instance would ever start)
+    assert cmd.index('-fps_mode') > max(i for i, x in enumerate(cmd) if x == '-i'), ('an output option of the HLS output', cmd.index('-fps_mode'))
     # it starts at the first frame that also starts an AAC frame: the instance's keyframes (every 64 frames from it) and its
     # sound then split into pieces that end together (measured: 0.0 ms at every join; without it 14.7 ms of sound ran on)
     assert app.canvas_head(30).endswith(',fps=30,select=gt(selected_n\\,0)+not(mod(round(t*30)\\,16))'), app.canvas_head(30)
