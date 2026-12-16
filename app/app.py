@@ -1255,6 +1255,7 @@ CANVAS_T0 = 10.0           # where the output timeline starts (s). ponytail: 33-
 CANVAS_LATE_BAR = 3        # late cuts within 10 minutes that put it in the yellow bar
 CANVAS_SLOW = 60           # an instance under 0.98x for this long: the yellow bar
 CANVAS_SLATE_BAR = 60      # the slate on air this long: the yellow bar (a new alert every RECONNECT_MIN after that)
+CANVAS_RESLATE_RETRY = 10      # LOGO_GFX: s before a slate that could not be drawn again with the new graphics is tried once more
 CANVAS_SHOWN = {'live': 'ภาพสด', 'hold': 'ภาพค้าง', 'slate': 'ภาพพัก "รอสัญญาณ"'}
 # ---- graphics over the picture, changed while on air (LOGO_GFX=1; docs/gfx/loop_overlay.py, measured on ffmpeg 9.1) ----
 # Like StreamYard's overlays: beside its logo a stage keeps a few full-frame PNGs (1920x1080, transparent), each with a
@@ -2095,6 +2096,7 @@ def logo_paths(stage):
 # the same logo without the tag). They are not a broken picture. Anything else the decoder says still counts.
 LOGO_BAD = ('ffmpeg อ่านภาพกราฟิกของเวทีไม่ได้ (ไฟล์เสียหรือหาย) บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง' if os.environ.get('LOGO_GFX') == '1'
             else 'ffmpeg อ่านไฟล์โลโก้ไม่ได้ (ไฟล์เสีย) อัปโหลดโลโก้ใหม่')
+LOGO_RETRY = 'ffmpeg อ่านภาพกราฟิกของเวทีไม่ได้ชั่วขณะ กำลังตรวจไฟล์แล้วเริ่มตัวใส่โลโก้ใหม่'     # LOGO_GFX: said while it is retried
 LOGO_COLOUR_TAGS = ('unknown cHRM primaries', 'unrecognized cICP primaries', 'unrecognized cICP transfer',
                     'tv-range cICP tag found', 'nonzero cICP matrix')
 
@@ -2103,7 +2105,9 @@ def logo_dec_line(line):
     """ffmpeg's PNG decoder saying anything at all about the logo (but a colour tag). ONE rule, at upload (save_logo)
     and on air (run_logo): what would cut the encoder on air is refused when it is uploaded.
     LOGO_GFX: also the reader of the stage's picture ("[in#1/image2 @ ..] Could not open file") - measured on 9.1, once
-    it has said that it never reads the file again: the picture on air stays as it was and every later save is ignored."""
+    it has said that it never reads the file again: the picture on air stays as it was and every later save is ignored. So
+    the encoder is cut. Under LOGO_GFX that cut is not final (run_logo, run_canvas): the next spawn reads the picture's
+    sha256 again under the lock - gone or changed = stopped with that true reason, intact = back within seconds."""
     return (('[png @' in line or 'dec:png' in line) and not any(t in line for t in LOGO_COLOUR_TAGS)) or (LOGO_GFX and '/image2 @' in line)
 
 
@@ -2150,8 +2154,10 @@ def logo_filter(cfg, head=None, live=False):
     place, laid over the whole frame (fitted and centred on a stage that is not 16:9).
     live: input 1 is read again and again (logo_png_input) and so never ends. shortest=1 is not decoration: without it
     the encoder outlives the stage's read, the last picture frozen for ever (measured on 9.1: 45 s in, 150 MB out and
-    counting). With it the encoder also ends when that input does, so a picture that can no longer be read restarts the
-    encoder with a reason instead of staying on air as it was."""
+    counting). With it the VIDEO ends when that input does - not the process, which goes on with the sound (measured, with the
+    app's own command: a file swapped for an empty one outside the program is read as nothing, said nowhere, the playlist
+    freezes and the pushes stall). What ends the encoder is what ffmpeg SAYS about the input: logo_dec_line. The program
+    only ever swaps in a picture it drew and checked itself, by one rename."""
     end = ':shortest=1' if live else ''
     if cfg.get('full'):
         if head:
@@ -2196,7 +2202,8 @@ def gfx_load(stage):
     except (OSError, ValueError) as e:
         raise ClipError(f'อ่านรายการกราฟิกของเวที {stage} ไม่ได้ ({type(e).__name__}) แจ้งผู้ดูแลก่อนแก้กราฟิกของเวทีนี้')
     if not isinstance(st, dict) or not isinstance(st.get('layers'), list) or not all(
-            isinstance(x, dict) and isinstance(x.get('id'), str) and CLIP_ID_RE.match(x['id']) for x in st['layers']):
+            isinstance(x, dict) and isinstance(x.get('id'), str) and CLIP_ID_RE.match(x['id']) and isinstance(x.get('on'), bool)
+            and isinstance(x.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', x['sha256']) for x in st['layers']):
         raise ClipError(f'รายการกราฟิกของเวที {stage} บนดิสก์ผิดรูป แจ้งผู้ดูแลก่อนแก้กราฟิกของเวทีนี้')
     return st
 
@@ -2212,15 +2219,58 @@ def gfx_conf(stage):
     empty picture, but nothing STARTS with one (logo_admit)."""
     js, png = gfx_paths(stage)
     try:
-        st, raw = json.loads(js.read_text()), png.read_bytes()
+        st = json.loads(js.read_text())
     except FileNotFoundError:
+        try:
+            has_logo = logo_own(stage, missing_ok=True) is not None
+        except ClipError:
+            has_logo = True
+        if has_logo:      # a logo is saved but its picture never was (the draw at start-up failed): not "nothing set up"
+            raise ClipError(f'ภาพกราฟิกของเวที {stage} ยังไม่ถูกวาด (วาดตอนเริ่มแอปไม่สำเร็จ ดูบันทึกของแอป) บันทึกโลโก้ของเวทีอีกครั้ง')
         raise ClipError(f'เวที {stage} ยังไม่มีโลโก้หรือกราฟิก: ตั้งโลโก้หรือเพิ่มกราฟิกของเวทีก่อน หรือเอาติ๊ก "ใส่โลโก้" ออกจากช่องนี้')
     except (OSError, ValueError) as e:
+        raise ClipError(f'อ่านภาพกราฟิกของเวที {stage} ไม่ได้ ({type(e).__name__}) บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
+    try:
+        raw = png.read_bytes()
+    except FileNotFoundError:
+        raise ClipError(f'ภาพกราฟิกของเวที {stage} ที่บันทึกไว้หายจากดิสก์ บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
+    except OSError as e:
         raise ClipError(f'อ่านภาพกราฟิกของเวที {stage} ไม่ได้ ({type(e).__name__}) บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
     of = st.get('of') if isinstance(st, dict) else None
     if not isinstance(of, list) or len(of) != 2 or hashlib.sha256(raw).hexdigest() != st.get('sha256'):
         raise ClipError(f'ภาพกราฟิกของเวที {stage} บนดิสก์ไม่ตรงกับที่บันทึกไว้ บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
     return {'path': str(png), 'full': True, 'any': bool(of[0] or of[1]), 'sha256': st['sha256']}
+
+
+def gfx_opaque(png):
+    """True when no pixel of the file is even partly transparent: ffmpeg's own reading of its alpha (signalstats YMIN of
+    alphaextract = 255; measured on 9.1: a colour-type-6 file with every alpha 255 says 255, one transparent pixel says 0).
+    The header's alpha channel says only that the file CAN be transparent. Unreadable = refused, never guessed."""
+    try:
+        r = subprocess.run(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', str(png), '-vf',
+                                          'format=rgba,alphaextract,signalstats,metadata=mode=print:key=lavfi.signalstats.YMIN:file=-',
+                                          '-frames:v', '1', '-f', 'null', '-'],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=60)
+    except subprocess.TimeoutExpired:
+        raise BadRequest('ตรวจว่ากราฟิกมีส่วนโปร่งใสไหมไม่ได้ (ffmpeg ไม่ตอบใน 60 วินาที) จึงไม่บันทึก')
+    m = re.search(r'lavfi\.signalstats\.YMIN=(\d+)', r.stdout)
+    if r.returncode or not m:
+        raise BadRequest('ตรวจว่ากราฟิกมีส่วนโปร่งใสไหมไม่ได้ จึงไม่บันทึก: ' + ' / '.join(tidy(x)[-160:] for x in r.stderr.strip().splitlines()[-2:]))
+    return int(m[1]) >= 255
+
+
+def gfx_stale(stage):
+    """LOGO_GFX: why the stage's drawn picture is not what its logo and its ticks say now, or None. gfx_conf only proves the
+    picture is the one its record names; the logo's own files are swapped one step before the commit that redraws it, and a
+    failure between the two (a full disk, an I/O error) leaves the page on the new logo with the old one on air. gfx_boot and
+    the next save heal it. RESTREAM_LOCK held. It never stops a channel that is sending - only a start, and the page, say it."""
+    st = gfx_load(stage)
+    if not gfx_paths(stage)[0].exists():
+        return None     # nothing saved: gfx_conf says so
+    if json.loads(json.dumps(gfx_of(logo_own(stage, missing_ok=True), st['layers']))) == st.get('of'):
+        return None
+    return (f'ภาพกราฟิกของเวที {stage} ที่ออกอากาศไม่ตรงกับโลโก้/กราฟิกที่บันทึกไว้ตอนนี้ (บันทึกครั้งก่อนค้างครึ่งทาง) '
+            'บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
 
 
 def gfx_compose_cmd(logo, files, out):
@@ -2336,6 +2386,38 @@ def gfx_boot():
                 log.info('gfx %s: drew the stage\'s picture', stage)
         except (ClipError, BadRequest, OSError) as e:
             log.error('gfx %s: the stage\'s picture could not be drawn: %s', stage, e)
+        except Exception:  # noqa: BLE001 - one stage's record must never keep the app, and every other stage, from starting
+            log.exception('gfx %s: the stage\'s picture could not be drawn', stage)
+    try:
+        gfx_sweep()
+    except Exception:  # noqa: BLE001 - tidying is never worth the start
+        log.exception('gfx: sweeping the leftovers of an interrupted save failed')
+
+
+def gfx_sweep():
+    """What a crash in the middle of a save leaves in GFX: its temp files (dot files nothing names) and the layer files no
+    record lists (an upload written before its commit, a delete killed after it). Only at start-up, before anything saves;
+    a stage whose record cannot be read, or has none, keeps all its layer files for whoever repairs it."""
+    if not GFX.exists():
+        return
+    keep = {}
+    for f in GFX.glob('*.json'):
+        if f.name.startswith('.'):
+            continue
+        try:
+            keep[f.stem] = {x['id'] for x in gfx_load(f.stem)['layers']}
+        except (ClipError, BadRequest, OSError):
+            keep[f.stem] = None
+    for f in GFX.iterdir():
+        m = re.fullmatch(r'([a-z0-9_-]{1,32})\.([0-9a-f]{32})(\.thumb)?\.png', f.name)
+        if f.name.startswith('.') or (m and keep.get(m[1]) is not None and m[2] not in keep[m[1]]):
+            # (a stage with layer files and no record at all is kept too: the record is the only thing that names them, and
+            # a volume restored without it must not lose its uploads at the next start)
+            try:
+                f.unlink(missing_ok=True)
+                log.warning('gfx: removed %s (left by a save that did not finish)', f.name)
+            except OSError as e:
+                log.error('gfx: could not remove %s: %s', f.name, e)
 
 
 def gfx_stages():
@@ -2403,10 +2485,12 @@ def save_gfx(stage, body):
                 gfx_render(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-y', '-i', str(png),
                                           '-vf', 'scale=480:270:force_original_aspect_ratio=decrease', '-frames:v', '1',
                                           '-update', '1', str(thumb)], thumb, 'วาดกราฟิกนี้')
+                opaque = alpha and gfx_opaque(png)      # (a file with an alpha channel whose every pixel is solid covers just as much)
                 layers.append({'id': lid, 'name': name, 'on': False, 'sha256': hashlib.sha256(raw).hexdigest(), 'w': w, 'h': h,
-                               'alpha': alpha, 'at': time.time()})
+                               'alpha': alpha and not opaque, 'at': time.time()})
                 note = ' · '.join(filter(None, [
-                    None if alpha else 'ไฟล์นี้ไม่มีพื้นโปร่งใส: เปิดแล้วจะบังภาพเวทีทั้งหมดในส่วนที่ไฟล์คลุม',
+                    'ไฟล์นี้ไม่มีพื้นโปร่งใส: เปิดแล้วจะบังภาพเวทีทั้งหมดในส่วนที่ไฟล์คลุม' if not alpha else
+                    'ไฟล์นี้มีช่องโปร่งใสแต่ทุกพิกเซลทึบ: เปิดแล้วจะบังภาพเวทีทั้งหมดในส่วนที่ไฟล์คลุม' if opaque else None,
                     None if w * CANVAS_H == h * CANVAS_W else f'ไฟล์นี้ {w}x{h} ไม่ใช่สัดส่วน 16:9: จะถูกย่อ/ขยายให้พอดีจอแล้ววางกลางภาพ'])) or None
                 did = f'เพิ่มกราฟิก "{name}" ({w}x{h}) ยังไม่เปิด'
             else:
@@ -2430,6 +2514,10 @@ def save_gfx(stage, body):
                 made = []
                 on_air = bool(logo_users(stage))
                 on_air = on_air and sha != st.get('sha256')     # (an upload, or an unticked one removed: the same picture)
+                plain = [r['name'] for (st_, _), r in RESTREAM_RUN.items() if st_ == stage and not r.get('logo') and not r['stop'].is_set()]
+                if plain and sha != st.get('sha256'):
+                    note = ' · '.join(filter(None, [note, 'ช่องที่กำลังส่งอยู่แต่ไม่ได้ติ๊ก "ใส่โลโก้/กราฟิก" (' + ', '.join(map(str, plain))
+                                                    + ') ไม่ได้กราฟิกนี้ ติ๊กได้เฉพาะตอนยังไม่ส่ง']))
                 rs_event(stage, 'กราฟิก', did + (' (กำลังส่งอยู่: ภาพที่ออกเปลี่ยนในราว 10 วินาที)' if on_air else ''))
         finally:
             for f in made + ([tmp] if tmp else []):
@@ -2475,6 +2563,10 @@ def logo_admit(stage, who=None, resumed=False):
     encoded at a time unless LOGO_MAX_STAGES says more. Pushes without the tick are never asked. RESTREAM_LOCK held.
     resumed: a push that was on air when the app restarted. Its stage's graphics may all have been unticked on air (the
     operator's own choice, and an encoder respawn goes on with that empty picture): a restart must not end it for that."""
+    if LOGO_GFX and not resumed:
+        why = gfx_stale(stage)
+        if why:
+            raise ClipError(why)
     if not logo_conf(stage).get('any', True) and not resumed:
         raise ClipError(f'เวที {stage} ไม่มีโลโก้และไม่มีกราฟิกที่เปิดอยู่: ตั้งโลโก้หรือเปิดกราฟิกอย่างน้อยหนึ่งชิ้นก่อน '
                         'หรือเอาติ๊ก "ใส่โลโก้" ออกจากช่องนี้')
@@ -2621,7 +2713,7 @@ def run_logo(stage):
     those pushes - retrying with the reason in the yellow bar, or stopped for good - and never as a push that goes out
     without the logo: they have no other input."""
     enc = LOGO_RUN[stage]
-    fails, fail_since, ever, fatal, unread = 0, None, False, None, 0
+    fails, fail_since, ever, fatal, unread, shape_said = 0, None, False, None, 0, False
     read_ends = deque(maxlen=RESTREAM_READ_ENDS)
     try:
         while True:
@@ -2646,6 +2738,9 @@ def run_logo(stage):
             except (ClipError, BadRequest, OSError) as e:
                 fatal = str(e)
                 return
+            if LOGO_GFX and not shape_said:
+                shape_said = True
+                threading.Thread(target=shape_watch, args=(stage, enc), daemon=True, name=f'shape-{stage}').start()
             enc.update(proc=None, dir=d, feed=None, spawned=time.time(), out_s=0.0, advance_at=None, lag=None, speed=None,
                        dec_err=0, fed_at=None, bad_at=0.0, status='starting', text=enc['text'] if enc['status'] == 'retrying' else None)
             rc = None
@@ -2689,7 +2784,7 @@ def run_logo(stage):
             err = ({'connect': f'ภาพใส่โลโก้ไม่ออกภายใน {LOGO_CONNECT:g} วินาที',
                     'stall': f'ตัวใส่โลโก้ค้าง ไม่มีภาพออก {RESTREAM_STALL:g} วินาที',
                     'behind': f'เข้ารหัสไม่ทันเวลาจริง (CPU ไม่พอ ความเร็ว {enc["speed"] or "?"}x): ตัดแล้วเริ่มใหม่',
-                    'logo': LOGO_BAD,
+                    'logo': LOGO_RETRY if LOGO_GFX else LOGO_BAD,
                     'unread': 'ช่องที่ใส่โลโก้อ่านภาพจากตัวใส่โลโก้ไม่ได้'}.get(killed)
                    or ' / '.join(list(tail)[:4]) or f'ffmpeg จบด้วยรหัส {rc}')
             read_end = not killed and rc == 0 and not cant_open
@@ -2703,8 +2798,8 @@ def run_logo(stage):
                     rs_event(stage, 'โลโก้', RTSP_NOTE)
             # (a clean end of the read is not counted towards "never worked": as in run_push, or the RTSP switch above -
             # which needs three of them - could never be reached from a cold start)
-            if killed == 'logo' or unread >= 2 or (not ever and fails >= 2 and not read_end) or time.time() - fail_since > RESTREAM_GIVEUP:
-                fatal = err
+            if (killed == 'logo' and not LOGO_GFX) or unread >= 2 or (not ever and fails >= 2 and not read_end) or time.time() - fail_since > RESTREAM_GIVEUP:
+                fatal = LOGO_BAD if killed == 'logo' else err     # (the file was cut on and has not come back: now it IS broken or lost)
                 return
             text = f'ตัวใส่โลโก้ของเวที {stage} หยุด: {err} (ครั้งที่ {fails} กำลังเริ่มใหม่ ช่องที่ใส่โลโก้ขาดช่วงสั้น ๆ)'
             enc.update(status='retrying', text=text, warned=True)
@@ -2725,6 +2820,7 @@ def run_logo(stage):
                 LOGO_RUN.pop(stage, None)
             ids = [r['id'] for r in logo_users(stage)] if fatal else []
         set_warning(f'logo:{stage}', None)
+        set_warning(f'logo:{stage}:shape', None)
         if fatal:
             reason = (f'ใส่โลโก้ไม่ได้: {fatal} · ไม่ส่งออกแบบไม่มีโลโก้แทน '
                       '(แก้แล้วกดเริ่มใหม่ หรือเอาติ๊ก "ใส่โลโก้" ออกจากช่องนี้)')
@@ -2864,6 +2960,7 @@ def logo_view(stage):
         try:
             with RESTREAM_LOCK:     # (never between gfx_commit's two renames)
                 gfx_conf(stage)     # and the stage's drawn picture, the one that goes on air
+                v['error'] = gfx_stale(stage)
         except ClipError as e:
             v['error'] = str(e)
     enc = LOGO_RUN.get(stage)
@@ -2997,6 +3094,52 @@ def canvas_hold_cmd(src, F, out):
                           f'[1:a]atrim=end_sample={smp}[a]',
                           '-map', '[v]', '-map', '[a]', *canvas_enc(F), '-frames:v', str(n),
                           '-mpegts_flags', '+initial_discontinuity', '-f', 'mpegts', str(out)]
+
+
+def stage_shape(stage):
+    """(width, height, display aspect, sample aspect ratio) of the stage's newest DVR segment, or None when it cannot be
+    read. The drawn picture is fitted by STORED pixels (scale=rw:rh), so an anamorphic stage that is 16:9 on the screen
+    is still not one for it (measured: 1440x1080 SAR 4:3 gets the graphics squashed into 75 % of the height)."""
+    try:
+        sdir = next(x for st, x in iter_sessions() if st == stage)
+        r = subprocess.run(LOGO_FFPROBE + ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                           'stream=width,height,sample_aspect_ratio', '-of', 'csv=p=0',
+                                           str(sdir / read_segments(sdir)[-1].name)],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=20)
+        w, h, sar = r.stdout.strip().split(',')[:3]
+        w, h = int(w), int(h)
+        n, _, d = sar.partition(':')
+        k = int(n) / int(d) if n.isdigit() and d.isdigit() and int(n) and int(d) else 1
+        return w, h, w * k / h, k
+    except (StopIteration, IndexError, OSError, ValueError, ZeroDivisionError, subprocess.TimeoutExpired):
+        return None
+
+
+SHAPE_TRIES, SHAPE_WAIT = 8, 4      # LOGO_GFX: probes of the stage's picture, s apart (it has no DVR segment for the first seconds)
+
+
+def shape_watch(stage, enc):
+    """LOGO_GFX, no canvas: is the stage's picture 16:9 (stored pixels, square)? The stage's one drawn picture is, and it goes
+    over the stage's frame fitted and centred (measured: on a 4:3 stage the corner logo lands 136 px lower than the page's
+    preview shows). Said in the yellow bar and the event list, not refused: nearly every stage is 16:9. Beside the encoder, so
+    a slow ffprobe delays nothing; stops when the encoder's run ends. An answer that never comes is said too."""
+    for _ in range(SHAPE_TRIES):
+        if LOGO_RUN.get(stage) is not enc:
+            return
+        shape = stage_shape(stage)
+        if shape:
+            w, h, _, k = shape
+            if abs(w / h - 16 / 9) > 0.02 or abs(k - 1) > 0.02:
+                text = (f'เวที {stage}: ภาพ {w}x{h}' + (' (พิกเซลไม่สี่เหลี่ยมจัตุรัส)' if abs(k - 1) > 0.02 else '')
+                        + ' ไม่ใช่ 16:9 แบบพิกเซลจริง โลโก้และกราฟิกถูกย่อเข้ากรอบ 16:9 วางกลางภาพ โลโก้จึงไม่ชิดมุมเหมือนตัวอย่างในหน้าเว็บ'
+                        ' (LOGO_CANVAS=1 ปรับภาพเวทีเป็น 16:9 ให้ก่อนวางโลโก้)')
+                if LOGO_RUN.get(stage) is enc:
+                    set_warning(f'logo:{stage}:shape', text)
+                    rs_event(stage, 'โลโก้', text)
+            return
+        time.sleep(SHAPE_WAIT)
+    if LOGO_RUN.get(stage) is enc:
+        rs_event(stage, 'โลโก้', 'อ่านรูปทรงภาพของเวทีไม่ได้ จึงไม่ได้ตรวจว่าเป็น 16:9 (ถ้าไม่ใช่ โลโก้จะไม่ชิดมุมเหมือนตัวอย่าง)')
 
 
 def canvas_fps(stage):
@@ -3370,7 +3513,8 @@ def canvas_spawn(c, stage, cfg, k):
 def canvas_reslate(c, stage):
     """LOGO_GFX: the stage's picture was saved while its canvas runs. The slate is drawn again with it, off the tick, and
     swapped in whole (canvas_key: a piece staged from the old file is dropped by its mtime). One that cannot be drawn is
-    said; the slate then still carries the picture as it was."""
+    said, and tried again after CANVAS_RESLATE_RETRY seconds (the tick sees c['gfx_rev'] behind GFX_REV); the slate then still
+    carries the picture as it was. The canvas ending while it renders (its directory gone) is nobody's fault: not said."""
     try:
         with RESTREAM_LOCK:
             cfg = logo_conf(stage)
@@ -3380,6 +3524,9 @@ def canvas_reslate(c, stage):
             raise ClipError(why)
         os.replace(new, c['dir'] / 'slate.ts')
     except (ClipError, BadRequest, OSError) as e:
+        if not c['dir'].exists():
+            return
+        c['gfx_rev'], c['reslate_at'] = -1, time.time() + CANVAS_RESLATE_RETRY
         canvas_fault(c, f'วาดภาพพัก "รอสัญญาณ" ใหม่ตามกราฟิกที่เพิ่งแก้ไม่ได้ ({e}) ภาพพักยังเป็นกราฟิกชุดเดิม')
 
 
@@ -3450,7 +3597,8 @@ def run_canvas(stage):
                     return
             now = time.time()
             try:
-                if LOGO_GFX and GFX_REV.get(stage, 0) != c['gfx_rev'] and not (c.get('reslate') and c['reslate'].is_alive()):
+                if (LOGO_GFX and GFX_REV.get(stage, 0) != c['gfx_rev'] and now >= c.get('reslate_at', 0)
+                        and not (c.get('reslate') and c['reslate'].is_alive())):
                     c['gfx_rev'] = GFX_REV.get(stage, 0)
                     c['reslate'] = threading.Thread(target=canvas_reslate, args=(c, stage), daemon=True, name=f'canvas-slate-{stage}')
                     c['reslate'].start()
@@ -3548,7 +3696,7 @@ def run_canvas(stage):
                     c['inst'], ended_at = None, now
                     shutil.rmtree(inst['dir'], ignore_errors=True)
                     killed, rc, tail = inst['proc'].why, inst['proc'].returncode, inst['tail']
-                    if killed == 'logo':
+                    if killed == 'logo' and not LOGO_GFX:      # (LOGO_GFX: see run_logo - the next spawn tells the file's true state)
                         fatal = LOGO_BAD
                         return
                     sample_stages()
@@ -3556,7 +3704,7 @@ def run_canvas(stage):
                     cant_open = any('Error opening input' in t for t in tail)
                     read_end = not killed and rc == 0 and not cant_open
                     err = ('การอ่านสัญญาณเวทีของตัวใส่โลโก้หลุดทั้งที่เวทียังส่งอยู่ (เครื่องส่งอาจเริ่มส่งใหม่หรือเปลี่ยนความละเอียด)'
-                           if read_end else {'connect': f'ภาพใส่โลโก้ไม่ออกภายใน {LOGO_CONNECT:g} วินาที'}.get(killed)
+                           if read_end else {'connect': f'ภาพใส่โลโก้ไม่ออกภายใน {LOGO_CONNECT:g} วินาที', 'logo': LOGO_RETRY}.get(killed)
                            or ' / '.join(list(tail)[:4]) or f'ffmpeg จบด้วยรหัส {rc}')
                     if flowing is True and read_end:
                         # the READ of the stage ended while the stage is fine: the same rule as run_logo and a push
@@ -7765,7 +7913,7 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     return self.send(404, 'no built-in logo')
             if len(parts) == 3 and parts[0] == 'logo' and NAME_RE.match(parts[1]) and (
-                    parts[2] in ('preview.png', 'live.jpg', 'gfx.png') or re.fullmatch(r'g-[0-9a-f]{32}\.png', parts[2])):
+                    parts[2] in ('preview.png', 'live.jpg') or (LOGO_GFX and (parts[2] == 'gfx.png' or re.fullmatch(r'g-[0-9a-f]{32}\.png', parts[2])))):
                 try:
                     # gfx.png: the stage's drawn picture, what the encoder lays over the stage's; g-<id>.png: one graphic, small
                     raw = (logo_live(parts[1]) if parts[2] == 'live.jpg' else gfx_paths(parts[1])[1].read_bytes() if parts[2] == 'gfx.png'

@@ -726,6 +726,17 @@ def main():
                 swept += 1
                 assert argv[argv.index('-i') + 1].startswith(FEED), argv
     assert swept >= 20, f'the sweep saw only {swept} pushes'
+
+    # ---- the graphics over the picture (LOGO_GFX) are off unless the flag is set, and then this server is the one from before
+    # the feature: no gfx in the state, no graphic can be saved, and the reader of the stage's picture is not a decoder that
+    # cuts the encoder (test_gfx.py runs with the flag on). That a decoder line still stops the pushes at once - one encoder,
+    # no second try, which is what the flag-on code of run_logo/run_canvas changes - is the scene "a logo that passed every
+    # check" above: it runs with the flag off, so it is the proof that the retry did not leak into the flag-off path ----
+    assert app.LOGO_GFX is False
+    st = app.restream_state(['main', 'xstage'])
+    assert st['gfx'] is False and st['stages'] and not any('gfx' in v for v in st['stages'].values()), st['gfx']
+    assert 'LOGO_GFX' in refused(lambda: app.save_gfx('main', {'data': b64(png()), 'name': 'x'}), ClipError) and not app.GFX.exists()
+    assert not app.logo_dec_line('[in#1/image2 @ 0x1] Could not open file : x')
     print('test_logo: all checks passed')
 
 

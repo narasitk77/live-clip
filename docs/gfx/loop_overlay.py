@@ -23,10 +23,13 @@
 #   G3  cores at real time, 1080p30 ultrafast: no overlay 0.25 / corner logo 0.26 / full-frame looping at 1: 0.38, 2: 0.39,
 #       5: 0.46, 25: 0.89. So the full frame costs ~0.12 more than the corner, and each read per second ~0.02.
 #   G4  the file DELETED: "[in#1/image2 @ ..] Could not open file" + "Error during demuxing", and that input is dead for
-#       good - with shortest=1 the encoder ends 15 reads later, exit code 0; without it the old picture stays on air and
-#       a good file put back is never read. EMPTY (0 bytes): the same end, and not a word on stderr. CUT SHORT or
+#       good - with shortest=1 the VIDEO ends 15 reads later, and the process goes on to the stage's end with the sound
+#       (rc 0; checked again with the app's own command, 16 Dec: the playlist freezes, the encoder does not end). Without
+#       it the old picture stays on air and a good file put back is never read. EMPTY (0 bytes): the same, and not a
+#       word on stderr - the one failure nothing in the program can see, which is why the picture is only ever swapped
+#       in whole by one rename (what ends the encoder is the stderr rule, logo_dec_line, not shortest=1). CUT SHORT or
 #       GARBAGE: "[png @ ..] chunk too big" / "Invalid PNG signature" on every read, the last good picture stays, a good
-#       file put back is picked up, exit code 69 at the end. ANOTHER SIZE or NO ALPHA: drawn (scaled / opaque over
+#       file put back is NOT picked up (re-measured 16 Dec: still the old picture at the end, at -framerate 2 and 5), exit code 69. ANOTHER SIZE or NO ALPHA: drawn (scaled / opaque over
 #       everything), with 0.4 s of no overlay at each change and the output running on past the stage's end.
 #       So: the file is only ever replaced whole by one rename, always 1920x1080 RGBA, and either complaint cuts the encoder.
 #   G5  alpha survives format=rgb (empty 0,0,0,0; a 50 % band 127); drawn over a picture the composed PNG equals the
