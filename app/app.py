@@ -3546,6 +3546,7 @@ def show_view(x, dests, now):
     return {'id': x['id'], 'name': x.get('name'), 'dests': list(x.get('dests') or []), 'title': x.get('title') or '',
             'caption': x.get('caption') or '', 'start_at': x.get('start_at'), 'end_at': x.get('end_at'),
             'state': show_state(x, now), 'text': x.get('text'), 'at': x.get('at'), 'started_at': x.get('started_at'),
+            'live_at': min((x.get('went') or {}).values(), default=None),      # the first Go Live that took
             'missing': [i for i in x.get('dests') or [] if i not in by_id], 'golive': x.get('golive') or 'manual',
             'ahead': bool(x.get('ahead')), 'lead_min': SHOW_LEAD // 60, 'went': sorted((x.get('went') or {}).keys()),
             'rehearsed': sorted(x.get('rehearsed') or []), 'golive_unconf': sorted(x.get('golive_unconf') or []),
@@ -5022,6 +5023,11 @@ def yt_hold_watch(stage, sid, d, now):
         try:
             if cycle in ('created', 'ready'):
                 yt_hold_ahead(stage, d, bid, items[0].get('contentDetails') or {}, during=True)
+                # made PUBLIC, then turned Private in Studio (17 Dec 2026): Go Live does not turn it back, so nobody would see it
+                got, want = items[0]['status'].get('privacyStatus'), d.get('privacy') or 'private'
+                if got and got != want and want != 'private':
+                    now_said = (f'ไลฟ์บน YouTube {link} ถูกเปลี่ยนเป็น {got} (ช่องนี้ตั้งไว้ {want}) คนดูอาจไม่เห็น: '
+                                'แก้การเปิดเผยใน YouTube Studio ก่อน Go Live')
             elif cycle in ('liveStarting', 'live'):
                 # (no state in the text: liveStarting then live is one event, said once)
                 now_said = (f'{YT_SAID_STUDIO} (ต่อจากขั้นทดสอบ) ก่อน Go Live ที่นี่ {link} · '
@@ -5057,6 +5063,7 @@ def yt_hold_watch(stage, sid, d, now):
     elif said and not now_said:
         show_hold_clear(sid, [d['id']])          # held again: its alert is over
     return now_said
+
 
 def yt_ready(d):
     """Does YouTube see this destination's picture right now? -> (True/False, reason). Its stream's status:
@@ -6198,7 +6205,7 @@ def relay_next(src, now):
 def source_view(src, now=None):
     now = now or time.time()
     v = {k: src.get(k) for k in ('id', 'name', 'url', 'keywords', 'at', 'days', 'wait_minutes', 'max_hours',
-                                 'repeat', 'follow', 'out', 'last_fired', 'last')}
+                                 'repeat', 'follow', 'out', 'last_fired', 'last', 'pasted')}
     v.update(status='idle', text=None, since=None, video=None, kbps=None, held=None, out_text=None,
              deadline=None, by=None, run_out=None, fired_at=None, note=None, at=relay_times(src), next=relay_next(src, now))
     run = RELAY_RUN.get(src['id'])
@@ -6376,7 +6383,8 @@ def relay_status(run, status, text=None):
     run.update(status=status, text=text)
 
 
-def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, resume=None, day=None, follow=None, keep_out=None):
+def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, resume=None, day=None, follow=None, keep_out=None,
+                found=None):
     """Admit one run. One relay stage, so one relay at a time. What the run is, is written to the
     source BEFORE its thread starts: a round that could not be saved does not run."""
     off = relay_off()
@@ -6409,7 +6417,8 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
             'fired_at': state['fired_at'], 'chain': state['chain'], 'picture_at': state.get('picture_at'),
             'deadline': state.get('deadline'), 'resumed': bool(resume and resume.get('picture_at')),
             'next_info': None, 'refreshing': False, 'noise': 0, 'done': False, 'door': 0, 'note': None, 'drop_at': None,
-            'follow': state.get('follow'), 'carried': list(keep_out or state.get('carried') or []), 'proven': False}
+            'follow': state.get('follow'), 'carried': list(keep_out or state.get('carried') or []), 'proven': False,
+            'found': found}
         relay_unwarn(sid)
         if run['resumed'] and run['out'] and not src.get('out_started'):
             # the restart fell between the first picture and the outputs (or the run was held): said, not skipped
@@ -6425,6 +6434,57 @@ def start_relay(sid, by='user', auto=True, chain=None, out=None, origin=None, re
             set_source(sid, running=None, last={'status': 'failed', 'text': 'เริ่มตัวดึงไม่ได้ ดู log ของ web', 'at': now})
             raise
         return source_view(src, now)
+
+
+RELAY_LINKING = threading.Lock()   # one pasted link at a time
+RELAY_LET_GO = 20                  # s for the old pull's thread to end (it may sit in a question to YouTube)
+
+
+def relay_link(body):
+    """The /live page's one box: pull THIS link now, whatever is being pulled. The link is looked up first, so a dead
+    one never costs the picture that is on. Outputs stay as they are: they wait for the stage and go on with the new
+    picture, the viewers keep their link."""
+    url = str(body.get('url') or '')
+    relay_url(url)                                  # an odd link is refused before anything is asked
+    off = relay_off()
+    if off:
+        raise ClipError('ดึงไลฟ์ไม่ได้ตอนนี้: ' + off)
+    if not RELAY_LINKING.acquire(blocking=False):
+        raise ClipError('กำลังเปลี่ยนลิงก์อยู่ รอสักครู่')
+    try:
+        kind, data = relay_locate({'url': url, 'keywords': []})
+        if kind == 'unknown':
+            raise ClipError(f'ถาม YouTube ไม่ได้ ลองใหม่อีกครั้ง ({data})')
+        if kind == 'none':
+            raise ClipError(data.get('why') or 'ช่องนี้ไม่มีไลฟ์อยู่ตอนนี้')
+        video, _, n = data
+        if n > 1:
+            raise ClipError(f'ช่องนี้ไลฟ์อยู่ {n} รายการพร้อมกัน เปิดไลฟ์ที่ต้องการแล้ววางลิงก์ของไลฟ์นั้นแทน')
+        keep = []
+        with RESTREAM_LOCK:
+            items, run = load_sources(), next(iter(RELAY_RUN.values()), None)
+            mine = next((s for s in items if s.get('pasted')), None)
+            if not mine and len(items) >= RELAY_MAX_SOURCES:    # said while the old picture is still on
+                raise ClipError(f'รายการดึงเต็มแล้ว ({RELAY_MAX_SOURCES} รายการ) ลบอันที่ไม่ใช้ในหน้าตั้งค่าละเอียดก่อน')
+            if run and (run.get('video') or {}).get('id') == video['id'] and not run['stop'].is_set():
+                return {'ok': True, 'title': video['title'], 'same': True}
+            if run:
+                old = get_source(run['id']) or {}
+                keep = [i for i in old.get('out_started') or [] if (RELAY_STAGE, i) in RESTREAM_RUN]
+                set_source(run['id'], out_started=[])           # handed to the new pull: this stop leaves them on
+                stop_relay(run['id'], 'เปลี่ยนไปดึงลิงก์ใหม่')
+        until = time.time() + RELAY_LET_GO
+        while run and RELAY_RUN.get(run['id']) is run:
+            if time.time() > until:
+                raise ClipError('หยุดตัวดึงเดิมแล้วแต่ยังไม่จบ ภาพใหม่ยังไม่เข้า กดดึงภาพอีกครั้ง')
+            time.sleep(0.1)
+        src = save_relay_source({'id': (mine or {}).get('id'), 'name': 'ลิงก์ที่วาง', 'max_hours': 12,
+                                 'url': f'https://www.youtube.com/watch?v={video["id"]}'})
+        set_source(src['id'], pasted=True)
+        start_relay(src['id'], auto=False, keep_out=keep, found=data)
+        return {'ok': True, 'title': video['title'], 'same': False}
+    finally:
+        RELAY_LINKING.release()
 
 
 # YouTube lists only the newest segments of a live (the parliament channel: three of 1 s). A reader that
@@ -6561,7 +6621,8 @@ def run_relay(sid):
                 return
             if run['status'] != 'searching':
                 relay_status(run, 'searching', run['text'])
-            kind, data = relay_locate(src, run)
+            # (a pasted link was looked up a second ago, before the old pull was let go: not asked twice)
+            kind, data = ('ok', run.pop('found')) if run.get('found') else relay_locate(src, run)
             if run['stop'].is_set():
                 continue                # a question cut short by Stop is not an answer
             if kind == 'ok':
@@ -6732,10 +6793,12 @@ def run_relay(sid):
                 elif cut_here:
                     # our end of the pipe, not YouTube's: the reason is in MediaMTX's log, not in ffmpeg's
                     err = f'MediaMTX ตัดการรับสัญญาณที่เวที {RELAY_STAGE} กลางคัน ดูเหตุผลใน log ของ mediamtx ({err})'
-                elif (gone or killed in ('reload', 'segments') or sent < REPLAY_STEADY
+                elif (gone or killed in ('reload', 'segments') or sent < REPLAY_STEADY or (rc == 0 and not killed)
                       or (info.get('expire') and time.time() > info['expire'] - 60)):
                     # these URLs are finished, or did not hold: ask again, which is also how "the live is
-                    # over" is learnt. A pull that had held is first tried again on the same URLs.
+                    # over" is learnt. A pull that had held is first tried again on the same URLs - but not one
+                    # ffmpeg finished by itself (0): the playlist said END. Its URLs replay the last seconds for ever
+                    # (17 Dec 2026: 76 minutes of a live's last 16 s, over and over, in backstage).
                     info = None
             now = time.time()
             fails += 1
@@ -7355,6 +7418,8 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/', '/index.html'):
                 return self.send(200, (HERE / 'index.html').read_bytes(), 'text/html; charset=utf-8',
                                  {'Cache-Control': 'no-store'})
+            if path == '/live':                 # paste a link, pick channels, Go Live: for people who run a live, not the server
+                return self.send(200, (HERE / 'live.html').read_bytes(), 'text/html; charset=utf-8', {'Cache-Control': 'no-store'})
             if path == '/api/state':
                 return self.json(build_state())
             if path == '/api/clips':
@@ -7536,6 +7601,8 @@ class Handler(BaseHTTPRequestHandler):
         check_pin(body)   # every relay action, like Restream: it can put a stage on the public channels
         if rest == ['pin']:
             return {'ok': True}
+        if rest == ['link']:
+            return relay_link(body)
         if rest == ['source']:
             if body.get('id') is not None and not (isinstance(body['id'], str) and CLIP_ID_RE.match(body['id'])):
                 raise BadRequest('รหัสรายการไม่ถูกต้อง')

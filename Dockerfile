@@ -17,7 +17,7 @@ RUN apk add --no-cache "ffmpeg~9.1" deno && pip install --no-cache-dir "boto3>=1
  && ffmpeg -hide_banner -h bsf=noise | grep -qw drop \
  && ffmpeg -hide_banner -encoders | grep -qw libx264
 WORKDIR /app
-COPY app/app.py app/index.html app/logo-thestandard.png app/slate.png ./
+COPY app/app.py app/index.html app/live.html app/logo-thestandard.png app/slate.png ./
 ENV DATA_DIR=/data PORT=8080 PYTHONUNBUFFERED=1
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
