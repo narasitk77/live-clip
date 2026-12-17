@@ -600,6 +600,15 @@ def main():
     app.SHOW_READY.pop(sx, None)
     app.show_tick_backstage(raw(), time.time())
     assert asked() == n_asked, 'asked every SHOW_HOLD_EVERY, not at every readiness turn (quota)'
+    # ... turned Private in Studio while the destination says unlisted/public: said before Go Live (which would not change it)
+    was, kind = BROADCASTS[bh]['privacy'], rec(did)['privacy']
+    for dest_is, yt_is, told in (('unlisted', 'private', True), ('unlisted', 'unlisted', False), ('private', 'unlisted', False)):
+        app.set_dest(STAGE, did, privacy=dest_is); BROADCASTS[bh]['privacy'] = yt_is
+        app.YT_HOLD_SEEN[bh] = (0, (app.YT_HOLD_SEEN.get(bh) or (0, None))[1]); app.SHOW_READY.pop(sx, None)
+        app.show_tick_backstage(raw(), time.time())
+        assert ('ถูกเปลี่ยนเป็น private' in (app.WARNINGS.get(f'show:{sx}:{did}') or '')) is told, (dest_is, yt_is, app.WARNINGS.get(f'show:{sx}:{did}'))
+    app.set_dest(STAGE, did, privacy=kind); BROADCASTS[bh]['privacy'] = was
+    n_asked = asked()
     # ... an update YouTube does not answer is tried again at the next check, not at every readiness turn (50 units each)
     BROADCASTS[bh]['auto'] = {**BROADCASTS[bh]['auto'], 'enableAutoStart': True}
     G['fail_cd_put'] = True

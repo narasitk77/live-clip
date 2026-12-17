@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ไลฟ์จากลิงก์ YouTube</title>
+<!-- the version in the URL and the integrity hash change together -->
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js"
+        integrity="sha384-cciJ0zi8d1uMKC2zJd7jvPY4HQt7W4ByUI/FlMkltvBi31aW61rcpVBhpmW8/NwX" crossorigin="anonymous"></script>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --line:#323b47; --text:#eef1f5; --dim:#a3adba; --accent:#2f7fe6; --live:#e5383b; --ok:#3ecf8e; --warn:#ffc861 }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, "Sukhumvit Set", "Noto Sans Thai", sans-serif }
+  header { display:flex; gap:6px 18px; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap }
+  header b { font-size:18px } header a { color:var(--dim); margin-left:auto; font-size:14px }
+  #top { padding:14px 20px; font-size:20px; font-weight:700; background:var(--panel); border-bottom:1px solid var(--line) }
+  #top small { display:block; font-size:14px; font-weight:400; color:var(--dim) }
+  #top.ready { background:#15402e } #top.air { background:var(--live) } #top.bad { background:#5a2b12 } #top.air small, #top.bad small, #top.ready small { color:#fff }
+  main { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr); gap:18px; padding:18px 20px; max-width:1400px; margin:auto; align-items:start }
+  @media (max-width:900px) { main { grid-template-columns:minmax(0,1fr); padding:12px } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px }
+  section.off { opacity:.5 }
+  h2 { font-size:17px; margin:0 0 10px; display:flex; gap:10px; align-items:center }
+  h2 i { font-style:normal; width:28px; height:28px; border-radius:50%; background:var(--line); display:grid; place-items:center; font-size:15px; flex:none }
+  h2 i.ok { background:var(--ok); color:#06231a }
+  label.f { display:block; margin:12px 0 4px; font-size:14px; color:var(--dim) }
+  input[type=text], input[type=url], input[type=password], textarea { width:100%; font:inherit; color:var(--text); background:#0d1014; border:1px solid var(--line); border-radius:8px; padding:11px 12px }
+  button { font:inherit; font-weight:600; color:var(--text); background:#28303a; border:1px solid var(--line); border-radius:8px; padding:10px 16px; cursor:pointer }
+  button:disabled { opacity:.4; cursor:default } button.go { background:var(--accent); border-color:var(--accent); color:#fff }
+  button.big { width:100%; padding:16px; font-size:19px } button.live { background:var(--live); border-color:var(--live); color:#fff }
+  :focus-visible { outline:3px solid #8fc0ff; outline-offset:2px }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px } [hidden] { display:none !important }
+  .dim { color:var(--dim); font-size:14px } .err { color:#ffb0a8; white-space:pre-wrap; margin-top:8px } .err:empty { display:none }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; display:block }
+  .dest { display:flex; gap:12px; align-items:center; padding:11px 12px; border:1px solid var(--line); border-radius:8px; margin-top:8px; cursor:pointer }
+  .dest input { width:20px; height:20px; flex:none } .dest span { min-width:0; overflow-wrap:anywhere } .dest em { font-style:normal; font-size:13px; color:var(--dim); display:block }
+  .dest em.pub { color:var(--warn) } .dest em.good { color:var(--ok) } .dest em.bad { color:#ffb0a8 } .dest a { color:#8fc0ff; margin-left:auto; font-size:14px; white-space:nowrap }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:20px; max-width:480px; width:calc(100% - 32px) }
+  dialog::backdrop { background:rgba(0,0,0,.65) } dialog h3 { margin:0 0 8px } dialog p { white-space:pre-line; margin:0 0 14px; overflow-wrap:anywhere }
+</style>
+</head>
+<body>
+<header><b>ไลฟ์จากลิงก์ YouTube</b><span class="dim" id="who"></span><a href="./">รับสัญญาณ SRT/RTMP · ตัดคลิป · ตั้งค่าละเอียด →</a></header>
+<div id="top" role="status">กำลังโหลด…</div>
+<main>
+  <div>
+    <section>
+      <h2><i id="n1">1</i> วางลิงก์ที่จะดึงภาพ</h2>
+      <form id="linkForm">
+        <input type="url" id="url" aria-label="ลิงก์ YouTube" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" required>
+        <div class="row"><button class="go" id="pull">ดึงภาพ</button><button type="button" id="unpull" hidden>หยุดดึง</button></div>
+      </form>
+      <div class="err" id="linkMsg"></div>
+      <div class="dim" id="pullText" style="margin-top:10px"></div>
+    </section>
+    <section>
+      <video id="v" muted playsinline autoplay></video>
+      <div class="row"><button id="mute">เปิดเสียง</button><span class="dim" id="vText">ยังไม่มีภาพ</span></div>
+    </section>
+  </div>
+  <div>
+    <section id="s2">
+      <h2><i id="n2">2</i> ชื่อไลฟ์และช่องที่จะออก</h2>
+      <label class="f" for="title">ชื่อไลฟ์</label><input type="text" id="title" maxlength="100" placeholder="ชื่อที่คนดูเห็น">
+      <label class="f" for="caption">แคปชั่น (ไม่ใส่ก็ได้)</label><textarea id="caption" rows="3"></textarea>
+      <label class="f">ออกช่องไหนบ้าง</label><div id="dests"></div>
+    </section>
+    <section id="s3">
+      <h2><i id="n3">3</i> ขึ้นไลฟ์</h2>
+      <div class="dim" id="goText"></div>
+      <div class="row"><button class="big go" id="prep">เตรียมไลฟ์ (ยังไม่ออกอากาศ)</button>
+        <button class="big live" id="golive" hidden>GO LIVE</button>
+        <button id="end" hidden></button></div>
+      <div class="err" id="goMsg"></div>
+    </section>
+    <section id="sched" hidden><h2>ไลฟ์ที่ตั้งเวลาไว้</h2><div id="schedList"></div>
+      <div class="dim" style="margin-top:8px">ถึงเวลาแล้วระบบเตรียมให้เอง และรอคนกด GO LIVE ที่หน้านี้ · แก้เวลาได้ที่หน้าตั้งค่าละเอียด</div></section>
+  </div>
+</main>
+<dialog id="ask"><form method="dialog"><h3 id="askH"></h3><p id="askP"></p>
+  <input type="password" id="askPin" aria-label="PIN" placeholder="PIN" autocomplete="off" data-1p-ignore data-lpignore="true" hidden>
+  <div class="row"><button type="button" id="askNo">ยังก่อน</button><button class="go" id="askYes" value="yes"></button></div></form></dialog>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id), SET = 'ไลฟ์จากหน้าใช้ง่าย', ORIGIN = location.origin;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clock = (t) => new Intl.DateTimeFormat('th-TH-u-ca-gregory', { timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).format(t * 1000);
+const long = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+const API = ['ytapi', 'fbapi'];   // destinations this server makes the live for; the others push as soon as backstage opens
+const HIDDEN = /ถูกเปลี่ยนเป็น/;   // yt_hold_watch: someone made the live less public in YouTube Studio
+let st = null, stale = false, pin = null, busy = '', picked = null, drawn = '';
+
+async function api(path, body) {
+  const ctl = body === undefined ? new AbortController() : null, timer = ctl && setTimeout(() => ctl.abort(), 10000);
+  let r;
+  try { r = await fetch(ORIGIN + path, body === undefined ? { signal: ctl.signal } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+  catch (e) { throw new Error('ติดต่อเซิร์ฟเวอร์ไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองใหม่'); }
+  finally { clearTimeout(timer); }
+  const data = await r.json().catch(() => { throw new Error(`เซิร์ฟเวอร์ตอบผิดปกติ (HTTP ${r.status})`); });
+  if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { pin: !!data.pin });
+  return data;
+}
+function ask(head, text, yes, opt = {}) {
+  $('askH').textContent = head; $('askP').textContent = text; $('askYes').textContent = yes;
+  $('askYes').className = opt.red ? 'live' : 'go'; $('askPin').hidden = !opt.pin; $('askPin').value = '';
+  const d = $('ask'); d.returnValue = ''; d.showModal(); (opt.pin ? $('askPin') : $('askNo')).focus();
+  return new Promise((ok) => d.addEventListener('close', () => ok(d.returnValue === 'yes' ? (opt.pin ? $('askPin').value : true) : null), { once: true }));
+}
+$('askNo').onclick = () => $('ask').close('');
+// The PIN stays in this page's memory only (a shared machine's restored tab asks again), and only once the server took it.
+async function post(path, body) {
+  if (!pin) {
+    const p = await ask('ใส่ PIN', 'ใส่ครั้งเดียวต่อการเปิดหน้านี้ ขอ PIN ได้จากผู้ดูแลระบบ', 'ตกลง', { pin: true });
+    if (!p) throw new Error('ยังไม่ได้ใส่ PIN จึงยังไม่ได้ทำอะไร');
+    await api('/api/relay/pin', { pin: p }); pin = p;
+  }
+  try { return await api(path, { ...body, pin }); } catch (e) { if (e.pin) pin = null; throw e; }
+}
+async function act(name, msg, fn) {      // one thing at a time; what went wrong stays on screen until the next press
+  if (busy) return;
+  busy = name; $(msg).textContent = ''; draw();
+  try { await fn(); } catch (e) { $(msg).textContent = e.message; }
+  busy = ''; await load();
+}
+
+// ---- what is going on, from /api/state ----
+const stage = () => (st && st.restream.stages[st.relay.stage]) || { dests: [], shows: [] };
+const run = () => st && st.relay.sources.find((s) => !['idle', 'failed'].includes(s.status));
+const pic = () => !!(st && (st.streams.find((s) => s.name === st.relay.stage) || {}).receiving);
+const now = () => stage().shows.find((x) => x.state === 'live' || x.state === 'backstage');
+const dest = (id) => stage().dests.find((d) => d.id === id);
+const loose = () => { const x = now(); return stage().dests.filter((d) => ['connecting', 'streaming', 'stalled', 'retrying', 'waiting'].includes(d.status) && !(x && x.dests.includes(d.id))); };
+function sees(d) {
+  if (!API.includes(d.kind)) return ['pub', 'ช่องแบบใส่ key: สัญญาณออกไปทันทีที่กดเตรียมไลฟ์'];
+  return { public: ['pub', 'สาธารณะ ทุกคนเห็น'], unlisted: ['', 'เฉพาะคนที่มีลิงก์'] }[d.privacy] || ['', 'ส่วนตัว คนดูทั่วไปไม่เห็น (ใช้ซ้อม)'];
+}
+
+function draw() {
+  if (!st) return;
+  const r = run(), x = now(), air = x && x.state === 'live', back = x && x.state === 'backstage', has = pic(), S = stage();
+  const members = x ? x.dests.map(dest).filter(Boolean) : [], left = x ? x.dests.filter((i) => !x.went.includes(i)) : [];
+  const ready = x && left.length > 0 && left.every((i) => (x.ready[i] || {}).ok);
+  const off = !st.relay.enabled ? `ดึงไลฟ์ไม่ได้: ${st.relay.why_off}` : st.restream.show_error || S.error || st.relay.error || '';
+  const holding = r && r.status === 'pulling' && has;
+
+  // the one line everybody reads
+  const loss = !has ? ' · ไม่มีภาพเข้า! วางลิงก์ใหม่ตอนนี้เลย YouTube จบไลฟ์เองถ้าภาพหายราว 2 นาที' : '';
+  const out = x ? x.dests.filter((i) => x.went.includes(i) && !x.rehearsed.includes(i)) : [];
+  const T = stale ? ['bad', 'ติดต่อเซิร์ฟเวอร์ไม่ได้', 'สิ่งที่เห็นบนหน้านี้อาจเก่าแล้ว กำลังลองใหม่']
+    : off ? ['bad', 'ระบบมีปัญหา แจ้งผู้ดูแล', off]
+    : air ? ['air', out.length ? `● ออกอากาศอยู่ ${long(st.now - (x.live_at || x.started_at))}` : '● กำลังซ้อม (ไม่เผยแพร่)', `${x.title || x.name}${loss}`]
+    : back ? (ready && has ? ['ready', 'พร้อมแล้ว กด GO LIVE ได้', `${x.title || x.name} · ภาพยังไม่ออก`]
+                          : ['', has ? 'กำลังเตรียม รอทุกช่องรับภาพ' : 'เตรียมไว้แล้ว แต่ยังไม่มีภาพเข้า', `${x.title || x.name} · ยังไม่ออกอากาศ`])
+    : holding ? ['', 'ภาพเข้าแล้ว ยังไม่ออกอากาศ', 'ใส่ชื่อ เลือกช่อง แล้วกดเตรียมไลฟ์'] : r ? ['', 'กำลังดึงภาพ…', r.text || ''] : ['', 'ยังไม่ออกอากาศ', 'เริ่มจากวางลิงก์ในข้อ 1'];
+  $('top').className = T[0];
+  if ($('top').dataset.t !== T.join('|')) { $('top').dataset.t = T.join('|'); $('top').innerHTML = `${esc(T[1])}<small>${esc(T[2])}</small>`; }
+
+  // 1 the link
+  $('n1').className = holding ? 'ok' : '';
+  $('pull').textContent = busy === 'pull' ? 'กำลังตรวจลิงก์…' : r ? 'เปลี่ยนเป็นลิงก์นี้' : 'ดึงภาพ';
+  $('pull').disabled = !!busy || stale || !!off; $('unpull').hidden = !r; $('unpull').disabled = !!busy || stale;
+  const last = !r && st.relay.sources.filter((s) => s.last).sort((a, b) => b.last.at - a.last.at)[0];
+  $('pullText').textContent = r ? `${{ pulling: 'กำลังดึง', searching: 'กำลังหา', stopping: 'กำลังหยุด', reconnecting: 'หลุด กำลังต่อใหม่', stalled: 'ภาพหยุดนิ่ง' }[r.status] || 'กำลังต่อ'}: ${(r.video || {}).title || r.name}`
+      + (r.status !== 'pulling' && r.text ? `\n${r.text}` : '') + (r.deadline ? ` · ดึงได้ถึง ${clock(r.deadline)}` : '')
+    : last && st.now - last.last.at < 6 * 3600 ? `รอบล่าสุด: ${last.last.text} (${clock(last.last.at)})` : '';
+
+  // 2 title and channels: the running set's own while one is up, what was typed otherwise
+  $('n2').className = x ? 'ok' : '';
+  for (const [k, val] of [['title', x && x.title], ['caption', x && x.caption]]) {
+    if (x && !$(k).disabled) $(k).dataset.mine = $(k).value;
+    if (!x && $(k).disabled) $(k).value = $(k).dataset.mine || '';
+    if (x) $(k).value = val || '';
+    $(k).disabled = !!x;
+  }
+  if (!picked) { const p = S.shows.find((y) => y.name === SET); picked = new Set(p ? p.dests : []); if (p && !x && !$('title').value) { $('title').value = p.title; $('caption').value = p.caption; } }
+  const rows = (x ? members : S.dests).map((d) => {
+    const went = x && x.went.includes(d.id), rd = x && x.ready[d.id], [c, w] = sees(d);
+    const line = !x ? [c, w] : went ? (x.rehearsed.includes(d.id) ? ['', 'ซ้อม ไม่เผยแพร่'] : d.status === 'streaming' ? ['good', x.golive_unconf.includes(d.id) ? 'สั่งแล้ว รอ YouTube ยืนยัน' : 'ออกอากาศแล้ว'] : ['bad', `ส่งไม่ต่อเนื่อง: ${d.text || d.status}`])
+      : rd ? [rd.ok && !HIDDEN.test(rd.why) ? 'good' : 'bad', rd.ok && !HIDDEN.test(rd.why) ? `พร้อม · ${rd.why}` : rd.why] : ['', 'กำลังต่อ'];
+    const link = x && /^https:\/\//.test(d.link || '') ? `<a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer">เปิดดู ↗</a>` : '';
+    return `<label class="dest">${x ? '' : `<input type="checkbox" data-d="${esc(d.id)}" ${picked.has(d.id) ? 'checked' : ''}>`}<span>${esc(d.name)}<em class="${line[0]}">${esc(line[1])}</em></span>${link}</label>`;
+  }).join('') || '<div class="dim">ยังไม่มีช่องให้เลือก ให้ผู้ดูแลเพิ่มที่หน้าตั้งค่าละเอียด</div>';
+  if (rows !== drawn) {      // (not redrawn under a finger that is about to tick)
+    drawn = rows; $('dests').innerHTML = rows;
+    $('dests').querySelectorAll('[data-d]').forEach((b) => b.onchange = () => { b.checked ? picked.add(b.dataset.d) : picked.delete(b.dataset.d); draw(); });
+  }
+
+  // 3 go
+  const others = loose(), chosen = S.dests.filter((d) => picked.has(d.id));
+  const why = stale || off ? '' : !has ? 'รอภาพจากข้อ 1 ก่อน' : !$('title').value.trim() ? 'ใส่ชื่อไลฟ์ก่อน' : !chosen.length ? 'เลือกช่องอย่างน้อยหนึ่งช่อง'
+    : others.length ? `มีช่องส่งอยู่จากหน้าตั้งค่าละเอียด (${others.map((d) => d.name).join(', ')}) หยุดที่หน้านั้นก่อน` : '';
+  $('n3').className = air ? 'ok' : '';
+  $('prep').hidden = !!x; $('prep').disabled = !!busy || stale || !!off || !!why;
+  $('prep').textContent = busy === 'prep' ? 'กำลังเตรียม…' : 'เตรียมไลฟ์ (ยังไม่ออกอากาศ)';
+  $('golive').hidden = !(back || (air && left.length)); $('golive').disabled = !!busy || stale || !ready || !has;
+  $('golive').textContent = busy === 'golive' ? 'กำลังขึ้นไลฟ์…' : air ? 'GO LIVE ช่องที่เหลือ' : 'GO LIVE';
+  $('end').hidden = !x; $('end').disabled = !!busy || stale; $('end').textContent = air ? 'จบไลฟ์' : 'ยกเลิก ไม่ขึ้นไลฟ์แล้ว';
+  $('goText').textContent = x ? (back ? 'ดูภาพทางซ้ายให้เรียบร้อย ปุ่มแดงกดได้เมื่อทุกช่องขึ้นว่าพร้อม' : 'เปลี่ยนลิงก์ในข้อ 1 ได้ตลอดโดยไม่ต้องจบไลฟ์ คนดูใช้ลิงก์เดิม')
+    : why || ['กดแล้วได้ดูก่อน ภาพยังไม่ออก', chosen.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? 'YouTube จะขึ้นชื่อไลฟ์ไว้ว่า "กำลังจะมาถึง"' : '',
+      chosen.some((d) => d.logo) ? `ติดโลโก้: ${chosen.filter((d) => d.logo).map((d) => d.name).join(', ')}` : ''].filter(Boolean).join(' · ');
+
+  const up = S.shows.filter((y) => y.start_at && !['live', 'backstage', 'idle'].includes(y.state));
+  $('sched').hidden = !up.length;
+  $('schedList').innerHTML = up.map((y) => `<div class="dest" style="cursor:default"><span>${esc(y.name)}<em>${esc(clock(y.start_at))}${y.golive === 'auto' ? ' · ขึ้นไลฟ์เอง ไม่รอคนกด' : ''} · ${esc(y.dests.map((i) => (dest(i) || {}).name || 'ช่องที่ถูกลบ').join(', '))}</em></span></div>`).join('');
+  player();
+}
+
+// ---- the stage's picture ----
+let hls = null, playing = null;
+function player() {
+  const s = st.streams.find((q) => q.name === st.relay.stage), live = s && s.receiving && s.sessions.filter((q) => q.live).sort((a, b) => b.first - a.first)[0];
+  $('vText').textContent = live ? 'ภาพที่เข้าเซิร์ฟเวอร์ ช้ากว่าจริงไม่กี่วินาที' : pic() ? 'ภาพเข้าแล้ว กำลังเปิดจอ…' : 'ยังไม่มีภาพ';
+  const id = live ? live.id : null;
+  if (id === playing) return;
+  if (hls) { hls.destroy(); hls = null; }
+  playing = id;
+  if (!id) { $('v').removeAttribute('src'); $('v').load(); return; }
+  const src = `${ORIGIN}/hls/${st.relay.stage}/${id}/index.m3u8`;
+  if (window.Hls && Hls.isSupported()) {
+    hls = new Hls({ liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 6 });
+    hls.on(Hls.Events.ERROR, (_, e) => { if (e.fatal) { hls.destroy(); hls = null; playing = null; } });   // the next poll opens it again
+    hls.loadSource(src); hls.attachMedia($('v'));
+  } else $('v').src = src;
+  $('v').play().catch(() => {});
+}
+$('mute').onclick = () => { $('v').muted = !$('v').muted; $('mute').textContent = $('v').muted ? 'เปิดเสียง' : 'ปิดเสียง'; $('v').play().catch(() => {}); };
+
+// ---- the buttons ----
+$('linkForm').onsubmit = (e) => { e.preventDefault(); act('pull', 'linkMsg', async () => {
+  const x = now();
+  if (x && x.state === 'live' && !await ask('เปลี่ยนลิงก์ระหว่างออกอากาศ?', 'ระบบตรวจลิงก์ใหม่ก่อน ถ้าใช้ไม่ได้ภาพเดิมอยู่ต่อ\nถ้าใช้ได้ คนดูเห็นภาพสะดุดสักครู่แล้วเป็นภาพใหม่ ลิงก์ไลฟ์ของเราไม่เปลี่ยน', 'เปลี่ยนเลย')) return;
+  const got = await post('/api/relay/link', { url: $('url').value.trim() });
+  $('url').value = '';
+  if (got.same) $('linkMsg').textContent = 'กำลังดึงลิงก์นี้อยู่แล้ว';
+}); };
+$('unpull').onclick = () => act('unpull', 'linkMsg', async () => {
+  const r = run(), x = now(); if (!r) return;
+  if (!await ask('หยุดดึงภาพ?', x ? `ชุดไลฟ์ยังเปิดอยู่ ภาพบนช่องจะหายทันที และไลฟ์จบเองถ้าภาพไม่กลับมาใน ${st.restream.window_min} นาที (YouTube อาจจบเร็วกว่านั้น)\nถ้าจะจบไลฟ์ ให้กด "จบไลฟ์" แทน` : 'ภาพจะหายจากหน้านี้ ยังไม่มีอะไรออกอากาศ', 'หยุดดึง', { red: !!x })) return;
+  const got = await post(`/api/relay/${r.id}/stop`, {});
+  if (got.note) $('linkMsg').textContent = got.note;
+});
+$('title').oninput = draw;
+$('prep').onclick = () => act('prep', 'goMsg', async () => {
+  const S = stage(), list = S.dests.filter((d) => picked.has(d.id)), mine = S.shows.find((y) => y.name === SET && !y.start_at), keyed = list.filter((d) => !API.includes(d.kind));
+  if (keyed.length && !await ask('ช่องนี้ส่งสัญญาณออกทันที', `${keyed.map((d) => d.name).join(', ')} เป็นช่องแบบใส่ key ไม่มีขั้นให้ดูก่อน แพลตฟอร์มอาจขึ้นไลฟ์เองเมื่อได้รับภาพ`, 'เข้าใจแล้ว เตรียมเลย', { red: true })) return;
+  const set = await post(`/api/restream/${st.relay.stage}/show`, { id: mine ? mine.id : undefined, name: SET, title: $('title').value.trim(), caption: $('caption').value, dests: list.map((d) => d.id), golive: 'manual' });
+  const got = await post(`/api/restream/${st.relay.stage}/show/${set.id}/start`, { kinds: API });
+  if (!got.ok) throw new Error(got.text);
+});
+$('golive').onclick = () => act('golive', 'goMsg', async () => {
+  const x = now(); if (!x) return;
+  const todo = x.dests.filter((i) => !x.went.includes(i)), says = (i) => { const w = (x.ready[i] || {}).why || ''; return HIDDEN.test(w) ? `ระวัง! ${w}` : sees(dest(i) || {})[1]; };
+  if (!await ask('ขึ้นไลฟ์ตอนนี้?', [x.title || x.name, '', ...todo.map((i) => `• ${(dest(i) || {}).name}: ${says(i)}`)].join('\n'), 'GO LIVE', { red: true })) return;
+  const got = await post(`/api/restream/${st.relay.stage}/show/${x.id}/golive`, {});
+  if (!got.ok || (got.results || []).some((y) => y.unconfirmed)) throw new Error(got.text);
+});
+$('end').onclick = () => act('end', 'goMsg', async () => {
+  const x = now(); if (!x) return;
+  const air = x.state === 'live';
+  if (!await ask(air ? 'จบไลฟ์ทุกช่อง?' : 'ยกเลิกการเตรียม?', air ? 'ไลฟ์บน YouTube และ Facebook จบจริง เปิดต่อที่ลิงก์เดิมไม่ได้\nภาพที่ดึงเข้ามายังอยู่' : 'ยังไม่มีคนเห็นอะไร ภาพที่ดึงเข้ามายังอยู่', air ? 'จบไลฟ์' : 'ยกเลิกการเตรียม', { red: air })) return;
+  await post(`/api/restream/${st.relay.stage}/show/${x.id}/stop`, {});
+});
+
+async function load() {
+  try { st = await api('/api/state'); stale = false; } catch (e) { stale = true; if (!st) { $('top').className = 'bad'; $('top').textContent = `เปิดหน้านี้ไม่ได้: ${e.message}`; } }
+  draw();
+}
+(async function loop() { await load(); setTimeout(loop, document.hidden ? 8000 : 2000); })();
+</script>
+</body>
+</html>

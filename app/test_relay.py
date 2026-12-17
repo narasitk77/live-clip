@@ -580,7 +580,7 @@ def main():
          resolve=[resolved(), resolved(live=False), resolved(V2, title=FOLLOWED)], pull=['air1.5', 'air0.01', 'hang'])
     app.start_relay(sf, auto=True)
     until(lambda: view(sf)['by'] == 'follow' and 'ไม่รู้ว่าอันไหน' in (view(sf)['text'] or ''), timeout=12, what='the "which one?"')
-    assert len(pulls()) == 2 and 'ไม่รู้ว่าอันไหน' in app.WARNINGS.get(f'relayout:{sf}', ''), 'no third pull, and the yellow bar says why'
+    assert len(pulls()) == 1 and 'ไม่รู้ว่าอันไหน' in app.WARNINGS.get(f'relayout:{sf}', ''), 'no second pull, and the yellow bar says why'
     assert (STAGE, da) in app.RESTREAM_RUN, 'the outputs wait for a person, untouched'
     end(sf)
     # a picture that never held (seconds, then drops) is not a live to follow: the run fails, no new round
@@ -596,6 +596,42 @@ def main():
     until(lambda: sf not in app.RELAY_RUN, timeout=12, what='the give-up')
     assert view(sf)['last']['status'] == 'failed' and sf not in app.RELAY_RUN
     app.delete_relay_source(sf)
+
+    # ffmpeg finished by itself after a picture that held: the playlist said END. Its URLs would play the last seconds
+    # again for ever (17 Dec 2026, 76 minutes of it): YouTube is asked, not the same URLs
+    plan(pull=['air0.6'], resolve=[resolved(), resolved(live=False)])
+    app.start_relay(s1, auto=False)
+    until(lambda: s1 not in app.RELAY_RUN, what='the end of a source whose playlist ended')
+    assert view(s1)['last']['status'] == 'ended' and len(pulls()) == 1, (view(s1)['last'], len(pulls()))
+
+    # ---- the pasted link (/live): looked up first, then swapped in under the outputs that are on air ----
+    W = 'https://www.youtube.com/watch?v='
+    sp = source(name='ตามตาราง', out=[da])
+    plan(resolve=[resolved(), resolved(live=False), resolved(V2, title='ไลฟ์ใหม่'), resolved(V2, title='ไลฟ์ใหม่')])
+    app.start_relay(sp, auto=True)
+    until(lambda: view(sp)['status'] == 'pulling' and dest(da)['status'] == 'streaming', what='a pull with its output')
+    assert 'ลิงก์' in refused(lambda: app.relay_link({'url': 'https://example.com/x'}), BadRequest)
+    assert 'จบแล้ว' in refused(lambda: app.relay_link({'url': W + V3}), ClipError)
+    assert view(sp)['status'] == 'pulling' and len(pulls()) == 1, 'a dead link costs nothing: the picture that is on stays'
+    got = app.relay_link({'url': W + V2})
+    assert got == {'ok': True, 'title': 'ไลฟ์ใหม่', 'same': False}, got
+    pasted = lambda: [x for x in app.relay_state(time.time())['sources'] if x['pasted']]     # noqa: E731
+    until(lambda: pasted()[0]['status'] == 'pulling', what='the pasted link')
+    assert sp not in app.RELAY_RUN and (STAGE, da) in app.RESTREAM_RUN, 'the output stayed on air across the change'
+    assert asked('resolve') == 3, 'one question a link: not asked again by the run'
+    assert app.get_source(pasted()[0]['id'])['out_started'] == [da], 'and is now the new pull\'s to stop'
+    assert app.relay_link({'url': W + V2})['same'] is True and len(pulls()) == 2, 'the link that is on: nothing is cut'
+    plan(resolve=[resolved(V1)])
+    app.relay_link({'url': W + V1})
+    until(lambda: pasted()[0]['status'] == 'pulling' and pasted()[0]['video']['id'] == V1, what='a second change')
+    assert len(pasted()) == 1 and (STAGE, da) in app.RESTREAM_RUN, 'one record for pasted links, used again'
+    end(pasted()[0]['id'])
+    assert dest(da)['status'] == 'stopped', dest(da)
+    # a channel with two lives on: asked which, nothing pulled
+    plan(find=[{'rc': 0, 'out': rows((V1, 'is_live', SITTING), (V2, 'is_live', 'อีกไลฟ์'))}])
+    assert '2 รายการ' in refused(lambda: app.relay_link({'url': TP}), ClipError) and not app.RELAY_RUN
+    app.delete_relay_source(sp)
+    app.delete_relay_source(pasted()[0]['id'])
 
     plan(pull=['air0.6', 'air0.01'], resolve=[resolved(), BOT], state=[BOT])
     app.start_relay(s1, auto=False)
@@ -1157,6 +1193,7 @@ def main():
     pin = {'pin': 'test-pin-abc123'}
     assert post('/api/relay/pin', {'pin': 'wrong'})[0] == 403 and post('/api/relay/pin', pin) == (200, {'ok': True})
     assert post(f'/api/relay/{s4}/start', {})[0] == 403 and s4 not in app.RELAY_RUN, 'no PIN, no relay'
+    assert post('/api/relay/link', {'url': TP})[0] == 403 and not app.RELAY_RUN, 'no PIN, no pasted link'
     plan()
     code, found = post(f'/api/relay/{s4}/find', pin)
     assert code == 200 and found['found'] and found['title'] == SITTING and found['height'] == 1080 and found['matches'] == 1, found
