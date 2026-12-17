@@ -482,7 +482,7 @@ function load(stream, session, live, keepMs) {
   // fails with "out of the buffer" even though the footage is still in the old round
   if ((inMs != null || outMs != null) && cur && (cur.stream !== stream || cur.session !== session)) {
     inMs = outMs = null; renderPoints();
-    $('clipMsg').textContent = `ล้างจุด In/Out แล้ว เพราะเปลี่ยนไปรอบ ${session} (คลิปจากรอบเดิม: กดรอบนั้นทางซ้ายแล้วตั้งจุดใหม่)`;
+    $('clipMsg').textContent = `ล้างจุด In/Out แล้ว เพราะเปลี่ยนไปรอบ ${session} (คลิปจากรอบเดิม: กดรอบนั้นในรายชื่อเวทีแล้วตั้งจุดใหม่)`;
   }
   const moved = !cur || cur.stream !== stream;   // the 4 s poll reloads the same stage: that must not move the card
   cur = { stream, session, live };
@@ -651,7 +651,7 @@ async function loadState() {
     if (!sess) {  // expired or removed by the disk guard: stop retrying a playlist that is gone
       if (hls) { hls.destroy(); hls = null; }
       cur = null;
-      $('playerMsg').textContent = 'รอบที่เปิดอยู่ถูกลบออกจากบัฟเฟอร์แล้ว เลือกรอบอื่นทางซ้าย';
+      $('playerMsg').textContent = 'รอบที่เปิดอยู่ถูกลบออกจากบัฟเฟอร์แล้ว เลือกรอบอื่นจากรายชื่อเวที';
     }
     // keep the editor's position; a monitor tab goes straight to the live edge instead
     else if (sess.live !== cur.live) load(cur.stream, cur.session, sess.live, sess.live && cur.stream === FOLLOW ? undefined : nowMs());
