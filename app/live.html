@@ -17,7 +17,7 @@
   #top small { display:block; font-size:14px; font-weight:400; color:var(--dim) }
   #top.ready { background:#15402e } #top.air { background:var(--live) } #top.bad { background:#5a2b12 } #top.air small, #top.bad small, #top.ready small { color:#fff }
   main { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr); gap:18px; padding:18px 20px; max-width:1400px; margin:auto; align-items:start }
-  @media (max-width:900px) { main { grid-template-columns:minmax(0,1fr); padding:12px } }
+  @media (max-width:900px) { main { grid-template-columns:minmax(0,1fr); padding:12px } header { padding:10px 12px } #top { position:sticky; top:0; z-index:5; padding:12px; max-height:40vh; overflow:auto } }   /* phone: the one line everybody reads stays in view while the page scrolls */
   section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px }
   section.off { opacity:.5 }
   h2 { font-size:17px; margin:0 0 10px; display:flex; gap:10px; align-items:center }
@@ -195,7 +195,7 @@ function draw() {
   $('golive').hidden = !(back || (air && left.length)); $('golive').disabled = !!busy || stale || !ready || !has;
   $('golive').textContent = busy === 'golive' ? 'กำลังขึ้นไลฟ์…' : air ? 'GO LIVE ช่องที่เหลือ' : 'GO LIVE';
   $('end').hidden = !x; $('end').disabled = !!busy || stale; $('end').textContent = air ? 'จบไลฟ์' : 'ยกเลิก ไม่ขึ้นไลฟ์แล้ว';
-  $('goText').textContent = x ? (back ? 'ดูภาพทางซ้ายให้เรียบร้อย ปุ่มแดงกดได้เมื่อทุกช่องขึ้นว่าพร้อม' : 'เปลี่ยนลิงก์ในข้อ 1 ได้ตลอดโดยไม่ต้องจบไลฟ์ คนดูใช้ลิงก์เดิม')
+  $('goText').textContent = x ? (back ? 'ดูภาพให้เรียบร้อย ปุ่มแดงกดได้เมื่อทุกช่องขึ้นว่าพร้อม' : 'เปลี่ยนลิงก์ในข้อ 1 ได้ตลอดโดยไม่ต้องจบไลฟ์ คนดูใช้ลิงก์เดิม')
     : why || ['กดแล้วได้ดูก่อน ภาพยังไม่ออก', chosen.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? 'YouTube จะขึ้นชื่อไลฟ์ไว้ว่า "กำลังจะมาถึง"' : '',
       chosen.some((d) => d.logo) ? `ติดโลโก้: ${chosen.filter((d) => d.logo).map((d) => d.name).join(', ')}` : ''].filter(Boolean).join(' · ');
 

@@ -57,6 +57,62 @@
   .ry { border-top:1px solid var(--line); padding:8px 0 } .ry .row { margin:4px 0 }
   .row[hidden], video[hidden] { display:none }   /* .row is display:flex and video display:block: both beat the hidden attribute */
   #rmStop { flex:1; background:var(--live); border-color:var(--live); color:#fff; font-weight:600 }
+  .delayg { display:contents }
+  /* a touch screen has no keys: the shortcut line and the key caps on the buttons are noise there */
+  @media (hover: none) { .kbhint, button kbd { display:none } }
+  /* Phone and small tablet, and a phone on its side (844-932px wide, so width alone would hand it the desktop's small buttons).
+     All of it is inside this query: on a desktop above 800px the page is exactly what it was. */
+  @media (max-width: 800px), (hover: none) and (max-height: 500px) {
+    header { padding:10px 12px }
+    header > a.chip { flex:1 1 100%; display:flex; justify-content:center; align-items:center; min-height:44px; font-size:14px }
+    #warnings div { padding:8px 12px }
+    /* the picture first: the stage list becomes one swipeable strip above it, buffer settings and sender help go below everything */
+    main { display:flex; flex-direction:column; min-height:0 }
+    aside { display:contents }
+    #streams { order:0; display:flex; gap:10px; overflow-x:auto; scroll-snap-type:x proximity; scroll-padding:0 12px; padding:10px 12px; border-bottom:1px solid var(--line) }
+    #streams > .stream { flex:0 0 82%; margin:0; scroll-snap-align:start; max-height:165px; overflow-y:auto } #streams > p { margin:0 }   /* a day of ended rounds scrolls in here, it does not push the picture off the screen */
+    section.main { order:1; padding:10px 12px }
+    aside > details.card { order:2; margin:10px 12px }
+    body { padding-bottom:env(safe-area-inset-bottom) }
+    /* fingers: 44px targets, and 16px type in fields (iOS zooms the whole page on focus below that) */
+    button, input, select, textarea { font-size:16px; min-height:44px; padding:8px 12px }
+    button { touch-action:manipulation }   /* tapping -1s twice is two steps, not iOS's double-tap zoom */
+    input[type=checkbox] { width:22px; height:22px; min-height:0; padding:0; flex:none }
+    input[type=number] { width:88px }
+    summary { padding:12px 0 }
+    input[type=file] { width:100%; max-width:100%; min-width:0 }   /* its own intrinsic width pushed the page 30px wider than the screen */
+    .row { gap:8px; margin:10px 0 }
+    label { display:inline-flex; align-items:center; gap:8px; min-height:44px; max-width:100% }
+    video { max-height:56vh }
+    /* the scrub bar: a thumb a finger can hit. Same 16px of thumb width as the native one, so the In/Out marks still line up. */
+    .bar { height:44px; margin:8px 0 }
+    .bar input[type=range] { top:0; height:44px; min-height:0; padding:0; border:0; -webkit-appearance:none; appearance:none; background:transparent }
+    .bar input[type=range]::-webkit-slider-runnable-track { height:6px; border-radius:3px; background:var(--line) }
+    .bar input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:32px; margin-top:-13px; border-radius:6px; background:var(--accent); border:2px solid #fff }
+    .bar input[type=range]::-moz-range-track { height:6px; border-radius:3px; background:var(--line) }
+    .bar input[type=range]::-moz-range-thumb { width:12px; height:28px; border-radius:6px; background:var(--accent); border:2px solid #fff }
+    .range { top:19px } .mark { height:44px }
+    /* transport: 5 skip buttons on one line, then live + sound, then the delay */
+    .transport { display:grid; grid-template-columns:repeat(5, 1fr) }
+    .transport button { min-width:0; padding:8px 0 }
+    .transport #toLive { order:1; grid-column:span 3 } .transport #mute { order:2; grid-column:span 2 }
+    .transport .delayg { order:3; grid-column:1 / -1; display:flex; gap:8px; align-items:center } .transport .delayg #applyDelay { flex:1 }
+    /* In / Out: label + time, the four nudges on one line, then "set from here" + "go see" */
+    .pt { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px }
+    .pt b { width:auto; font-size:16px } .pt .t { grid-column:span 3; min-width:0; font-size:18px }
+    .pt button { min-width:0; padding:8px 0 } .pt button[id^=set] { grid-column:span 3 }
+    .card .row > .name, .card .row > select { flex:1 1 100%; min-width:0 } #makeClip { flex:1 1 100%; min-height:50px }
+    #rsStartAll, #rsStopAll { flex:1 1 40% }
+    /* tables become cards: name on top, the details under it, the buttons across the bottom (JS markup unchanged) */
+    table.stack { min-width:0 !important } table.stack thead { display:none }
+    table.stack tr { display:grid; grid-template-columns:1fr 1fr; gap:3px 12px; padding:10px 0; border-bottom:1px solid var(--line) }
+    table.stack td { display:block; grid-column:1 / -1; padding:0; border:0; min-width:0; white-space:normal !important }
+    table.stack td:first-child { font-weight:600 }
+    #clips td:nth-child(2) { grid-column:1 } #clips td:nth-child(3) { grid-column:2 }
+    #rsRows td:nth-child(2) { font-size:12px; color:var(--dim) }
+    table.stack td:last-child { display:flex; flex-wrap:wrap; gap:8px; padding-top:6px }
+    table.stack td:last-child > button, table.stack td:last-child > a { flex:1 1 30% } table.stack td:last-child a button { width:100% }
+  }
   /* ?remote: the phone view. Only the remote bar, Relay and Restream; 16px inputs so iOS does not zoom on focus */
   body.remote main { display:block; min-height:0 } body.remote aside, body.remote header .chip:not(#rsChip) { display:none }
   body.remote section.main > :not(#rmBar):not(#ryCard):not(#rsCard) { display:none }
@@ -101,7 +157,7 @@
       <div class="row"><button id="rmStop">หยุดทั้งหมด</button></div>
       <div id="rmMsg" class="err"></div>
     </div>
-    <div class="row"><span id="nowPlaying" class="dim">เลือกสัญญาณทางซ้าย</span> <span id="playerMsg"></span></div>
+    <div class="row"><span id="nowPlaying" class="dim">เลือกสัญญาณจากรายชื่อเวที</span> <span id="playerMsg"></span></div>
     <video id="v" muted playsinline></video>
     <div class="bar" id="bar">
       <div class="range" id="selRange" hidden></div>
@@ -113,13 +169,13 @@
       <span class="dim" id="behind"></span>
       <span class="dim" id="window"></span>
     </div>
-    <div class="row">
+    <div class="row transport">
       <button data-skip="-10">−10s</button><button data-skip="-1">−1s</button>
       <button id="play">เล่น/หยุด</button>
       <button data-skip="1">+1s</button><button data-skip="10">+10s</button>
       <button id="toLive">ไปที่สด</button>
-      <span class="dim">ดูช้ากว่าสด</span><input type="number" id="delay" min="0" value="30"><span class="dim">วินาที</span>
-      <button id="applyDelay">ไป</button>
+      <span class="delayg"><span class="dim">ดูช้ากว่าสด</span><input type="number" id="delay" min="0" value="30"><span class="dim">วินาที</span>
+      <button id="applyDelay">ไป</button></span>
       <button id="mute">เสียง</button>
     </div>
     <div class="card">
@@ -141,7 +197,7 @@
         <button class="primary" id="makeClip">สร้างคลิป</button>
       </div>
       <div id="clipMsg" class="err"></div>
-      <p class="dim" style="margin:4px 0 0">ปุ่มลัด <kbd>Space</kbd> เล่น/หยุด · <kbd>←</kbd><kbd>→</kbd> ±1 วินาที · <kbd>I</kbd> <kbd>O</kbd> ตั้งจุด · <kbd>L</kbd> ไปที่สด</p>
+      <p class="dim kbhint" style="margin:4px 0 0">ปุ่มลัด <kbd>Space</kbd> เล่น/หยุด · <kbd>←</kbd><kbd>→</kbd> ±1 วินาที · <kbd>I</kbd> <kbd>O</kbd> ตั้งจุด · <kbd>L</kbd> ไปที่สด</p>
     </div>
     <details class="card" id="rpCard">
       <summary>Replay: ส่งรอบที่จบแล้วออกไลฟ์อีกครั้ง (YouTube / Facebook / RTMP)</summary>
@@ -268,7 +324,7 @@
             <div class="row"><button class="primary" id="shSave">บันทึกชุด</button> <button id="shCancel">ยกเลิก</button> <span id="shFormMsg" class="err"></span></div>
           </div>
         </div>
-        <div style="overflow-x:auto"><table style="min-width:620px">
+        <div style="overflow-x:auto"><table class="stack" style="min-width:620px">
           <thead><tr><th>ช่อง</th><th>ปลายทาง</th><th>สถานะ</th><th></th></tr></thead>
           <tbody id="rsRows"></tbody>
         </table></div>
@@ -313,7 +369,7 @@
       </div>
     </details>
     <h3>คลิป</h3>
-    <table><thead><tr><th>ชื่อ</th><th>ช่วงเวลา</th><th>ยาว</th><th>สถานะ</th><th></th></tr></thead><tbody id="clips"></tbody></table>
+    <table class="stack"><thead><tr><th>ชื่อ</th><th>ช่วงเวลา</th><th>ยาว</th><th>สถานะ</th><th></th></tr></thead><tbody id="clips"></tbody></table>
   </section>
 </main>
 <script>
@@ -660,7 +716,7 @@ function curSession() {
 }
 function renderReplayCard() {
   const sess = curSession();
-  const why = !cur ? 'เลือกรอบที่จบแล้วทางซ้ายก่อน'
+  const why = !cur ? 'เลือกรอบที่จบแล้วจากรายชื่อเวทีก่อน'
     : !sess ? 'รอบนี้ไม่มีในบัฟเฟอร์แล้ว'
     : sess.live ? `รอบนี้ยังไลฟ์อยู่ replay ได้เมื่อรอบนี้จบแล้ว`
     : !sess.first ? 'รอบนี้ไม่มีภาพ' : null;
