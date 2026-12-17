@@ -158,7 +158,11 @@
       <div id="rmMsg" class="err"></div>
     </div>
     <div class="row"><span id="nowPlaying" class="dim">เลือกสัญญาณจากรายชื่อเวที</span> <span id="playerMsg"></span></div>
-    <video id="v" muted playsinline></video>
+    <!-- the wrapper is only what the opt-in graphics overlay (vGfx, LOGO_GFX) is placed against: the video keeps its own size rules -->
+    <div style="position:relative">
+      <video id="v" muted playsinline></video>
+      <img id="vGfx" alt="" hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none">
+    </div>
     <div class="bar" id="bar">
       <div class="range" id="selRange" hidden></div>
       <div class="mark in" id="mkIn" hidden></div><div class="mark out" id="mkOut" hidden></div>
@@ -297,7 +301,30 @@
                 <button id="lgLive" hidden>ดูภาพที่ออกจริง</button> <span id="lgMsg" class="err"></span></div>
               <p class="dim" style="margin:4px 0 0">โลโก้เดียวต่อเวที (PNG พื้นโปร่งใส ไม่เกิน 1 MB) แล้วติ๊ก "ใส่โลโก้ของเวที" ในปลายทางที่ต้องการ ช่องที่ไม่ติ๊กส่งภาพเดิมตามปกติ ·
                 บัฟเฟอร์และคลิปที่ตัดไม่มีโลโก้ · ช่องที่ใส่โลโก้ถูกเข้ารหัสภาพใหม่ จึงช้ากว่าช่องปกติราว 7-8 วินาที ·
-                แก้โลโก้ไม่ได้ระหว่างที่มีช่องใส่โลโก้กำลังส่ง · ใส่โลโก้ได้ทีละ <span id="lgMax">1</span> เวที</p>
+                <span id="lgLockOff">แก้โลโก้ไม่ได้ระหว่างที่มีช่องใส่โลโก้กำลังส่ง</span><span id="lgLockOn" hidden>แก้โลโก้ได้ระหว่างที่มีช่องกำลังส่ง ภาพที่ออกเปลี่ยนตามในราว 10 วินาที</span> · ใส่โลโก้ได้ทีละ <span id="lgMax">1</span> เวที</p>
+            </div>
+          </div>
+        </details>
+        <details id="gxBox" class="card" hidden style="background:var(--bg)">
+          <summary><b>กราฟิกเต็มจอ</b> <span id="gxState" class="dim"></span></summary>
+          <div class="row" style="align-items:flex-start;margin-top:6px">
+            <div style="width:320px;max-width:100%">
+              <div style="position:relative;aspect-ratio:16/9;background:#3a3f47;border-radius:4px;overflow:hidden">
+                <img id="gxPrev" alt="" hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain"></div>
+              <div id="gxPrevNote" class="dim"></div>
+              <div class="row"><button id="gxLive" hidden>ดูภาพที่ออกจริง</button> <button id="gxBack" hidden>กลับไปดูภาพที่วางทับ</button></div>
+              <div id="gxOverRow"><label><input type="checkbox" id="gxOver" autocomplete="off"> ซ้อนกราฟิกบนจอพรีวิว (ดูอย่างเดียว ไม่อยู่ในคลิป)</label>
+                <div id="gxOverNote" class="dim"></div></div>
+            </div>
+            <div style="flex:1;min-width:240px">
+              <div id="gxList"></div>
+              <div class="row"><span>ไฟล์ PNG</span> <input type="file" id="gxFile" accept="image/png" style="max-width:100%">
+                <input class="name" id="gxName" maxlength="40" placeholder="ชื่อกราฟิก เช่น แถบชื่อรายการ"> <button class="primary" id="gxAdd">เพิ่มกราฟิก</button></div>
+              <div id="gxMsg" class="err"></div>
+              <p class="dim" style="margin:4px 0 0">ทำไฟล์ PNG พื้นโปร่งใสขนาด 1920x1080 (Canva / Photoshop) วางของไว้ตรงตำแหน่งที่ต้องการในเฟรม ·
+                อัปโหลดแล้วยังไม่ออก จนกว่าจะติ๊ก "เปิด" · เปิด/ปิดได้ระหว่างที่ช่องกำลังส่ง ภาพที่ออกเปลี่ยนในราว 10 วินาที ·
+                ซ้อนตามลำดับในรายการ: ชิ้นแรกอยู่ล่างสุด โลโก้อยู่บนสุดเสมอ · ออกเฉพาะปลายทางที่ติ๊ก "ใส่โลโก้/กราฟิก" ·
+                บัฟเฟอร์และคลิปที่ตัดไม่มีกราฟิก<span id="gxLim"></span></p>
             </div>
           </div>
         </details>
@@ -462,6 +489,7 @@ function load(stream, session, live, keepMs) {
   if (moved && [...$('rsStage').options].some((o) => o.value === stream) && $('rsStage').value !== stream && $('rsForm').hidden && $('shForm').hidden) {
     $('rsStage').value = stream; $('rsMsg').textContent = ''; renderRestream();
   }
+  gxOverlay();   // (the card did not follow: its stage's graphics must not stay over another stage's picture)
   $('playerMsg').textContent = '';
   const status = live ? '<span class="live-badge">LIVE</span>'
     : stream === FOLLOW ? '<span class="dim">ไม่มีสัญญาณเข้า · ภาพสดจะกลับมาเองเมื่อเครื่องส่งต่อใหม่</span>' : '<span class="dim">จบแล้ว</span>';
@@ -834,7 +862,7 @@ function renderRestream() {
   $('rsOff').textContent = rs.enabled ? '' : 'Restream ปิดอยู่: ผู้ดูแลต้องตั้ง RESTREAM_PIN (12 ตัวขึ้นไป) ใน .env ของเซิร์ฟเวอร์ก่อน';
   $('rsBody').hidden = !rs.enabled;
   $('rsWindow').textContent = rs.window_min;
-  if (!rs.enabled) return;
+  if (!rs.enabled) { gxOverlay(); return; }
   $('rsStale').hidden = !stateStale;
   $('rsStale').textContent = stateStale ? `ติดต่อเซิร์ฟเวอร์ไม่ได้ ไม่ทราบสถานะตอนนี้ · ที่เห็นคือข้อมูลเมื่อ ${stateAt ? clock(stateAt).slice(0, 8) : '?'} · เริ่มส่งไม่ได้จนกว่าจะติดต่อได้` : '';
   // rebuild the stage list only when it changes, so the picker does not jump while in use
@@ -874,8 +902,9 @@ function renderRestream() {
     const info = [d.status === 'streaming' && d.kbps ? (d.kbps / 1000).toFixed(1) + ' Mbps' : '',
       d.air ? 'ส่งออกไปแล้วรวม ' + dur(d.air) : '', d.retries ? `หลุด ${d.retries} ครั้ง` : '',
       run && d.since ? `สถานะนี้ตั้งแต่ ${hm(d.since * 1000)}` : '', !run && d.at ? rsDay(d.at * 1000) : ''].filter(Boolean).join(' · ');
-    const lgNo = d.logo && !(st.logo && st.logo.has);
-    return `<tr><td>${esc(d.name)}${d.logo ? ` <span class="chip ${lgNo ? 'st-failed' : ''}" title="ช่องนี้ตั้งให้ใส่โลโก้ของเวที">${lgNo ? 'โลโก้: เวทียังไม่มี' : 'โลโก้'}</span>` : ''}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
+    const lgNo = d.logo && !lgAny(st);
+    return `<tr><td>${esc(d.name)}${d.logo ? ` <span class="chip ${lgNo ? 'st-failed' : ''}" title="ช่องนี้ตั้งให้ใส่${lgWord()}ของเวที">${
+      !lgNo ? lgWord() : rs.gfx ? 'โลโก้/กราฟิก: เวทียังไม่มีที่เปิดอยู่' : 'โลโก้: เวทียังไม่มี'}</span>` : ''}<br><small class="dim">${esc(rsKeyInfo(d))}</small></td>
       <td>${esc((d.server || '').replace(/^(rtmps?:\/\/[^/]+).*$/, '$1'))}${exp}${
         d.broadcast && /^https:\/\//.test(d.link || '') && !(d.kind === 'fbapi' && d.privacy === 'unpublished' || d.held)
         ? `<br><a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ไลฟ์บน ${RS_API[d.kind] ? RS_API[d.kind].site : ''} ↗</a>`
@@ -884,7 +913,7 @@ function renderRestream() {
         ${d.status === 'streaming' ? '<div class="dim">ตรวจที่แพลตฟอร์มว่าไลฟ์ขึ้นจริง</div>' : ''}
         ${d.broadcast && d.kind === 'fbapi'   /* in this cell, not the address one: ?remote hides that column */
           ? `<div><button data-rs="preview" data-id="${esc(d.id)}" title="ภาพและเสียงที่ Facebook รับได้ เล่นผ่านเซิร์ฟเวอร์นี้">${pv && pv.id === d.id ? 'ปิดพรีวิว' : 'ดูพรีวิวจาก Facebook'}</button></div>` : ''}
-        ${run && d.logo_on ? `<div class="dim">ออกพร้อมโลโก้ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที${
+        ${run && d.logo_on ? `<div class="dim">ออกพร้อม${lgWord()}ของเวที (เข้ารหัสใหม่ ช้ากว่าช่องปกติราว 7-8 วินาที${
           d.canvas ? ' · หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที' : ''})</div>` : ''}
         ${run && d.canvas ? `<div><span class="chip ${d.canvas.shown === 'live' ? 'st-done' : 'st-failed'}">${CV_SHOWN[d.canvas.shown] || esc(d.canvas.shown)}</span>${
           d.canvas.shown === 'live' ? '' : ` ตั้งแต่ ${hm(d.canvas.since * 1000)} · ช่องยังต่ออยู่`}</div>` : ''}
@@ -899,6 +928,7 @@ function renderRestream() {
   $('rsRows').querySelectorAll('[data-rs]').forEach((b) => b.onclick = () => rsAction(b.dataset.rs, b.dataset.id));
   renderShows(stage, st, live);
   renderLogo(stage, st);
+  renderGfx(stage, st);
   $('rsLog').textContent = st.log.slice().reverse().map((e) => `${rsDay(e.at * 1000)}  ${e.dest}: ${e.text}`).join('\n') || 'ยังไม่มีเหตุการณ์';
 }
 // ---- the stage's logo: one per stage, ticked per destination. The preview is the server's own ffmpeg render. ----
@@ -916,7 +946,8 @@ function renderLogo(stage, st) {
       lg.canvas && lg.canvas.fps ? `ภาพต่อเนื่อง ${lg.canvas.fps} fps · แทรกภาพค้าง/ภาพพัก ${lg.canvas.fills_10m} ครั้งใน 10 นาที`
         + (lg.canvas.late_10m ? ` · ภาพจากเวทีขาดเป็นช่วง ${lg.canvas.late_10m} ครั้ง` : '') : ''].filter(Boolean).join(' · ');
   $('lgState').className = lg.error || (enc && enc.status === 'retrying') ? 'err' : 'dim';
-  const busy = !!enc || using > 0, key = `${stage}|${lg.sig || ''}|${lg.corner || ''}|${lg.size || ''}`;
+  // LOGO_GFX: no lock on air - the encoder reads the stage's picture again a few times a second, a saved logo is in it
+  const busy = !rs.gfx && (!!enc || using > 0), key = `${stage}|${lg.sig || ''}|${lg.corner || ''}|${lg.size || ''}`;
   if (lgFor !== key) {      // only when the saved logo changes: never while someone is choosing a corner
     lgFor = key; lgLive = false;
     if (lg.has) { $('lgCorner').value = lg.corner; $('lgSize').value = lg.size; }
@@ -932,7 +963,9 @@ function renderLogo(stage, st) {
   $('lgSave').disabled = $('lgRemove').disabled = $('lgBuiltin').disabled = busy || stateStale;
   $('lgSave').title = $('lgRemove').title = busy ? 'โลโก้ถูกล็อกระหว่างที่มีช่องใส่โลโก้กำลังส่ง' : '';
   $('lgRemove').hidden = !lg.has;
-  $('lgLive').hidden = !(enc && enc.status === 'streaming');
+  $('lgLockOff').hidden = !!rs.gfx; $('lgLockOn').hidden = !rs.gfx;
+  // (LOGO_GFX: an encoder may run for a stage with graphics and no logo; this box has no picture to swap then, gxBox shows it)
+  $('lgLive').hidden = !(enc && enc.status === 'streaming') || (!!rs.gfx && !lg.has);
   if (enc && enc.text) $('lgMsg').textContent = lgEnc = enc.text;
   else if (lgEnc) { if ($('lgMsg').textContent === lgEnc) $('lgMsg').textContent = ''; lgEnc = ''; }   // recovered: its word goes (a save's message stays)
 }
@@ -957,7 +990,10 @@ $('lgSave').onclick = () => lgSend(false);
 $('lgBuiltin').onclick = () => lgSend(true);
 $('lgRemove').onclick = async () => {
   const stage = rsStage(), ticked = rsDests().filter((d) => d.logo).map((d) => d.name);
-  if (!confirm(`ลบโลโก้ของเวที ${stage.toUpperCase()}?` + (ticked.length ? `\nช่องที่ติ๊กใส่โลโก้ไว้ (${ticked.join(', ')}) จะเริ่มส่งไม่ได้จนกว่าจะตั้งโลโก้ใหม่หรือเอาติ๊กออก` : ''))) return;
+  // LOGO_GFX: it can be removed on air, and graphics that are on still let a channel start (lgAny without the logo)
+  const gfx = state.restream.gfx, left = gfx && lgAny({ gfx: (state.restream.stages[stage] || {}).gfx });
+  if (!confirm(`ลบโลโก้ของเวที ${stage.toUpperCase()}?` + (gfx && rsDests().some((d) => d.logo_on) ? '\nมีช่องกำลังส่งอยู่: โลโก้จะหายจากภาพที่ออกในราว 10 วินาที' : '')
+    + (ticked.length && !left ? `\nช่องที่ติ๊กใส่โลโก้ไว้ (${ticked.join(', ')}) จะเริ่มส่งไม่ได้จนกว่าจะตั้งโลโก้ใหม่${gfx ? ' เปิดกราฟิกสักชิ้น ' : ''}หรือเอาติ๊กออก` : ''))) return;
   try { const r = await rsApi('logo', { remove: true }); lgFor = null; await loadState(); $('lgMsg').textContent = (r && r.note) || ''; }
   catch (e) { $('lgMsg').textContent = e.message; }
 };
@@ -968,6 +1004,124 @@ $('lgLive').onclick = () => {
 const LG_LIVE_ERR = 'ยังดึงภาพที่ออกจริงไม่ได้ ลองกดใหม่อีกครั้ง';
 $('lgPrev').onerror = () => { if (lgLive) { lgLive = false; $('lgMsg').textContent = LG_LIVE_ERR; renderRestream(); } };
 $('lgPrev').onload = () => { if (lgLive && $('lgMsg').textContent === LG_LIVE_ERR) $('lgMsg').textContent = ''; };   // a retry that worked
+// ---- full-frame graphics (state.restream.gfx = LOGO_GFX on the server; off: none of this shows and the logo is as before) ----
+// A stage keeps a few full-frame PNGs beside its logo, each with a tick. The server draws the ticked ones and the logo into
+// ONE picture (gfx.png) and its encoder reads that file again a few times a second: a tick made here is in the outgoing
+// picture within seconds, nothing restarts. So everything below may be pressed while the logo channels are sending.
+const lgWord = () => state.restream.gfx ? 'โลโก้/กราฟิก' : 'โลโก้';
+// has the stage anything to lay over its picture? (what the server asks before a logo channel may start)
+const lgAny = (st) => !!((st.logo && st.logo.has) || (state.restream.gfx && st.gfx && st.gfx.layers.some((x) => x.on)));
+let gxStage = null, gxFor = null, gxLive = false;   // the stage the add row belongs to; what the list was drawn from; showing the encoder's frame?
+const gxBusy = new Set();                           // graphics with a request under way, by id ('+' = an upload)
+const GX_PREV_ERR = 'โหลดภาพที่วางทับมาแสดงไม่ได้ (กล่องสีเทาที่ว่างอยู่ไม่ได้แปลว่าไม่มีอะไรวางทับ)';
+function renderGfx(stage, st) {
+  const show = !!state.restream.gfx && !!stage;
+  $('gxBox').hidden = !show;
+  if (!show) { gxOverlay(); return; }
+  // (a stage typed in by hand is not on the server yet: no limits known, the server applies them)
+  const gx = st.gfx || { layers: [], rev: null, error: null, max: state.restream.gfx_max, max_mb: state.restream.gfx_max_mb }, enc = (st.logo || {}).enc, sending = !!enc && enc.status === 'streaming';
+  const on = gx.layers.filter((x) => x.on).length, using = st.dests.filter((d) => d.logo_on).length;
+  $('gxState').textContent = gx.error || [gx.layers.length ? `${gx.layers.length} ชิ้น · เปิดอยู่ ${on} ชิ้น` : 'ยังไม่มีกราฟิก',
+    using ? `กำลังส่งอยู่ ${using} ช่อง: เปิด/ปิดแล้วภาพที่ออกเปลี่ยนในราว 10 วินาที` : ''].filter(Boolean).join(' · ');
+  $('gxState').className = gx.error ? 'err' : 'dim';
+  $('gxLim').textContent = gx.max ? ` · สูงสุด ${gx.max} ชิ้น ชิ้นละไม่เกิน ${gx.max_mb} MB` : '';
+  if (gxStage !== stage) {   // another stage: a file chosen for the last one, and what was said about it, do not carry over
+    gxStage = stage;
+    $('gxFile').value = ''; $('gxName').value = ''; $('gxMsg').textContent = '';
+  }
+  const key = JSON.stringify([stage, stateStale, gx]);
+  if (gxFor !== key) {       // only when something changed: never under a click. The add row is outside it, a chosen file stays
+    gxFor = key; gxLive = false;      // (a still of the outgoing picture is of before the change)
+    const src = `${ORIGIN}/logo/${encodeURIComponent(stage)}/g-`;
+    $('gxList').innerHTML = gx.layers.map((x, i) => {
+      const off = stateStale || gxBusy.has(x.id) ? 'disabled' : '';
+      return `<div class="row" data-gx="${esc(x.id)}"><span class="dim">${i + 1}.</span>
+        <img src="${src}${esc(x.id)}.png" alt="" style="width:96px;height:54px;object-fit:contain;background:#3a3f47;border-radius:4px">
+        <span style="flex:1;min-width:120px"><b>${esc(x.name)}</b> <small class="dim">${esc(x.w)}x${esc(x.h)}</small>${
+          x.alpha ? '' : ' <small style="color:var(--warn)">ไม่มีพื้นโปร่งใส</small>'}${
+          x.w * 9 === x.h * 16 ? '' : ' <small style="color:var(--warn)">ไม่ใช่ 16:9 (ถูกย่อ/ขยายให้พอดีจอ วางกลางภาพ)</small>'}</span>
+        <span style="white-space:nowrap"><label><input type="checkbox" data-k="on" ${x.on ? 'checked' : ''} ${off}> เปิด</label> <button data-k="del" ${off}>ลบ</button></span></div>`;
+    }).join('') || (gx.error ? '' : '<div class="dim">เวทีนี้ยังไม่มีกราฟิก เลือกไฟล์ PNG ด้านล่างแล้วกด "เพิ่มกราฟิก"</div>');
+    $('gxList').querySelectorAll('[data-gx]').forEach((row) => {
+      const x = gx.layers.find((y) => y.id === row.dataset.gx);
+      row.querySelector('[data-k=on]').onchange = (e) => gxSend(row, x, { on: e.target.checked });
+      row.querySelector('[data-k=del]').onclick = () => gxSend(row, x, { remove: true });
+    });
+  }
+  if (gxLive && !sending) gxLive = false;
+  const want = gxLive ? $('gxPrev').dataset.live || '' : gx.rev ? `${ORIGIN}/logo/${encodeURIComponent(stage)}/gfx.png?v=${encodeURIComponent(gx.rev)}` : '';
+  $('gxPrev').hidden = !want;
+  if (!want) $('gxPrev').removeAttribute('src');      // (never another stage's picture, nor one that is gone)
+  else if ($('gxPrev').getAttribute('src') !== want) $('gxPrev').setAttribute('src', want);
+  $('gxPrevNote').textContent = gxLive ? 'ภาพนิ่งของภาพที่ออกจริง ณ ตอนกดปุ่ม (ไม่ขยับเอง) · หลังเปิด/ปิดกราฟิกหรือแก้โลโก้ รอราว 10 วินาทีแล้วกด "ดูภาพที่ออกจริง" อีกครั้ง'
+    : gx.error ? 'แสดงภาพที่วางทับไม่ได้ (ดูข้อความสีแดงด้านบน)'
+    : gx.rev && lgAny(st) ? 'สิ่งที่วางทับบนภาพของเวที (โลโก้ + กราฟิกที่เปิดอยู่) แสดงบนพื้นเทา · ไม่ใช่ภาพจากเวที'
+    : 'ยังไม่มีอะไรวางทับภาพของเวที (ไม่มีโลโก้ และไม่มีกราฟิกที่เปิดอยู่)';
+  $('gxLive').hidden = !sending; $('gxBack').hidden = !gxLive;
+  $('gxAdd').disabled = stateStale || gxBusy.has('+');
+  gxOverlay();
+}
+// The same picture over the main player, for whoever wants to see where a graphic sits on the stage's own picture: drawn by
+// the browser, in no clip and no buffer. On a 16:9 picture only - the image is fitted into the element as the video is, so
+// there the two rectangles are one; on another shape the server fits the graphics into the frame its own way and this
+// would show them somewhere else.
+function gxOverlay() {
+  const rs = state && state.restream, stage = rsStage(), on = !!(rs && rs.enabled && rs.gfx && stage) && $('gxOver').checked;
+  const rev = on && ((rs.stages[stage] || {}).gfx || {}).rev;
+  const why = !on ? '' : !cur ? 'จอพรีวิวยังไม่ได้เปิดสัญญาณ' : cur.stream !== stage ? `ไม่ซ้อน: จอพรีวิวเปิดเวที ${cur.stream} อยู่ ไม่ใช่เวที ${stage}`
+    : !rev ? 'ยังไม่มีภาพที่วางทับ' : !v.videoWidth ? 'รอภาพบนจอพรีวิว'
+    : Math.abs(v.videoWidth / v.videoHeight - 16 / 9) > 0.02 ? `ไม่ซ้อน: ภาพของเวทีเป็น ${v.videoWidth}x${v.videoHeight} ไม่ใช่ 16:9 ตำแหน่งจะไม่ตรงกับภาพที่ออกจริง` : '';
+  const want = on && !why ? `${ORIGIN}/logo/${encodeURIComponent(stage)}/gfx.png?v=${encodeURIComponent(rev)}` : '';
+  $('vGfx').hidden = !want;
+  if (!want) $('vGfx').removeAttribute('src');
+  else if ($('vGfx').getAttribute('src') !== want) $('vGfx').setAttribute('src', want);
+  $('gxOverNote').textContent = why;
+}
+$('gxOver').onchange = gxOverlay;
+for (const ev of ['loadedmetadata', 'resize']) v.addEventListener(ev, gxOverlay);   // the picture's shape, once known and when it changes
+if (REMOTE) $('gxOverRow').hidden = true;   // (the phone view has no player)
+const gxSaid = (r) => [r.note, r.on_air ? 'กำลังส่งอยู่: ภาพที่ออกเปลี่ยนในราว 10 วินาที คนดูเห็นช้ากว่านั้นตามดีเลย์ของแพลตฟอร์ม' : ''].filter(Boolean).join(' · ');
+async function gxSend(row, x, what) {      // one graphic ticked on or off, or taken away
+  const msg = $('gxMsg');
+  msg.textContent = '';
+  if (what.remove && !confirm(`ลบกราฟิก "${x.name}" ของเวที ${rsStage().toUpperCase()}?\nไฟล์จะไม่ถูกเก็บไว้ ถ้าจะใช้อีกต้องอัปโหลดใหม่`
+    + (x.on ? '\nชิ้นนี้เปิดอยู่: ถ้ามีช่องที่ใส่โลโก้/กราฟิกกำลังส่ง จะหายจากภาพที่ออกในราว 10 วินาที' : ''))) return;
+  gxBusy.add(x.id);
+  row.querySelectorAll('input, button').forEach((el) => { el.disabled = true; });
+  let said;
+  try { said = gxSaid(await rsApi('gfx', { id: x.id, ...what })); }
+  catch (e) { said = e.message; }
+  gxBusy.delete(x.id); gxFor = null;       // drawn again from what the server says now: a tick it refused goes back
+  await loadState();
+  msg.textContent = said;
+}
+$('gxFile').onchange = () => { const f = $('gxFile').files[0]; if (f && !$('gxName').value.trim()) $('gxName').value = f.name.replace(/\.[^.]*$/, '').slice(0, 40); };
+$('gxAdd').onclick = async () => {
+  const msg = $('gxMsg'), file = $('gxFile').files[0], name = $('gxName').value.trim(), gx = (state.restream.stages[rsStage()] || {}).gfx || { layers: [], max: state.restream.gfx_max, max_mb: state.restream.gfx_max_mb };
+  msg.textContent = '';
+  if (!file) { msg.textContent = 'เลือกไฟล์ PNG ของกราฟิกก่อน'; return; }
+  if (!name) { msg.textContent = 'ตั้งชื่อกราฟิกก่อน (เช่น "แถบชื่อรายการ")'; return; }
+  if (gx.max && gx.layers.length >= gx.max) { msg.textContent = `เวทีหนึ่งมีกราฟิกได้ไม่เกิน ${gx.max} ชิ้น ลบชิ้นที่ไม่ใช้ก่อน`; return; }
+  if (gx.max_mb && file.size > gx.max_mb * 1048576) { msg.textContent = `ไฟล์กราฟิกใหญ่เกิน ${gx.max_mb} MB`; return; }
+  gxBusy.add('+'); $('gxAdd').disabled = true;
+  try {
+    const r = await rsApi('gfx', { data: await lgRead(file), name });
+    $('gxFile').value = ''; $('gxName').value = '';
+    await loadState();
+    msg.textContent = [`เพิ่ม "${name}" แล้ว ยังไม่ออก: ติ๊ก "เปิด" เมื่อต้องการให้ออก`, gxSaid(r)].filter(Boolean).join(' · ');
+  } catch (e) { msg.textContent = e.message; }
+  finally { gxBusy.delete('+'); renderRestream(); }
+};
+$('gxLive').onclick = () => {
+  $('gxPrev').dataset.live = `${ORIGIN}/logo/${encodeURIComponent(rsStage())}/live.jpg?t=${Date.now()}`;
+  gxLive = true; renderRestream();
+};
+$('gxBack').onclick = () => { gxLive = false; renderRestream(); };
+$('gxPrev').onerror = () => {      // loud either way: an empty grey box would read as "nothing is laid over"
+  $('gxMsg').textContent = gxLive ? LG_LIVE_ERR : GX_PREV_ERR;
+  if (gxLive) { gxLive = false; renderRestream(); }
+};
+$('gxPrev').onload = () => { if ($('gxMsg').textContent === (gxLive ? LG_LIVE_ERR : GX_PREV_ERR)) $('gxMsg').textContent = ''; };   // a retry that worked
 // The PIN is kept in this page's memory only, and only after the server accepted it. Not in
 // sessionStorage: that survives "reopen closed tab" and session restore on a shared machine.
 async function rsPin(check) {
@@ -994,7 +1148,7 @@ function rsShowResults(res, verb) {
     .map((r) => `${verb} "${name(r.id)}"${r.ok ? '' : ' ไม่ได้'}: ${r.error}`).join('\n');
 }
 // which of these go out with the stage's logo, in words for a confirm
-const rsLogoLine = (list) => `ใส่โลโก้ของเวที: ${list.filter((d) => d.logo).map((d) => d.name).join(', ')} (เข้ารหัสภาพใหม่ ช้ากว่าช่องที่ไม่ใส่ราว 7-8 วินาที)`;
+const rsLogoLine = (list) => `ใส่${lgWord()}ของเวที: ${list.filter((d) => d.logo).map((d) => d.name).join(', ')} (เข้ารหัสภาพใหม่ ช้ากว่าช่องที่ไม่ใส่ราว 7-8 วินาที)`;
 function rsConfirmStart(list, extra = []) {
   const stage = rsStage(), src = state.streams.find((x) => x.name === stage) || {};
   const notes = [...new Set(list.map((d) => !RS_API[d.kind] ? rsPlatform(d.server)
@@ -1351,10 +1505,10 @@ function rsOpenForm(d) {
   rsEdit = d ? d.id : '';
   $('rsForm').hidden = false;
   $('rsLogo').checked = !!(d && d.logo);
-  $('rsLogoLabel').textContent = state.restream.canvas ? 'ใส่โลโก้ + ภาพต่อเนื่อง (สัญญาณเวทีขาดแล้วไลฟ์ไม่หลุด)' : 'ใส่โลโก้ของเวที';
-  const lg = ((state.restream.stages[rsStage()] || {}).logo) || {};
-  $('rsLogoNote').textContent = (lg.has ? '' : 'เวทีนี้ยังไม่ได้ตั้งโลโก้ (ตั้งที่กล่อง "โลโก้ของเวที" ก่อนเริ่มส่ง) · ')
-    + 'เข้ารหัสภาพใหม่พร้อมโลโก้: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที'
+  $('rsLogoLabel').textContent = state.restream.canvas ? `ใส่${lgWord()} + ภาพต่อเนื่อง (สัญญาณเวทีขาดแล้วไลฟ์ไม่หลุด)` : `ใส่${lgWord()}ของเวที`;
+  $('rsLogoNote').textContent = (lgAny(state.restream.stages[rsStage()] || {}) ? ''
+    : state.restream.gfx ? 'เวทีนี้ยังไม่มีโลโก้และไม่มีกราฟิกที่เปิดอยู่ (ตั้งโลโก้หรือเปิดกราฟิกของเวทีก่อนเริ่มส่ง) · ' : 'เวทีนี้ยังไม่ได้ตั้งโลโก้ (ตั้งที่กล่อง "โลโก้ของเวที" ก่อนเริ่มส่ง) · ')
+    + `เข้ารหัสภาพใหม่พร้อม${lgWord()}: ช่องนี้จะช้ากว่าช่องปกติราว 7-8 วินาที`
     + (state.restream.canvas ? ' (หลังเวทีขาดหรือตัวใส่โลโก้เริ่มใหม่ ช้าเพิ่มได้อีกราว 6 วินาที)' : '');
   const kind = d && RS_API[d.kind] ? d.kind : '';
   for (const [k, a] of Object.entries(RS_API)) {
