@@ -469,6 +469,58 @@ def main():
     assert ids('main') == [A] and not list(app.GFX.glob(f'main.{C}*')) and sha(pic('main')) == one and rec('main')['of'][1] == [[A, sha(raw_a)]], v
     clean(lambda: app.save_gfx('main', {'id': C, 'remove': True}), 'ไม่พบกราฟิก')
 
+    # ---- placed (/live's editor): smaller than the frame and where a person put it. Its words come back to be edited ----
+    raw_p = png(w=100, h=20, extra=b'bar one')
+    v = app.save_gfx('placed', {'data': b64(raw_p), 'name': 'แถบ', 'text': 'ข่าวด่วน\nบรรทัดสอง\x07', 'look': 'red"<', 'place': {'x': 0, 'y': 88.888, 'size': 40}})
+    x = v['layers'][0]
+    P, at_p = x['id'], {'x': 0.0, 'y': 88.9, 'size': 40.0}
+    assert (x['place'], x['text'], x['look'], x['on']) == (at_p, 'ข่าวด่วน\nบรรทัดสอง', 'red', False) and v['on_air'] is False, v
+    assert v['note'] is None, 'placed by eye: no word about "not 16:9, fitted to the frame", which is not what happens to it'
+    F = up('placed', 'เต็มจอ')
+    tick('placed', P)
+    tick('placed', F)
+    flt = composed()[-1][composed()[-1].index('-filter_complex') + 1]
+    assert flt == ('[1:v]scale=w=768:h=-1[g1];[0:v][g1]overlay=x=(W-w)*0.0/100:y=(H-h)*88.9/100:format=rgb[o1];'
+                   '[2:v]scale=1920:1080:force_original_aspect_ratio=decrease[g2];[o1][g2]overlay=x=(W-w)/2:y=(H-h)/2:format=rgb[o2]'), flt
+    assert rec('placed')['of'][1] == [[P, sha(raw_p), at_p], [F, sha(lfile('placed', F))]], 'one without a place is recorded as it always was'
+    was, moved = sha(pic('placed')), {'x': 100.0, 'y': 0.0, 'size': 25.0}
+    v = app.save_gfx('placed', {'id': P, 'place': {'x': 100, 'y': 0, 'size': 25}})
+    x = v['layers'][0]
+    assert (x['id'], x['place'], x['text'], x['on']) == (P, moved, 'ข่าวด่วน\nบรรทัดสอง', True) and sha(pic('placed')) != was, 'moved: the same file, another picture'
+    with app.RESTREAM_LOCK:
+        assert app.gfx_stale('placed') is None
+    assert app.gfx_sync('placed') is False, 'a restart finds the picture in line with its record'
+    # another picture for it: a file (and an id) of its own, but its tick, its place and its turn in the list stay
+    v = app.save_gfx('placed', {'id': P, 'data': b64(png(w=120, h=20, extra=b'bar two')), 'name': 'แถบใหม่', 'text': 'ใหม่', 'look': 'black'})
+    x = v['layers'][0]
+    P2 = x['id']
+    assert P2 != P and ids('placed') == [P2, F] and (x['name'], x['text'], x['look'], x['place'], x['on']) == ('แถบใหม่', 'ใหม่', 'black', moved, True), v
+    assert not list(app.GFX.glob(f'placed.{P}*')) and inputs(composed()[-1])[1:] == [str(lfile('placed', P2)), str(lfile('placed', F))]
+    clean(lambda: app.save_gfx('placed', {'id': P2, 'data': b64(png(extra=b'NOCOMPOSE'))}), 'Invalid data')       # cannot be drawn: the old one stays
+    clean(lambda: app.save_gfx('placed', {'id': P, 'data': b64(good), 'name': 'x'}), 'ไม่พบกราฟิก')                # taken away meanwhile: never one more
+    for bad in ('x', [], {}, 5, {'x': 1, 'y': 1}, {'x': -1, 'y': 0, 'size': 10}, {'x': 0, 'y': 101, 'size': 10}, {'x': 0, 'y': 0, 'size': 2},
+                {'x': 0, 'y': 0, 'size': 101}, {'x': float('nan'), 'y': 0, 'size': 10}, {'x': 10 ** 400, 'y': 0, 'size': 10}, {'x': '1;', 'y': 0, 'size': 10}):
+        clean(lambda: app.save_gfx('placed', {'id': P2, 'place': bad}), 'ตำแหน่ง')
+        clean(lambda: app.save_gfx('placed', {'data': b64(good), 'name': 'x', 'place': bad}), 'ตำแหน่ง')
+    # added and shown in one go, when the person asked for exactly that ("on" is the word true, nothing else)
+    for on, want in ((True, True), ('yes', False), (1, False)):
+        v = app.save_gfx('placed', {'data': b64(good), 'name': 'โชว์เลย', 'on': on})
+        assert v['layers'][-1]['on'] is want and len(rec('placed')['of'][1]) == 2 + want, (on, v)
+        app.save_gfx('placed', {'id': v['layers'][-1]['id'], 'remove': True})
+    # a name cut through an emoji (a page's slice) is saved without the half, not refused for ever
+    v = app.save_gfx('placed', {'data': b64(good), 'name': 'news\ud83d', 'text': 'news \ud83d', 'look': 'red'})
+    assert v['layers'][-1]['name'] == 'news' and v['layers'][-1]['text'] == 'news ', v['layers'][-1]
+    app.save_gfx('placed', {'id': v['layers'][-1]['id'], 'remove': True})
+    # a full list takes no more, but one of them can still be given another picture
+    keep, app.GFX_MAX_LAYERS = app.GFX_MAX_LAYERS, 2
+    clean(lambda: app.save_gfx('placed', {'data': b64(good), 'name': 'x'}), 'ไม่เกิน 2')
+    assert len(app.save_gfx('placed', {'id': P2, 'data': b64(raw_p)})['layers']) == 2
+    app.GFX_MAX_LAYERS = keep
+    # a place nobody can read (a record edited by hand): said, never drawn somewhere else
+    (app.GFX / 'odd.json').write_text(json.dumps({'layers': [{'id': 'a' * 32, 'on': True, 'sha256': 'b' * 64, 'place': {'x': 'W'}}]}))
+    assert 'ผิดรูป' in stage_view('odd')['gfx']['error']
+    (app.GFX / 'odd.json').unlink()
+
     # ---- no more than GFX_MAX_LAYERS on a stage ----
     for i in range(app.GFX_MAX_LAYERS):
         up('lim', f'ชิ้นที่ {i + 1}')
@@ -1374,6 +1426,15 @@ sys.exit(1 if os.path.exists(d + '/probe-fails') else 0)
     assert st['stages']['web']['logo'] == {'has': False, 'error': None, 'enc': None}, st['stages']['web']['logo']
     code, v = post(url, {**pin, 'id': W, 'remove': True})
     assert code == 200 and v['layers'] == [] and ask('GET', f'/logo/web/g-{W}.png')[0] == 404, (code, v)
+    # /live lays the logo file itself over its player, and ticks a destination by itself
+    assert ask('GET', '/logo/web/logo.png')[0] == 404
+    code, got = post('/api/restream/web/logo', {**pin, 'corner': 'tl', 'size': 12, 'data': b64(good)})
+    assert code == 200 and ask('GET', '/logo/web/logo.png?v=' + got['sig'])[::2] == (200, good) and ask('GET', '/logo/web/logo.png', auth=None)[0] == 401, got
+    did = app.save_restream_dest('web', {'name': 'ช่อง', 'server': 'rtmp://127.0.0.1/live', 'key': 'k-web'})['id']
+    tick_url = f'/api/restream/web/dest/{did}/logo'
+    assert post(tick_url, {'on': True})[0] == 403 and view('web', did)['logo'] is False, 'no PIN, no tick'
+    code, got = post(tick_url, {**pin, 'on': True})
+    assert code == 200 and got['logo'] is True and view('web', did)['logo'] is True, (code, got)
     srv.shutdown()
 
     assert not list(app.LOGOS.rglob('.*')), f'a temporary file was left behind: {list(app.LOGOS.rglob(".*"))}'

@@ -1038,8 +1038,8 @@ function renderGfx(stage, st) {
       return `<div class="row" data-gx="${esc(x.id)}"><span class="dim">${i + 1}.</span>
         <img src="${src}${esc(x.id)}.png" alt="" style="width:96px;height:54px;object-fit:contain;background:#3a3f47;border-radius:4px">
         <span style="flex:1;min-width:120px"><b>${esc(x.name)}</b> <small class="dim">${esc(x.w)}x${esc(x.h)}</small>${
-          x.alpha ? '' : ' <small style="color:var(--warn)">ไม่มีพื้นโปร่งใส</small>'}${
-          x.w * 9 === x.h * 16 ? '' : ' <small style="color:var(--warn)">ไม่ใช่ 16:9 (ถูกย่อ/ขยายให้พอดีจอ วางกลางภาพ)</small>'}</span>
+          x.alpha || x.place ? '' : ' <small style="color:var(--warn)">ไม่มีพื้นโปร่งใส</small>'}${
+          x.place ? ' <small class="dim">วางตำแหน่งจากหน้าใช้ง่าย</small>' : x.w * 9 === x.h * 16 ? '' : ' <small style="color:var(--warn)">ไม่ใช่ 16:9 (ถูกย่อ/ขยายให้พอดีจอ วางกลางภาพ)</small>'}</span>
         <span style="white-space:nowrap"><label><input type="checkbox" data-k="on" ${x.on ? 'checked' : ''} ${off}> เปิด</label> <button data-k="del" ${off}>ลบ</button></span></div>`;
     }).join('') || (gx.error ? '' : '<div class="dim">เวทีนี้ยังไม่มีกราฟิก เลือกไฟล์ PNG ด้านล่างแล้วกด "เพิ่มกราฟิก"</div>');
     $('gxList').querySelectorAll('[data-gx]').forEach((row) => {

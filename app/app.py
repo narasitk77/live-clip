@@ -1272,6 +1272,7 @@ GFX_MAX_LAYERS, GFX_MAX_BYTES, GFX_MAX_PX = 8, 8 << 20, 3840
 # this was measured on; the full-frame overlay itself +0.12 against the corner logo's +0.01).
 # ponytail: PNG because it is the file png_check knows; a raw yuva420p still would make the reads nearly free
 GFX_RATE = 5
+GFX_SIZE = (3, 100)                # a placed graphic's width, % of the frame's (one that is not placed fills the frame)
 GFX_SAVE = threading.Lock()        # one save (logo or graphic) at a time: each reads the list, draws, then writes it back
 GFX_REV = {}                       # stage -> a number that moves with every save: the canvas redraws its slate (RESTREAM_LOCK)
 
@@ -1554,6 +1555,21 @@ def save_ytapi_dest(stage, did, name, body):
         save_dests(stage, dests)
         rs_event(stage, name, f'บันทึกปลายทางแบบสร้างไลฟ์เอง ({privacy})')
         return dest_view(stage, rec)
+
+
+def tick_logo(stage, did, on):
+    """A destination's "put the logo on" tick and nothing else: save_restream_dest writes the name, the privacy and the
+    title it is sent too, and /live only knows them from a state that is seconds old. Fixed while it sends, like the rest."""
+    if not isinstance(on, bool):
+        raise BadRequest('คำสั่งติ๊กโลโก้ไม่ถูกต้อง')
+    with RESTREAM_LOCK:
+        if (stage, did) in RESTREAM_RUN:
+            raise ClipError('ปลายทางนี้กำลังส่งอยู่ หยุดก่อนแล้วค่อยแก้')
+        d = set_dest(stage, did, logo=on)
+        if not d:
+            raise BadRequest('ไม่พบปลายทางนี้ อาจถูกลบไปแล้ว')
+        rs_event(stage, d.get('name'), 'ติ๊กใส่โลโก้ให้ช่องนี้' if on else 'เอาติ๊กใส่โลโก้ออกจากช่องนี้')
+        return dest_view(stage, d)
 
 
 def delete_restream_dest(stage, did):
@@ -2192,9 +2208,21 @@ def gfx_paths(stage, lid=None):
     return GFX / f'{stage}.{lid}.png', GFX / f'{stage}.{lid}.thumb.png'
 
 
+def gfx_place(p):
+    """Where a placed graphic sits, {x, y, size}, or None when p does not say. size: its width in % of the frame's. x and
+    y: % of the room left beside it (0 = the left / top edge, 100 = the right / bottom one), which is CSS's own
+    background-position, so /live shows it over the player with the numbers the server draws it with."""
+    try:
+        x, y, size = (round(float(p[k]), 1) for k in ('x', 'y', 'size'))
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return None
+    return {'x': x, 'y': y, 'size': size} if 0 <= x <= 100 and 0 <= y <= 100 and GFX_SIZE[0] <= size <= GFX_SIZE[1] else None
+
+
 def gfx_load(stage):
-    """The stage's graphics as saved: {'layers': [{id, name, on, sha256, w, h, alpha, at}], 'of', 'sha256'}. None saved
-    = no layers. A record that cannot be read raises: read as "no graphics", the next save would write the list back empty."""
+    """The stage's graphics as saved: {'layers': [{id, name, on, sha256, w, h, alpha, at, and from /live's editor place,
+    text, look}], 'of', 'sha256'}. None saved = no layers. A record that cannot be read raises: read as "no graphics",
+    the next save would write the list back empty."""
     try:
         st = json.loads(gfx_paths(stage)[0].read_text())
     except FileNotFoundError:
@@ -2203,14 +2231,17 @@ def gfx_load(stage):
         raise ClipError(f'อ่านรายการกราฟิกของเวที {stage} ไม่ได้ ({type(e).__name__}) แจ้งผู้ดูแลก่อนแก้กราฟิกของเวทีนี้')
     if not isinstance(st, dict) or not isinstance(st.get('layers'), list) or not all(
             isinstance(x, dict) and isinstance(x.get('id'), str) and CLIP_ID_RE.match(x['id']) and isinstance(x.get('on'), bool)
-            and isinstance(x.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', x['sha256']) for x in st['layers']):
+            and isinstance(x.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', x['sha256'])
+            and (x.get('place') is None or gfx_place(x['place'])) for x in st['layers']):
         raise ClipError(f'รายการกราฟิกของเวที {stage} บนดิสก์ผิดรูป แจ้งผู้ดูแลก่อนแก้กราฟิกของเวทีนี้')
     return st
 
 
 def gfx_of(logo, layers):
-    """What a drawn picture was drawn from: the logo (file, corner, size) and the ticked graphics in order."""
-    return [logo and [logo['sha256'], logo['corner'], logo['size']], [[x['id'], x['sha256']] for x in layers if x.get('on')]]
+    """What a drawn picture was drawn from: the logo (file, corner, size) and the ticked graphics in order, each with its
+    place when it has one."""
+    return [logo and [logo['sha256'], logo['corner'], logo['size']],
+            [[x['id'], x['sha256'], *([x['place']] if x.get('place') else [])] for x in layers if x.get('on')]]
 
 
 def gfx_conf(stage):
@@ -2273,9 +2304,10 @@ def gfx_stale(stage):
             'บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
 
 
-def gfx_compose_cmd(logo, files, out):
+def gfx_compose_cmd(logo, files, out, places=()):
     """ffmpeg drawing what goes over the picture into ONE transparent CANVAS_W x CANVAS_H PNG: the ticked graphics in
-    their order, each fitted whole into the frame and centred (a 16:9 file fills it), then the logo on top by
+    their order, each fitted whole into the frame and centred (a 16:9 file fills it) or, where places (one per file) says
+    so, at its own size and place (gfx_place), then the logo on top by
     logo_filter's own arithmetic. format=rgb: the overlay keeps the alpha it is handed (measured on 9.1: empty stays
     0,0,0,0 and a 50 % band stays 127; drawn over a picture it is the layers overlaid one by one but for 0.2 % of the
     values, at edges)."""
@@ -2284,8 +2316,10 @@ def gfx_compose_cmd(logo, files, out):
     chain, last = [], '0:v'
     for i, f in enumerate(files, 1):
         cmd += ['-i', str(f)]
-        chain.append(f'[{i}:v]scale={CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=decrease[g{i}];'
-                     f'[{last}][g{i}]overlay=x=(W-w)/2:y=(H-h)/2:format=rgb[o{i}]')
+        at = places[i - 1] if places else None
+        size, x, y = ((f'w={round(CANVAS_W * at["size"] / 100)}:h=-1', f'(W-w)*{at["x"]}/100', f'(H-h)*{at["y"]}/100') if at
+                      else (f'{CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=decrease', '(W-w)/2', '(H-h)/2'))
+        chain.append(f'[{i}:v]scale={size}[g{i}];[{last}][g{i}]overlay=x={x}:y={y}:format=rgb[o{i}]')
         last = f'o{i}'
     if logo:
         n = len(files) + 1
@@ -2315,7 +2349,7 @@ def gfx_build(stage, layers, logo):
     """Draw the stage's picture from this logo (None: no logo) and these layers into a temporary file, the encoder's
     rules applied to it as to an upload (png_check). -> (file, its sha256). Runs ffmpeg: never under RESTREAM_LOCK.
     A ticked graphic whose file is gone or changed raises; nothing is changed by a build that fails."""
-    files = []
+    files, places = [], []
     for x in layers:
         if x.get('on'):
             f = gfx_paths(stage, x['id'])[0]
@@ -2326,9 +2360,10 @@ def gfx_build(stage, layers, logo):
             if not ok:
                 raise ClipError(f'ไฟล์กราฟิก "{x.get("name")}" บนดิสก์หายหรือไม่ตรงกับที่อัปโหลดไว้ ลบชิ้นนี้แล้วอัปโหลดใหม่')
             files.append(f)
+            places.append(gfx_place(x.get('place')))
     GFX.mkdir(parents=True, exist_ok=True)
     tmp = GFX / f'.{stage}.{uuid.uuid4().hex[:8]}.png'
-    gfx_render(gfx_compose_cmd(logo, files, tmp), tmp, 'ประกอบภาพกราฟิก')
+    gfx_render(gfx_compose_cmd(logo, files, tmp, places), tmp, 'ประกอบภาพกราฟิก')
     try:
         raw = tmp.read_bytes()
         w, h, alpha = png_check(raw, GFX_MAX_PX, 'กราฟิก')
@@ -2440,7 +2475,8 @@ def gfx_view(stage):
     try:
         with RESTREAM_LOCK:     # (never between gfx_commit's two renames)
             st = gfx_load(stage)
-        v['layers'] = [{k: x.get(k) for k in ('id', 'name', 'on', 'w', 'h', 'alpha', 'at')} for x in st['layers']]
+        v['layers'] = [{**{k: x.get(k) for k in ('id', 'name', 'on', 'w', 'h', 'alpha', 'at')},
+                        **{k: x[k] for k in ('place', 'text', 'look') if x.get(k)}} for x in st['layers']]
         v['rev'] = str(st.get('sha256') or '')[:12] or None
     except (ClipError, BadRequest) as e:
         v['error'] = str(e)
@@ -2448,8 +2484,11 @@ def gfx_view(stage):
 
 
 def save_gfx(stage, body):
-    """A stage's graphics (LOGO_GFX). {data, name}: one more full-frame PNG, unticked - an upload alone never reaches the
-    air. {id, on}: tick it on or off. {id, remove}: take it away. Every change redraws the stage's one picture with the
+    """A stage's graphics (LOGO_GFX). {data, name}: one more PNG, unticked unless on says so - an upload alone
+    never reaches the air; it fills the frame unless a place comes with it (gfx_place). {id, on}: tick it on or off. {id, remove}: take it away.
+    {id, place}: move or resize it. {id, data}: another picture for it, its tick, place and turn in the list kept. text
+    and look (/live's editor draws a bar from words): kept beside the picture so that the page can open them again, never
+    drawn by the server. Every change redraws the stage's one picture with the
     real ffmpeg before anything is written, so what cannot be drawn is refused now, not on air; and it may be made while
     logo channels are sending - their encoder reads the new picture within seconds."""
     if not LOGO_GFX:
@@ -2462,10 +2501,17 @@ def save_gfx(stage, body):
                 st, logo = gfx_load(stage), logo_own(stage, missing_ok=True)
             layers = [dict(x) for x in st['layers']]
             data, lid = body.get('data'), body.get('id')
+            cur = next((x for x in layers if x['id'] == lid), None)
+            if not cur and (data is None or lid is not None):
+                raise BadRequest('ไม่พบกราฟิกนี้ อาจถูกลบไปแล้ว โหลดหน้าใหม่')
+            place = gfx_place(body.get('place'))
+            if body.get('place') is not None and not place:
+                raise BadRequest(f'ตำแหน่งหรือขนาดของกราฟิกไม่ถูกต้อง (ขนาด {GFX_SIZE[0]} ถึง {GFX_SIZE[1]} % ของความกว้างภาพ)')
             if data is not None:
-                if len(layers) >= GFX_MAX_LAYERS:
+                if not cur and len(layers) >= GFX_MAX_LAYERS:
                     raise BadRequest(f'เวทีหนึ่งมีกราฟิกได้ไม่เกิน {GFX_MAX_LAYERS} ชิ้น ลบชิ้นที่ไม่ใช้ก่อน')
-                name = re.sub(r'[\x00-\x1f\x7f]', '', str(body.get('name') or '')).strip()[:40]
+                # (half an emoji, cut by a page's slice(0, 40), cannot be written as UTF-8: the save would fail on every try)
+                name = re.sub(r'[\x00-\x1f\x7f\ud800-\udfff]', '', str(body.get('name') or (cur or {}).get('name') or '')).strip()[:40]
                 if not name:
                     raise BadRequest('ตั้งชื่อกราฟิกก่อน (เช่น "แถบชื่อรายการ")')
                 try:
@@ -2483,20 +2529,29 @@ def save_gfx(stage, body):
                 made += [png, thumb]
                 png.write_bytes(raw)       # (not in the record yet: nothing reads it until the commit below names it)
                 gfx_render(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-y', '-i', str(png),
-                                          '-vf', 'scale=480:270:force_original_aspect_ratio=decrease', '-frames:v', '1',
+                                          '-vf', 'scale=960:540:force_original_aspect_ratio=decrease', '-frames:v', '1',
                                           '-update', '1', str(thumb)], thumb, 'วาดกราฟิกนี้')
                 opaque = alpha and gfx_opaque(png)      # (a file with an alpha channel whose every pixel is solid covers just as much)
-                layers.append({'id': lid, 'name': name, 'on': False, 'sha256': hashlib.sha256(raw).hexdigest(), 'w': w, 'h': h,
-                               'alpha': alpha and not opaque, 'at': time.time()})
-                note = ' · '.join(filter(None, [
+                new = {'id': lid, 'name': name, 'on': cur['on'] if cur else body.get('on') is True, 'sha256': hashlib.sha256(raw).hexdigest(), 'w': w, 'h': h,
+                       'alpha': alpha and not opaque, 'at': time.time()}
+                place = place or (cur or {}).get('place')
+                if place:
+                    new['place'] = place
+                if body.get('text'):
+                    new.update(text=re.sub(r'[\x00-\x09\x0b-\x1f\x7f\ud800-\udfff]', '', str(body['text']))[:200],
+                               look=re.sub(r'[^a-z]', '', str(body.get('look') or ''))[:12])
+                if cur:      # (a new id, so a new file: the old one is whole on disk until the record stops naming it)
+                    layers[layers.index(cur)], gone = new, cur['id']
+                else:
+                    layers.append(new)
+                # (one that was placed was placed by eye, over the picture: nothing to warn about)
+                note = None if place else ' · '.join(filter(None, [
                     'ไฟล์นี้ไม่มีพื้นโปร่งใส: เปิดแล้วจะบังภาพเวทีทั้งหมดในส่วนที่ไฟล์คลุม' if not alpha else
                     'ไฟล์นี้มีช่องโปร่งใสแต่ทุกพิกเซลทึบ: เปิดแล้วจะบังภาพเวทีทั้งหมดในส่วนที่ไฟล์คลุม' if opaque else None,
                     None if w * CANVAS_H == h * CANVAS_W else f'ไฟล์นี้ {w}x{h} ไม่ใช่สัดส่วน 16:9: จะถูกย่อ/ขยายให้พอดีจอแล้ววางกลางภาพ'])) or None
-                did = f'เพิ่มกราฟิก "{name}" ({w}x{h}) ยังไม่เปิด'
+                did = (f'เปลี่ยนภาพของกราฟิก "{name}" ({w}x{h})' if cur else
+                       f'เพิ่มกราฟิก "{name}" ({w}x{h}) ' + ('และเปิดเลย' if new['on'] else 'ยังไม่เปิด'))
             else:
-                cur = next((x for x in layers if x['id'] == lid), None)
-                if not cur:
-                    raise BadRequest('ไม่พบกราฟิกนี้ อาจถูกลบไปแล้ว โหลดหน้าใหม่')
                 if body.get('remove') is True:
                     layers.remove(cur)
                     gone = cur['id']
@@ -2504,6 +2559,9 @@ def save_gfx(stage, body):
                 elif isinstance(body.get('on'), bool):
                     cur['on'] = body['on']
                     did = f'{"เปิด" if cur["on"] else "ปิด"}กราฟิก "{cur.get("name")}"'
+                elif place:
+                    cur['place'] = place
+                    did = f'ย้าย/ย่อขยายกราฟิก "{cur.get("name")}"'
                 else:
                     raise BadRequest('คำสั่งกราฟิกไม่ถูกต้อง')
             tmp, sha = gfx_build(stage, layers, logo)
@@ -4081,6 +4139,7 @@ def show_thumb_sig(sid, did):
 
 def show_view(x, dests, now):
     by_id = {d['id']: d for d in dests}
+    sigs = {i: s for i in x.get('dests') or [] if (s := show_thumb_sig(x['id'], i))}
     return {'id': x['id'], 'name': x.get('name'), 'dests': list(x.get('dests') or []), 'title': x.get('title') or '',
             'caption': x.get('caption') or '', 'start_at': x.get('start_at'), 'end_at': x.get('end_at'),
             'state': show_state(x, now), 'text': x.get('text'), 'at': x.get('at'), 'started_at': x.get('started_at'),
@@ -4092,7 +4151,8 @@ def show_view(x, dests, now):
                     for i, v in (x.get('per') or {}).items()},
             'events': {i: {'id': e.get('id'), 'link': f'https://youtu.be/{e["id"]}' if e.get('id') else None,
                            'thumb': bool(e.get('thumb'))} for i, e in (x.get('events') or {}).items()},
-            'thumbs': [i for i in x.get('dests') or [] if show_thumb_sig(x['id'], i)],
+            'thumbs': list(sigs), 'thumb_sigs': sigs,       # (the sig: a picture changed on another page is asked for again)
+            'thumb_errors': [w for i in x.get('dests') or [] if (w := WARNINGS.get(f'showthumb:{(by_id.get(i) or {}).get("broadcast")}'))],
             'sync_error': x.get('sync_error'), 'ready': dict(SHOW_READY.get(x['id']) or {})}
 
 
@@ -4625,13 +4685,15 @@ def show_sync(sid, check=False):
 
 
 def show_thumb_now(stage, name, bid, path):
-    """A thumbnail onto a broadcast that exists (one made at backstage): said either way, never fatal to the push."""
+    """A thumbnail onto a broadcast that exists (one made at backstage): said either way, never fatal to the push.
+    -> why YouTube did not take it, or None"""
     try:
         yt_thumb(bid, path)
         rs_event(stage, name, f'ตั้งภาพปกบน YouTube แล้ว https://youtu.be/{bid}')
     except YTError as e:
-        rs_event(stage, name, f'ตั้งภาพปกบน YouTube ไม่ได้: {e}')
-        set_warning(f'showthumb:{bid}', f'"{name}": ตั้งภาพปกบน YouTube ไม่ได้: {e}')
+        rs_event(stage, name, str(e))
+        set_warning(f'showthumb:{bid}', f'"{name}": {e}')
+        return str(e)
     else:
         set_warning(f'showthumb:{bid}', None)
 
@@ -4671,12 +4733,12 @@ def show_thumb(stage, sid, body):
     tmp.write_bytes(raw)
     tmp.replace(path)
     d = show_member(stage, did) or {}
-    bid = (d.get('yt_broadcast') or {}).get('id')
+    bid, why = (d.get('yt_broadcast') or {}).get('id'), None
     if x.get('live') and bid and not ((x.get('events') or {}).get(did) or {}).get('id'):
-        show_thumb_now(stage, d.get('name'), bid, path)     # in backstage / on air with a broadcast made at backstage
+        why = show_thumb_now(stage, d.get('name'), bid, path)     # in backstage / on air with a broadcast made at backstage
     else:
         show_sync(sid)      # made ahead: it goes up now (or when it is made)
-    return {'ok': True}
+    return {'ok': True, 'note': f'"{d.get("name")}": เก็บภาพปกไว้แล้ว แต่ยังไม่ขึ้น YouTube: {why}' if why else None}
 
 
 def show_end(stage, x, reason, by, now):
@@ -7978,11 +8040,12 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     return self.send(404, 'no built-in logo')
             if len(parts) == 3 and parts[0] == 'logo' and NAME_RE.match(parts[1]) and (
-                    parts[2] in ('preview.png', 'live.jpg') or (LOGO_GFX and (parts[2] == 'gfx.png' or re.fullmatch(r'g-[0-9a-f]{32}\.png', parts[2])))):
+                    parts[2] in ('preview.png', 'logo.png', 'live.jpg') or (LOGO_GFX and (parts[2] == 'gfx.png' or re.fullmatch(r'g-[0-9a-f]{32}\.png', parts[2])))):
                 try:
                     # gfx.png: the stage's drawn picture, what the encoder lays over the stage's; g-<id>.png: one graphic, small
                     raw = (logo_live(parts[1]) if parts[2] == 'live.jpg' else gfx_paths(parts[1])[1].read_bytes() if parts[2] == 'gfx.png'
                            else gfx_paths(parts[1], parts[2][2:-4])[1].read_bytes() if parts[2].startswith('g-')
+                           else logo_paths(parts[1])[0].read_bytes() if parts[2] == 'logo.png'      # as uploaded
                            else logo_paths(parts[1])[2].read_bytes())
                 except FileNotFoundError:
                     return self.send(404, 'no logo')
@@ -8118,6 +8181,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(rest) == 3 and rest[0] == 'dest' and rest[2] == 'delete' and CLIP_ID_RE.match(rest[1]):
             delete_restream_dest(stage, rest[1])
             return {'ok': True}
+        if len(rest) == 3 and rest[0] == 'dest' and rest[2] == 'logo' and CLIP_ID_RE.match(rest[1]):
+            return tick_logo(stage, rest[1], body.get('on'))
         if rest == ['pin']:
             return {'ok': True}   # the page checks a typed PIN before keeping it
         if rest == ['logo']:

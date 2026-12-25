@@ -30,11 +30,21 @@
   button.big { width:100%; padding:16px; font-size:19px } button.live { background:var(--live); border-color:var(--live); color:#fff }
   :focus-visible { outline:3px solid #8fc0ff; outline-offset:2px }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px } [hidden] { display:none !important }
-  .dim { color:var(--dim); font-size:14px } .err { color:#ffb0a8; white-space:pre-wrap; margin-top:8px } .err:empty { display:none }
+  .dim { color:var(--dim); font-size:14px } .warn { color:var(--warn); font-size:14px } .err { color:#ffb0a8; white-space:pre-wrap; margin-top:8px } .err:empty { display:none }
   video { width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; display:block }
   .dest { display:flex; gap:12px; align-items:center; padding:11px 12px; border:1px solid var(--line); border-radius:8px; margin-top:8px; cursor:pointer }
   .dest input { width:20px; height:20px; flex:none } .dest span { min-width:0; overflow-wrap:anywhere } .dest em { font-style:normal; font-size:13px; color:var(--dim); display:block }
   .dest em.pub { color:var(--warn) } .dest em.good { color:var(--ok) } .dest em.bad { color:#ffb0a8 } .dest a { color:#8fc0ff; margin-left:auto; font-size:14px; white-space:nowrap }
+  button.s { padding:7px 11px; font-size:14px }
+  #screen { position:relative; isolation:isolate; overflow:hidden; border-radius:8px; scroll-margin-top:110px }
+  #over { position:absolute; inset:0; pointer-events:none; user-select:none; -webkit-user-select:none } #over img { position:absolute; height:auto; max-width:none }
+  #over.ghost { opacity:.35 } #over.edit { pointer-events:auto; touch-action:none; cursor:move } #over.solid { background:#3a3f47 }
+  #draft { outline:2px dashed #8fc0ff; outline-offset:2px }
+  .item { cursor:default; flex-wrap:wrap } .item > span:first-of-type { flex:1 1 130px } .item img { width:80px; height:45px; object-fit:contain; background:#3a3f47; border-radius:4px; flex:none }
+  .btns { display:flex; gap:6px; margin-left:auto } .chip { display:inline-flex; gap:8px; align-items:center; border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer }
+  .chip input { width:18px; height:18px; flex:none; margin:0 } .chip:has(:disabled) { opacity:.55; cursor:default }
+  #edit { border:1px solid var(--accent); border-radius:8px; padding:14px; margin-top:10px } #edit input[type=range] { width:100%; height:28px; margin:0; accent-color:var(--accent) }
+  #cover { height:81px; width:144px; object-fit:contain; background:#000; border-radius:6px }
   dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:20px; max-width:480px; width:calc(100% - 32px) }
   dialog::backdrop { background:rgba(0,0,0,.65) } dialog h3 { margin:0 0 8px } dialog p { white-space:pre-line; margin:0 0 14px; overflow-wrap:anywhere }
 </style>
@@ -54,8 +64,29 @@
       <div class="dim" id="pullText" style="margin-top:10px"></div>
     </section>
     <section>
-      <video id="v" muted playsinline autoplay></video>
+      <div id="screen"><video id="v" muted playsinline autoplay></video><div id="over"><div id="laid"></div><img id="draft" alt="" draggable="false" hidden></div></div>
       <div class="row"><button id="mute">เปิดเสียง</button><span class="dim" id="vText">ยังไม่มีภาพ</span></div>
+    </section>
+    <section id="look">
+      <h2><span id="lookH"></span></h2>
+      <div id="lookText"></div>
+      <div id="items"></div>
+      <div class="row" id="adds" hidden><button class="s" id="addPic">+ ใส่รูป</button><button class="s" id="addWords">+ ใส่ข้อความ</button><span class="dim" id="addsFull"></span></div>
+      <div id="edit" hidden>
+        <b id="edH"></b> <span class="dim" id="edHint"></span>
+        <div id="edWords"><label class="f" for="edText">ข้อความ (ขึ้นบรรทัดใหม่ได้ ไม่เกิน 3 บรรทัด)</label><textarea id="edText" rows="2" maxlength="200"></textarea>
+          <div class="row" id="edLook" role="radiogroup" aria-label="สีของแถบข้อความ"></div></div>
+        <div class="row" id="edCorner" role="radiogroup" aria-label="มุมของโลโก้"></div>
+        <label class="f" for="edSize" id="edSizeL"></label><input type="range" id="edSize">
+        <div id="edPlace"><label class="f" for="edX">ซ้าย ↔ ขวา</label><input type="range" id="edX" min="0" max="100" step="0.1">
+          <label class="f" for="edY">บน ↕ ล่าง</label><input type="range" id="edY" min="0" max="100" step="0.1"></div>
+        <div class="row"><button class="go" id="edSave"></button><button id="edKeep">เก็บไว้ก่อน ยังไม่แสดง</button>
+          <button id="edFile">เปลี่ยนไฟล์</button><button id="edNo">ยกเลิก</button></div>
+      </div>
+      <div id="lookOn"><label class="f" id="lookOnL"></label><div class="row" id="ticks" style="margin-top:0"></div></div>
+      <input type="file" id="lookFile" accept="image/png,image/jpeg,image/webp" hidden>
+      <a class="dim" id="lookReal" target="_blank" rel="noopener" hidden>ดูภาพที่ส่งออกจริงตอนนี้ (ภาพนิ่ง)</a>
+      <div class="dim" id="lookSaid" style="margin-top:8px"></div><div class="err" id="lookMsg"></div>
     </section>
   </div>
   <div>
@@ -63,6 +94,10 @@
       <h2><i id="n2">2</i> ชื่อไลฟ์และช่องที่จะออก</h2>
       <label class="f" for="title">ชื่อไลฟ์</label><input type="text" id="title" maxlength="100" placeholder="ชื่อที่คนดูเห็น">
       <label class="f" for="caption">แคปชั่น (ไม่ใส่ก็ได้)</label><textarea id="caption" rows="3"></textarea>
+      <label class="f">ภาพปก (ไม่ใส่ก็ได้)</label>
+      <div class="row" style="margin-top:0"><img id="cover" alt="ภาพปกที่จะใช้" hidden><button class="s" id="coverPick"></button><button class="s" id="coverDrop">เอาออก</button></div>
+      <input type="file" id="coverFile" accept="image/png,image/jpeg,image/webp" hidden>
+      <div id="coverText" style="margin-top:6px"></div><div class="err" id="coverMsg"></div>
       <label class="f">ออกช่องไหนบ้าง</label><div id="dests"></div>
     </section>
     <section id="s3">
@@ -88,19 +123,20 @@ const clock = (t) => new Intl.DateTimeFormat('th-TH-u-ca-gregory', { timeZone: '
 const long = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
 const API = ['ytapi', 'fbapi'];   // destinations this server makes the live for; the others push as soon as backstage opens
 const HIDDEN = /ถูกเปลี่ยนเป็น/;   // yt_hold_watch: someone made the live less public in YouTube Studio
-let st = null, stale = false, pin = null, busy = '', picked = null, drawn = '';
+let st = null, stale = false, pin = null, busy = '', aside = '', picked = null, drawn = '';
 
-async function api(path, body) {
-  const ctl = body === undefined ? new AbortController() : null, timer = ctl && setTimeout(() => ctl.abort(), 10000);
+async function api(path, body, ms = body === undefined ? 10000 : 0) {      // ms: give up after; 0 = wait for the answer
+  const ctl = new AbortController(), timer = ms && setTimeout(() => ctl.abort(), ms);
   let r;
-  try { r = await fetch(ORIGIN + path, body === undefined ? { signal: ctl.signal } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+  try { r = await fetch(ORIGIN + path, body === undefined ? { signal: ctl.signal } : { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
   catch (e) { throw new Error('ติดต่อเซิร์ฟเวอร์ไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองใหม่'); }
   finally { clearTimeout(timer); }
   const data = await r.json().catch(() => { throw new Error(`เซิร์ฟเวอร์ตอบผิดปกติ (HTTP ${r.status})`); });
   if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { pin: !!data.pin });
   return data;
 }
-function ask(head, text, yes, opt = {}) {
+async function ask(head, text, yes, opt = {}) {
+  while ($('ask').open) await new Promise((ok) => $('ask').addEventListener('close', ok, { once: true }));      // one question at a time: an answer is to one of them
   $('askH').textContent = head; $('askP').textContent = text; $('askYes').textContent = yes;
   $('askYes').className = opt.red ? 'live' : 'go'; $('askPin').hidden = !opt.pin; $('askPin').value = '';
   const d = $('ask'); d.returnValue = ''; d.showModal(); (opt.pin ? $('askPin') : $('askNo')).focus();
@@ -108,13 +144,13 @@ function ask(head, text, yes, opt = {}) {
 }
 $('askNo').onclick = () => $('ask').close('');
 // The PIN stays in this page's memory only (a shared machine's restored tab asks again), and only once the server took it.
-async function post(path, body) {
+async function post(path, body, ms) {
   if (!pin) {
     const p = await ask('ใส่ PIN', 'ใส่ครั้งเดียวต่อการเปิดหน้านี้ ขอ PIN ได้จากผู้ดูแลระบบ', 'ตกลง', { pin: true });
     if (!p) throw new Error('ยังไม่ได้ใส่ PIN จึงยังไม่ได้ทำอะไร');
     await api('/api/relay/pin', { pin: p }); pin = p;
   }
-  try { return await api(path, { ...body, pin }); } catch (e) { if (e.pin) pin = null; throw e; }
+  try { return await api(path, { ...body, pin }, ms); } catch (e) { if (e.pin) pin = null; throw e; }
 }
 async function act(name, msg, fn) {      // one thing at a time; what went wrong stays on screen until the next press
   if (busy) return;
@@ -122,6 +158,14 @@ async function act(name, msg, fn) {      // one thing at a time; what went wrong
   try { await fn(); } catch (e) { $(msg).textContent = e.message; }
   busy = ''; await load();
 }
+// The cover, the logo and the graphics: one at a time too, but an upload that takes a minute must never hold GO LIVE, a new link or the end.
+async function side(name, msg, fn) {
+  if (held()) { $(msg).textContent = 'กำลังทำอย่างอื่นอยู่ รอสักครู่แล้วลองใหม่'; return; }
+  aside = name; $(msg).textContent = ''; draw();
+  try { await fn(); } catch (e) { $(msg).textContent = e.message; }
+  aside = ''; await load();
+}
+const held = () => !!(busy || aside || stale);
 
 // ---- what is going on, from /api/state ----
 const stage = () => (st && st.restream.stages[st.relay.stage]) || { dests: [], shows: [] };
@@ -129,7 +173,10 @@ const run = () => st && st.relay.sources.find((s) => !['idle', 'failed'].include
 const pic = () => !!(st && (st.streams.find((s) => s.name === st.relay.stage) || {}).receiving);
 const now = () => stage().shows.find((x) => x.state === 'live' || x.state === 'backstage');
 const dest = (id) => stage().dests.find((d) => d.id === id);
-const loose = () => { const x = now(); return stage().dests.filter((d) => ['connecting', 'streaming', 'stalled', 'retrying', 'waiting'].includes(d.status) && !(x && x.dests.includes(d.id))); };
+const sending = (d) => ['connecting', 'streaming', 'stalled', 'retrying', 'waiting'].includes(d.status);
+const loose = () => { const x = now(); return stage().dests.filter((d) => sending(d) && !(x && x.dests.includes(d.id))); };
+const mine = () => stage().shows.find((y) => y.name === SET && !y.start_at);      // the set this page saves into
+const word = () => st.restream.gfx ? 'โลโก้/กราฟิก' : 'โลโก้';
 function sees(d) {
   if (!API.includes(d.kind)) return ['pub', 'ช่องแบบใส่ key: สัญญาณออกไปทันทีที่กดเตรียมไลฟ์'];
   return { public: ['pub', 'สาธารณะ ทุกคนเห็น'], unlisted: ['', 'เฉพาะคนที่มีลิงก์'] }[d.privacy] || ['', 'ส่วนตัว คนดูทั่วไปไม่เห็น (ใช้ซ้อม)'];
@@ -178,32 +225,249 @@ function draw() {
     const line = !x ? [c, w] : went ? (x.rehearsed.includes(d.id) ? ['', 'ซ้อม ไม่เผยแพร่'] : d.status === 'streaming' ? ['good', x.golive_unconf.includes(d.id) ? 'สั่งแล้ว รอ YouTube ยืนยัน' : 'ออกอากาศแล้ว'] : ['bad', `ส่งไม่ต่อเนื่อง: ${d.text || d.status}`])
       : rd ? [rd.ok && !HIDDEN.test(rd.why) ? 'good' : 'bad', rd.ok && !HIDDEN.test(rd.why) ? `พร้อม · ${rd.why}` : rd.why] : ['', 'กำลังต่อ'];
     const link = x && /^https:\/\//.test(d.link || '') ? `<a href="${esc(d.link)}" target="_blank" rel="noopener noreferrer">เปิดดู ↗</a>` : '';
-    return `<label class="dest">${x ? '' : `<input type="checkbox" data-d="${esc(d.id)}" ${picked.has(d.id) ? 'checked' : ''}>`}<span>${esc(d.name)}<em class="${line[0]}">${esc(line[1])}</em></span>${link}</label>`;
+    return `<label class="dest">${x ? '' : `<input type="checkbox" data-d="${esc(d.id)}" ${picked.has(d.id) ? 'checked' : ''}>`}<span>${esc(d.name)}<em class="${line[0]}">${esc(line[1])}</em>${d.logo ? `<em>ใส่${word()}</em>` : ''}</span>${link}</label>`;
   }).join('') || '<div class="dim">ยังไม่มีช่องให้เลือก ให้ผู้ดูแลเพิ่มที่หน้าตั้งค่าละเอียด</div>';
   if (rows !== drawn) {      // (not redrawn under a finger that is about to tick)
     drawn = rows; $('dests').innerHTML = rows;
     $('dests').querySelectorAll('[data-d]').forEach((b) => b.onchange = () => { b.checked ? picked.add(b.dataset.d) : picked.delete(b.dataset.d); draw(); });
   }
 
+  const chosen = S.dests.filter((d) => picked.has(d.id));
+  let over = false;      // is there anything to lay over the picture? (a fault in these two parts must not take GO LIVE down with it)
+  try { over = laid().some((i) => i.on); drawCover(x, x ? members : chosen); drawLook(x, x ? members : chosen); }
+  catch (e) { console.error(e); $('lookMsg').textContent = `แสดงส่วนภาพปกหรือ${word()}ไม่ได้: ${e.message}`; }
+
   // 3 go
-  const others = loose(), chosen = S.dests.filter((d) => picked.has(d.id));
+  const others = loose();
   const why = stale || off ? '' : !has ? 'รอภาพจากข้อ 1 ก่อน' : !$('title').value.trim() ? 'ใส่ชื่อไลฟ์ก่อน' : !chosen.length ? 'เลือกช่องอย่างน้อยหนึ่งช่อง'
-    : others.length ? `มีช่องส่งอยู่จากหน้าตั้งค่าละเอียด (${others.map((d) => d.name).join(', ')}) หยุดที่หน้านั้นก่อน` : '';
+    : others.length ? `มีช่องส่งอยู่จากหน้าตั้งค่าละเอียด (${others.map((d) => d.name).join(', ')}) หยุดที่หน้านั้นก่อน`
+    : ed ? `กำลังแก้${word()}ค้างอยู่ (ใต้จอภาพ) บันทึกหรือยกเลิกก่อน`
+    : !over && chosen.some((d) => d.logo) ? `ติ๊กใส่${word()}ไว้ แต่ยังไม่มีอะไรให้ใส่ (ใต้จอภาพ) เพิ่มก่อน หรือเอาติ๊กออก` : '';
   $('n3').className = air ? 'ok' : '';
-  $('prep').hidden = !!x; $('prep').disabled = !!busy || stale || !!off || !!why;
+  $('prep').hidden = !!x; $('prep').disabled = held() || !!off || !!why;
   $('prep').textContent = busy === 'prep' ? 'กำลังเตรียม…' : 'เตรียมไลฟ์ (ยังไม่ออกอากาศ)';
   $('golive').hidden = !(back || (air && left.length)); $('golive').disabled = !!busy || stale || !ready || !has;
   $('golive').textContent = busy === 'golive' ? 'กำลังขึ้นไลฟ์…' : air ? 'GO LIVE ช่องที่เหลือ' : 'GO LIVE';
   $('end').hidden = !x; $('end').disabled = !!busy || stale; $('end').textContent = air ? 'จบไลฟ์' : 'ยกเลิก ไม่ขึ้นไลฟ์แล้ว';
   $('goText').textContent = x ? (back ? 'ดูภาพให้เรียบร้อย ปุ่มแดงกดได้เมื่อทุกช่องขึ้นว่าพร้อม' : 'เปลี่ยนลิงก์ในข้อ 1 ได้ตลอดโดยไม่ต้องจบไลฟ์ คนดูใช้ลิงก์เดิม')
     : why || ['กดแล้วได้ดูก่อน ภาพยังไม่ออก', chosen.some((d) => d.kind === 'ytapi' && d.privacy === 'public') ? 'YouTube จะขึ้นชื่อไลฟ์ไว้ว่า "กำลังจะมาถึง"' : '',
-      chosen.some((d) => d.logo) ? `ติดโลโก้: ${chosen.filter((d) => d.logo).map((d) => d.name).join(', ')}` : ''].filter(Boolean).join(' · ');
+      chosen.some((d) => d.logo) ? `ใส่${word()}: ${chosen.filter((d) => d.logo).map((d) => d.name).join(', ')}` : over ? `ไม่ใส่${word()}` : ''].filter(Boolean).join(' · ');
 
   const up = S.shows.filter((y) => y.start_at && !['live', 'backstage', 'idle'].includes(y.state));
   $('sched').hidden = !up.length;
   $('schedList').innerHTML = up.map((y) => `<div class="dest" style="cursor:default"><span>${esc(y.name)}<em>${esc(clock(y.start_at))}${y.golive === 'auto' ? ' · ขึ้นไลฟ์เอง ไม่รอคนกด' : ''} · ${esc(y.dests.map((i) => (dest(i) || {}).name || 'ช่องที่ถูกลบ').join(', '))}</em></span></div>`).join('');
   player();
 }
+
+// ---- the cover, the logo and the graphics ----
+const readUrl = (blob) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => no(new Error('อ่านไฟล์ไม่ได้')); r.readAsDataURL(blob); });
+const b64 = (src) => src.split(',')[1] || '';
+// A chosen picture as the server takes it -> { src: data URL, w, h }. Drawn again here, smaller if it has to be: whatever the
+// browser can open leaves as a plain 8-bit PNG (or JPEG) in the screen's colours - no "save it again without interlacing".
+// asIs: a PNG or JPEG (by its bytes: a .jpg off the web is often WebP) that is small enough already goes up untouched.
+async function fit(file, px, mb, type, asIs) {
+  const src = await readUrl(file), img = new Image();
+  await new Promise((ok, no) => { img.onload = ok; img.onerror = () => no(new Error('เปิดไฟล์นี้ไม่ได้ ใช้ไฟล์ภาพ PNG หรือ JPG')); img.src = src; });
+  const W = img.naturalWidth, H = img.naturalHeight;
+  if (asIs && /^(\/9j\/|iVBORw0KGgo)/.test(b64(src)) && file.size <= mb * 1048576) return { src, w: W, h: H };
+  for (let k = Math.min(1, px / Math.max(W, H)); k * Math.max(W, H) >= 16; k *= 0.8) {
+    const c = document.createElement('canvas'), w = c.width = Math.round(W * k), h = c.height = Math.round(H * k);
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    const out = c.toDataURL(type, 0.92);
+    if (b64(out).length * 3 / 4 <= mb * 1048576) return { src: out, w, h };
+  }
+  throw new Error(`ไฟล์นี้ใช้ไม่ได้ (${W}x${H}) ลองไฟล์อื่น`);
+}
+
+// The cover: one picture, given to every YouTube channel of the set (the server keeps a copy per channel).
+let cover;      // chosen here for the next live: undefined = the one saved with the set, null = taken off, else its data URL
+const saved = (y) => { const i = y && y.thumbs[0]; return i ? `${ORIGIN}/show-thumb/${y.id}/${i}?v=${encodeURIComponent(y.thumb_sigs[i])}` : ''; };
+function drawCover(x, out) {
+  const src = x || cover === undefined ? saved(x || mine()) : cover || '', yt = out.some((d) => d.kind === 'ytapi'), bad = !x ? [] : [...x.thumb_errors, ...(/ภาพปก/.test(x.sync_error) ? [x.sync_error] : [])];
+  const keyed = out.filter((d) => !API.includes(d.kind));
+  $('cover').hidden = !src;
+  if (src && $('cover').getAttribute('src') !== src) $('cover').src = src;
+  $('coverPick').textContent = aside === 'cover' ? 'กำลังส่งภาพปก…' : src ? 'เปลี่ยนภาพปก' : 'เลือกภาพปก';
+  $('coverPick').disabled = held() || !!(x && !yt);
+  $('coverDrop').hidden = !src || !!x; $('coverDrop').disabled = held();      // (YouTube has no way to take one off a live)
+  const last = src && !x && cover === undefined && yt;      // yesterday's cover must not go out on today's live unseen
+  $('coverText').className = bad.length ? 'err' : last ? 'warn' : 'dim';
+  $('coverText').textContent = bad.join('\n') || (out.length && !yt ? 'ตั้งได้เฉพาะช่อง YouTube ที่เชื่อมบัญชีไว้ ช่องที่เลือกไม่มีช่องแบบนั้น' : [last ? 'ภาพนี้มาจากรอบก่อน จะขึ้นรอบนี้ด้วย ถ้าไม่ใช้ให้เปลี่ยนหรือเอาออก' : src && !x ? 'ขึ้น YouTube ตอนกดเตรียมไลฟ์' : x ? 'เปลี่ยนได้แม้ออกอากาศอยู่' : 'แนวนอน 16:9 ไฟล์ใหญ่ระบบย่อให้',
+    keyed.length && `ช่องแบบใส่ key ไม่ได้ภาพปกนี้: ${keyed.map((d) => d.name).join(', ')}`, 'Facebook ไม่เปิดให้ตั้งจากที่นี่ ต้องตั้งในเพจ'].filter(Boolean).join(' · '));
+}
+async function sendCover(set, ids, src) {      // (one YouTube refuses is in the set's thumb_errors: drawCover says it, for as long as it is so)
+  const bad = [];      // (every channel is tried: one that fails must not leave the next with an older picture)
+  for (const did of ids) await post(`/api/restream/${st.relay.stage}/show/${set.id}/thumb`, { did, data: b64(src) }, 90000).catch((e) => bad.push(`ภาพปกของ ${(dest(did) || {}).name}: ${e.message}`));
+  if (bad.length) throw new Error(bad.join('\n'));
+}
+$('coverPick').onclick = () => { $('coverFile').value = ''; $('coverFile').click(); };
+$('coverDrop').onclick = () => { cover = null; draw(); };
+$('coverFile').onchange = () => side('cover', 'coverMsg', async () => {
+  const f = $('coverFile').files[0]; if (!f) return;
+  const got = await fit(f, 1280, 2, 'image/jpeg', true), x = now();
+  if (x) await sendCover(x, x.dests.filter((i) => (dest(i) || {}).kind === 'ytapi'), got.src); else cover = got.src;
+});
+
+// The logo and the graphics lie over this page's player where the server's ffmpeg draws them: at() is logo_xy and
+// gfx_compose_cmd (app.py) in CSS. The player itself shows the picture coming in, which never has them.
+const CORNER = { tl: 'บนซ้าย', tr: 'บนขวา', bl: 'ล่างซ้าย', br: 'ล่างขวา' };
+const LOOK = { red: ['แถบแดง', '#ea2227', '#fff'], black: ['แถบดำ', 'rgba(0,0,0,.8)', '#fff'], white: ['แถบขาว', '#fff', '#111'], bare: ['ไม่มีแถบ', '', '#fff'] };
+const at = (i) => i.kind === 'logo' ? `width:${i.size}%;${i.corner[0] === 't' ? 'top' : 'bottom'}:${32 / 9}%;${i.corner[1] === 'l' ? 'left' : 'right'}:2%;z-index:1`
+  : i.size ? `width:${i.size}%;left:${i.x}%;top:${i.y}%;transform:translate(-${i.x}%,-${i.y}%)` : 'width:100%;height:100%;object-fit:contain';
+const most = (i) => i.kind === 'logo' ? 30 : Math.max(3, Math.min(100, Math.floor(100 * i.w / i.h * 9 / 16)));      // the widest that still fits the frame's height
+function laid() {      // as saved, bottom first: the graphics in their order, the logo on top
+  const S = stage(), lg = S.logo || {}, url = `${ORIGIN}/logo/${st.relay.stage}/`;
+  return [...((S.gfx || {}).layers || []).map((y) => ({ ...y, ...y.place, kind: y.text ? 'text' : 'pic', src: `${url}g-${y.id}.png` })),
+    ...(lg.has ? [{ ...lg, kind: 'logo', id: 'logo', name: 'โลโก้', on: true, src: `${url}logo.png?v=${encodeURIComponent(lg.sig)}` }] : [])];
+}
+let ed = null, lookFor = '', itemsDrawn = '', laidDrawn = '', ticksDrawn = '';      // ed: the one being placed, not saved yet: what laid() gives, and fresh (its picture is new), builtin, em
+function drawLook(x, out) {
+  const S = stage(), lg = S.logo || {}, gfx = st.restream.gfx, all = laid(), on = all.some((i) => i.on), w = word(), off = held() ? 'disabled' : '';
+  const locked = !gfx && (!!lg.enc || S.dests.some((d) => d.logo_on)), has = out.filter((d) => d.logo), list = x ? out : S.dests;
+  // a picture that is not 16:9 has it elsewhere on air (the server fits it into that frame): not shown over the player, and said
+  const v = $('v'), odd = !st.restream.canvas && !!v.videoWidth && Math.abs(v.videoWidth / v.videoHeight - 16 / 9) > 0.02;
+  const names = (l) => l.map((d) => d.name).join(', '), airing = S.dests.filter((d) => d.logo_on), other = airing.filter((d) => !(x && out.includes(d)));      // on air with it, and not by the set this page runs
+  const bad = lg.error || (S.gfx || {}).error || (lg.enc || {}).text;
+  $('lookH').textContent = gfx ? 'โลโก้และกราฟิก (ไม่ใส่ก็ได้)' : 'โลโก้ (ไม่ใส่ก็ได้)';
+  const T = bad ? ['err', bad]
+    : other.length ? ['warn', gfx ? `ระวัง! ${names(other)} กำลังส่งภาพแบบใส่${w}อยู่ แก้ตรงนี้แล้วภาพจริงเปลี่ยนในราว 10 วินาที` : `${names(other)} กำลังส่งภาพแบบใส่โลโก้อยู่ แก้โลโก้ได้หลังช่องนั้นหยุดส่ง`]
+    : !on ? ['dim', list.some((d) => d.logo) ? `ติ๊กช่องไว้แล้ว แต่ยังไม่มี${w}ให้ใส่` : `ยังไม่มี${w} ภาพออกตามต้นทาง`]
+    : odd ? ['warn', `ภาพต้นทางไม่ใช่ 16:9 (${v.videoWidth}x${v.videoHeight}) จอนี้จึงไม่วาง${w}ให้ดู ตำแหน่งจริงจะเลื่อนเข้ามาในภาพ ${has.length ? `ขึ้นที่ ${has.map((d) => d.name).join(', ')} ดูจาก "ภาพที่ส่งออกจริง" หลังกดเตรียมไลฟ์` : 'และขึ้นเฉพาะช่องที่ติ๊กด้านล่าง'}`]
+    : has.length ? ['dim', `ขึ้นที่ ${has.map((d) => d.name).join(', ')}` + (x && gfx ? ' · แก้ได้ตลอด ภาพที่ออกเปลี่ยนตามในราว 10 วินาที' : '')]
+    : ['warn', out.length ? `ที่เห็นบนจอนี้เป็นตัวอย่าง ยังไม่ขึ้นช่องที่เลือก${x ? '' : ' ติ๊กช่องด้านล่างก่อน'}` : 'ที่เห็นบนจอนี้เป็นตัวอย่าง ขึ้นจริงเฉพาะช่องที่ติ๊กด้านล่าง'];
+  if (locked && !bad && !other.length) T[1] += ' · แก้โลโก้ได้อีกครั้งหลังจบไลฟ์';
+  $('lookText').className = T[0]; $('lookText').textContent = T[1];
+
+  const b = (a, i, text, how = off) => `<button class="s" data-a="${a}" data-i="${esc(i.id || '')}" aria-label="${esc(`${text} ${i.name || ''}`)}" ${how}>${text}</button>`;
+  const row = (i, say, btns) => `<div class="dest item">${i.src ? `<img src="${esc(i.src)}" alt="">` : ''}<span>${esc(i.name)}<em class="${say === 'แสดงอยู่' ? 'good' : ''}">${esc(say)}</em></span><span class="btns">${btns}</span></div>`;
+  const lock = locked ? 'disabled' : off, logo = all.find((i) => i.kind === 'logo');
+  const items = (logo ? row(logo, `มุม${CORNER[logo.corner] || ''} · กว้าง ${logo.size}% ของจอ`, b('edit', logo, 'แก้', lock) + b('del', logo, 'เอาออก', lock))
+      : row({ name: 'โลโก้' }, 'ยังไม่มี', b('up', {}, 'อัปโหลดโลโก้', lock) + b('std', {}, 'ใช้โลโก้ THE STANDARD', lock)))
+    + all.filter((i) => i.kind !== 'logo').map((i) => row(i, !i.on ? 'ซ่อนอยู่' : airing.length ? 'แสดงอยู่' : 'เปิดไว้', b('on', i, i.on ? 'ซ่อน' : 'แสดง') + b('edit', i, 'แก้') + b('del', i, 'ลบ'))).join('');
+  if (items !== itemsDrawn) { itemsDrawn = items; $('items').innerHTML = items; }
+  const full = gfx && S.gfx && S.gfx.layers.length >= S.gfx.max;
+  $('addPic').disabled = $('addWords').disabled = !!off || !!full; $('addsFull').textContent = full ? `ใส่ได้ไม่เกิน ${S.gfx.max} ชิ้น ลบชิ้นที่ไม่ใช้ก่อน` : '';
+
+  $('lookOnL').textContent = x ? `ช่องที่ใส่${w} (เปลี่ยนได้ก่อนกดเตรียมไลฟ์เท่านั้น)` : `ใส่${w}ที่ช่องไหน (ช่องที่ติ๊กจะช้ากว่าช่องอื่นราว 8 วินาที)`;
+  const ticks = list.map((d) => `<label class="chip"><input type="checkbox" data-l="${esc(d.id)}" ${d.logo ? 'checked' : ''} ${x || sending(d) ? 'disabled' : off}>${esc(d.name)}${!x && sending(d) ? ' (กำลังส่งอยู่ เปลี่ยนไม่ได้)' : ''}</label>`).join('');
+  if (ticks !== ticksDrawn) { ticksDrawn = ticks; $('ticks').innerHTML = ticks; }
+
+  $('lookReal').hidden = !(lg.enc && lg.enc.status === 'streaming'); $('lookReal').href = `${ORIGIN}/logo/${st.relay.stage}/live.jpg`;
+
+  // over the player
+  const html = odd && !ed ? '' : all.filter((i) => i.on && !(ed && ed.id === i.id)).map((i) => `<img src="${esc(i.src)}" style="${at(i)}" alt="" draggable="false">`).join('');
+  if (html !== laidDrawn) { laidDrawn = html; $('laid').innerHTML = html; }
+  $('over').classList.toggle('solid', odd && !!ed); $('over').classList.toggle('ghost', !ed && !has.length && !airing.length);
+  $('items').hidden = $('lookOn').hidden = !!ed; $('adds').hidden = !gfx || !!ed;
+  drawEd();
+}
+function drawEd() {
+  $('edit').hidden = !ed; $('over').classList.toggle('edit', !!ed); $('draft').hidden = !(ed && ed.src);
+  if (!ed) return $('draft').removeAttribute('src');
+  const logo = ed.kind === 'logo', text = ed.kind === 'text', off = held(), roomX = ed.size < 99.5, roomY = ed.size * ed.h / ed.w * 16 / 9 < 99.5;
+  $('edit').inert = aside === 'save';      // (what is being saved is what was there when it was pressed)
+  if (ed.src && $('draft').getAttribute('src') !== ed.src) $('draft').src = ed.src;
+  $('draft').style.cssText = at(ed);
+  $('edH').textContent = logo ? 'โลโก้' : `${ed.id ? 'แก้' : 'ใส่'}${text ? 'ข้อความ' : 'รูป'}`;
+  $('edWords').hidden = !text; $('edCorner').hidden = !logo; $('edPlace').hidden = logo; $('edFile').hidden = text;
+  Object.assign($('edSize'), { min: logo ? 4 : 3, max: most(ed), step: logo ? 1 : 0.5 }); $('edSize').value = ed.size;
+  $('edSizeL').textContent = `ขนาด ${Math.round(ed.size)}% ของความกว้างจอ`;
+  $('edX').value = ed.x; $('edY').value = ed.y; $('edX').disabled = !roomX; $('edY').disabled = !roomY;
+  $('edHint').textContent = logo || roomX || roomY ? 'ลากบนจอด้านบนเพื่อย้ายได้เลย' : 'รูปเต็มจออยู่ ย่อขนาดก่อนจึงจะย้ายได้';
+  for (const r of $('edit').querySelectorAll('[type=radio]')) r.checked = r.value === (r.name === 'corner' ? ed.corner : ed.look);
+  $('edSave').textContent = aside === 'save' ? 'กำลังบันทึก…' : logo || ed.id ? 'บันทึก' : 'แสดงบนจอเลย';
+  $('edKeep').hidden = logo || !!ed.id; $('edSave').disabled = $('edKeep').disabled = off || !ed.src; $('edFile').disabled = off;
+}
+function openEd(i) {
+  ed = i; $('lookSaid').textContent = $('lookMsg').textContent = '';
+  if (i.kind === 'text') { $('edText').value = i.text; const t = words(i.text, i.look); ed.em = t.src ? t.em * i.w / t.w : 0; }
+  draw(); $('screen').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  if (i.kind === 'text' && !i.id) $('edText').focus({ preventScroll: true });
+}
+const chips = (name, all) => Object.entries(all).map(([k, v]) => `<label class="chip"><input type="radio" name="${name}" value="${k}">${Array.isArray(v) ? v[0] : v}</label>`).join('');
+$('edCorner').innerHTML = chips('corner', CORNER); $('edLook').innerHTML = chips('look', LOOK);
+
+// Words on a bar, drawn by the browser (its Thai is right) as a tight transparent picture, at most as wide as the frame.
+// em: the size of the letters in it, so that other words keep the letters as large on the screen as they were.
+function words(text, look) {
+  const lines = text.trim().split('\n').slice(0, 3), c = document.createElement('canvas'), g = c.getContext('2d'), [, bar, ink] = LOOK[look] || LOOK.red;
+  if (!text.trim()) return { src: '', w: 0, h: 0, em: 0 };
+  const font = (em) => { g.font = `700 ${em}px "Sukhumvit Set", "Noto Sans Thai", "Leelawadee UI", Thonburi, system-ui, sans-serif`; };
+  let em = 96; font(em);
+  const wide = Math.max(...lines.map((l) => g.measureText(l).width)) + 1.1 * em;
+  em *= Math.min(1, 1920 / wide);
+  c.width = Math.max(16, Math.round(wide * em / 96)); c.height = Math.round((1.5 * lines.length + 0.35) * em);
+  font(em); g.textBaseline = 'alphabetic';      // (a canvas forgets its font when it is resized)
+  if (bar) { g.fillStyle = bar; g.fillRect(0, 0, c.width, c.height); } else { g.shadowColor = '#000'; g.shadowBlur = em * 0.12; g.shadowOffsetY = em * 0.04; }
+  g.fillStyle = ink; lines.forEach((l, n) => g.fillText(l, 0.55 * em, (1.27 + 1.5 * n) * em));
+  return { src: c.toDataURL('image/png'), w: c.width, h: c.height, em };
+}
+function reword() {
+  const t = words(ed.text, ed.look);
+  if (t.src) ed.size = Math.max(3, Math.min(ed.em ? ed.size * (ed.em / ed.w) * (t.w / t.em) : t.w * 0.03, most(t)));      // 0.03: letters 1/19 of the frame's height to begin with
+  Object.assign(ed, t.src ? t : { src: '' }, { fresh: true }); drawEd();
+}
+// what a person does to the picture being placed
+$('edText').oninput = () => { ed.text = $('edText').value; reword(); };
+$('edLook').onchange = (e) => { ed.look = e.target.value; reword(); };
+$('edCorner').onchange = (e) => { ed.corner = e.target.value; drawEd(); };
+for (const [k, f] of [['edSize', 'size'], ['edX', 'x'], ['edY', 'y']]) $(k).oninput = () => { ed[f] = Number($(k).value); drawEd(); };
+$('over').onpointerdown = (e) => {
+  if (!ed || !ed.src || aside === 'save') return;
+  e.preventDefault(); $('over').setPointerCapture(e.pointerId);
+  const box = $('over').getBoundingClientRect(), from = { ...ed }, w = box.width * ed.size / 100, h = w * ed.h / ed.w;
+  const slide = (was, moved, room) => room < 1 ? was : Math.max(0, Math.min(100, was + 100 * moved / room));
+  $('over').onpointermove = (m) => {
+    if (!ed || aside === 'save') return;
+    if (ed.kind === 'logo') ed.corner = (m.clientY < box.top + box.height / 2 ? 't' : 'b') + (m.clientX < box.left + box.width / 2 ? 'l' : 'r');
+    else { ed.x = slide(from.x, m.clientX - e.clientX, box.width - w); ed.y = slide(from.y, m.clientY - e.clientY, box.height - h); }
+    drawEd();
+  };
+};
+$('over').onpointerup = $('over').onpointercancel = () => { $('over').onpointermove = null; };
+const change = (name, fn) => side(name, 'lookMsg', async () => {      // a change of what is saved: the server's word about it stays under the list
+  $('lookSaid').textContent = '';
+  const r = await fn() || {};
+  $('lookSaid').textContent = [r.note, r.on_air && 'ภาพที่กำลังส่งออกเปลี่ยนตามในราว 10 วินาที'].filter(Boolean).join(' · ');
+});
+const send = (path, body) => post(`/api/restream/${st.relay.stage}/${path}`, body, 90000);
+const pick = (what) => { lookFor = what; $('lookFile').value = ''; $('lookFile').click(); };
+const newLogo = (got) => { const lg = stage().logo || {}; openEd({ kind: 'logo', id: 'logo', name: 'โลโก้', corner: lg.corner || 'tl', size: lg.size || 12, ...got }); };
+$('lookFile').onchange = () => side('file', 'lookMsg', async () => {
+  const f = $('lookFile').files[0], logo = lookFor === 'logo'; if (!f) return;
+  const got = { ...await fit(f, logo ? 1200 : 1920, logo ? 1 : st.restream.gfx_max_mb, 'image/png'), fresh: true, builtin: false };
+  if (ed) { Object.assign(ed, got); ed.size = Math.min(ed.size, most(ed)); return; }
+  if (logo) return newLogo(got);
+  const whole = got.w >= 1280 && Math.abs(got.w / got.h - 16 / 9) < 0.02;      // made for the whole frame; anything else begins small, bottom right
+  openEd({ kind: 'pic', name: f.name.replace(/\.[^.]*$/, '') || 'รูป', ...got, ...(whole ? { x: 50, y: 50, size: 100 } : { x: 96, y: 92, size: Math.min(20, most(got)) }) });
+});
+$('addPic').onclick = () => pick('pic');
+$('addWords').onclick = () => openEd({ kind: 'text', name: 'ข้อความ', text: '', look: 'red', src: '', w: 0, h: 0, x: 4, y: 90, size: 3 });
+$('edFile').onclick = () => pick(ed.kind);
+$('edNo').onclick = () => { if (aside === 'save') return; ed = null; draw(); };      // (a save that has left cannot be called back)
+$('items').onclick = (e) => {
+  const el = e.target.closest('button'), i = el && laid().find((y) => y.id === el.dataset.i);
+  if (!el) return;
+  if (el.dataset.a === 'up') pick('logo');
+  if (el.dataset.a === 'std') newLogo({ src: `${ORIGIN}/logo-builtin.png`, builtin: true });
+  if (!i) return;
+  if (el.dataset.a === 'edit') openEd({ ...i, ...(i.size ? {} : { x: 50, y: 50, size: most(i) }) });
+  if (el.dataset.a === 'on') change('on', () => send('gfx', { id: i.id, on: !i.on }));
+  if (el.dataset.a === 'del') change('del', async () => {
+    if (!await ask(i.kind === 'logo' ? 'เอาโลโก้ออก?' : `ลบ "${i.name}"?`, 'ไฟล์จะไม่ถูกเก็บไว้ ถ้าจะใช้อีกต้องอัปโหลดใหม่', i.kind === 'logo' ? 'เอาออก' : 'ลบ', { red: true })) return;
+    return i.kind === 'logo' ? send('logo', { remove: true }) : send('gfx', { id: i.id, remove: true });
+  });
+};
+$('ticks').onchange = (e) => change('tick', () => send(`dest/${e.target.dataset.l}/logo`, { on: e.target.checked }));
+const saveEd = (on) => change('save', async () => {
+  const r = ed.kind === 'logo' ? await send('logo', { corner: ed.corner, size: Math.round(ed.size), ...(ed.builtin ? { builtin: true } : ed.fresh ? { data: b64(ed.src) } : {}) })
+    : await send('gfx', { id: ed.id, on: ed.id ? undefined : on, place: { x: ed.x, y: ed.y, size: ed.size },
+      ...(ed.fresh ? { data: b64(ed.src), name: ed.kind === 'text' ? ed.text.trim().replace(/\s+/g, ' ') : ed.name, text: ed.text, look: ed.look } : {}) });
+  ed = null;
+  return r;
+});
+$('edSave').onclick = () => saveEd(true);
+$('edKeep').onclick = () => saveEd(false);
 
 // ---- the stage's picture ----
 let hls = null, playing = null;
@@ -241,16 +505,23 @@ $('unpull').onclick = () => act('unpull', 'linkMsg', async () => {
 });
 $('title').oninput = draw;
 $('prep').onclick = () => act('prep', 'goMsg', async () => {
-  const S = stage(), list = S.dests.filter((d) => picked.has(d.id)), mine = S.shows.find((y) => y.name === SET && !y.start_at), keyed = list.filter((d) => !API.includes(d.kind));
+  const list = stage().dests.filter((d) => picked.has(d.id)), old = mine(), keyed = list.filter((d) => !API.includes(d.kind));
   if (keyed.length && !await ask('ช่องนี้ส่งสัญญาณออกทันที', `${keyed.map((d) => d.name).join(', ')} เป็นช่องแบบใส่ key ไม่มีขั้นให้ดูก่อน แพลตฟอร์มอาจขึ้นไลฟ์เองเมื่อได้รับภาพ`, 'เข้าใจแล้ว เตรียมเลย', { red: true })) return;
-  const set = await post(`/api/restream/${st.relay.stage}/show`, { id: mine ? mine.id : undefined, name: SET, title: $('title').value.trim(), caption: $('caption').value, dests: list.map((d) => d.id), golive: 'manual' });
+  // the saved cover is read before the save: a channel left out of the set loses its copy there, one new to it has none yet
+  // It is held in `cover` until the set has started: a press that failed half-way sends it again, and every channel gets the one shown.
+  const yt = list.filter((d) => d.kind === 'ytapi').map((d) => d.id), was = cover === undefined && saved(old), r = was && await fetch(was);
+  if (r && !r.ok) throw new Error(`โหลดภาพปกเดิมไม่ได้ (HTTP ${r.status}) เลือกภาพปกใหม่ หรือเอาออก`);
+  if (r) cover = await readUrl(await r.blob());
+  const set = await post(`/api/restream/${st.relay.stage}/show`, { id: old ? old.id : undefined, name: SET, title: $('title').value.trim(), caption: $('caption').value, dests: list.map((d) => d.id), golive: 'manual' });
+  await sendCover(set, yt.filter((i) => cover || set.thumbs.includes(i)), cover || '');
   const got = await post(`/api/restream/${st.relay.stage}/show/${set.id}/start`, { kinds: API });
   if (!got.ok) throw new Error(got.text);
+  if (yt.length) cover = undefined;      // (the set's own now; with no YouTube in it, kept here for the next one)
 });
 $('golive').onclick = () => act('golive', 'goMsg', async () => {
   const x = now(); if (!x) return;
-  const todo = x.dests.filter((i) => !x.went.includes(i)), says = (i) => { const w = (x.ready[i] || {}).why || ''; return HIDDEN.test(w) ? `ระวัง! ${w}` : sees(dest(i) || {})[1]; };
-  if (!await ask('ขึ้นไลฟ์ตอนนี้?', [x.title || x.name, '', ...todo.map((i) => `• ${(dest(i) || {}).name}: ${says(i)}`)].join('\n'), 'GO LIVE', { red: true })) return;
+  const todo = x.dests.filter((i) => !x.went.includes(i)), says = (i) => { const w = (x.ready[i] || {}).why || '', d = dest(i) || {}; return (HIDDEN.test(w) ? `ระวัง! ${w}` : sees(d)[1]) + (d.logo_on ? ` · ใส่${word()}` : ''); };
+  if (!await ask('ขึ้นไลฟ์ตอนนี้?', [x.title || x.name, '', ...todo.map((i) => `• ${(dest(i) || {}).name}: ${says(i)}`), ...(ed ? ['', `ระวัง! ${word()}ที่กำลังแก้ใต้จอภาพยังไม่ได้บันทึก จะยังไม่ขึ้นบนไลฟ์`] : [])].join('\n'), 'GO LIVE', { red: true })) return;
   const got = await post(`/api/restream/${st.relay.stage}/show/${x.id}/golive`, {});
   if (!got.ok || (got.results || []).some((y) => y.unconfirmed)) throw new Error(got.text);
 });
