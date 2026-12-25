@@ -108,7 +108,8 @@ threading.Thread(target=app.restream_watch_loop, daemon=True).start()
 G = {'token_ok': True, 'force_privacy': None, 'n': 0, 'fail_insert': 0, 'fail_transition': False, 'fail_channels': False,
      'fail_bind': 0, 'slow_insert': 0, 'lose_insert': False, 'late_insert': False, 'cut_get': 0,
      'channel': 'UCk1v3FzlMu3r34LYgoHpH2w', 'api_401': False, 'made_504': False, 'active': True,
-     'airs_on_bind': False, 'ignore_cd_put': False, 'transition_504': False, 'stuck_starting': False, 'fail_cd_put': False}
+     'airs_on_bind': False, 'ignore_cd_put': False, 'transition_504': False, 'stuck_starting': False, 'fail_cd_put': False,
+     'fail_thumb': False}
 STREAMS, BROADCASTS, CALLS, THUMBS = {}, {'OTHER': {'life': 'live', 'privacy': 'public', 'stream': 'THEIRS'}}, [], {}
 
 
@@ -151,6 +152,8 @@ class Google(BaseHTTPRequestHandler):
             return self.reply(401, {'error': {'code': 401, 'message': 'Invalid Credentials', 'errors': [{'reason': 'authError'}]}})
         if u.path == '/upload/youtube/v3/thumbnails/set':     # thumbnails.set: the image is the body
             CALLS.append(('THUMB', q.get('videoId'), self.headers.get('Content-Type')))
+            if G['fail_thumb']:
+                return self.reply(403, {'error': {'code': 403, 'message': 'The authenticated user cannot set custom thumbnails', 'errors': [{'reason': 'forbidden'}]}})
             if q.get('videoId') not in BROADCASTS:
                 return self.reply(404, {'error': {'code': 404, 'message': 'video not found', 'errors': [{'reason': 'videoNotFound'}]}})
             THUMBS[q['videoId']] = body
@@ -938,6 +941,15 @@ def main():
     # ... and one set while the set is in backstage goes on that broadcast at once
     app.show_thumb(STAGE, sy, {'did': did, 'data': base64.b64encode(PNG + b'2').decode()})
     until(lambda: THUMBS.get(bt) == PNG + b'2', what='the thumbnail set in backstage, on the broadcast')
+    # ... and one YouTube does not take is kept, but never answered as done: said to whoever sent it, and on the set until one is taken
+    G['fail_thumb'] = True
+    got = app.show_thumb(STAGE, sy, {'did': did, 'data': base64.b64encode(PNG + b'3').decode()})
+    assert 'ยังไม่ขึ้น YouTube' in got['note'] and '403' in got['note'] and THUMBS.get(bt) == PNG + b'2', got
+    assert '403' in sets()[sy]['thumb_errors'][0], sets()[sy]
+    G['fail_thumb'], sig = False, sets()[sy]['thumb_sigs'][did]
+    got = app.show_thumb(STAGE, sy, {'did': did, 'data': base64.b64encode(PNG + b'four').decode()})
+    assert got == {'ok': True, 'note': None} and sets()[sy]['thumb_errors'] == [] and THUMBS.get(bt) == PNG + b'four', got
+    assert sets()[sy]['thumbs'] == [did] and sets()[sy]['thumb_sigs'][did] != sig, 'another picture, another sig: a page asks for it again'
     app.show_stop(STAGE, sy)
     until(lambda: (STAGE, did) not in app.RESTREAM_RUN, what='the stop')
     app.delete_show(STAGE, sy)

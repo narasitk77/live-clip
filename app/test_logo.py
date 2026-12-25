@@ -353,11 +353,20 @@ def main():
     app.save_restream_dest('main', {'id': a, 'name': 'YouTube', 'server': YT, 'key': '', 'logo': False})
     assert not view('main', a)['logo']
     app.save_restream_dest('main', {'id': a, 'name': 'YouTube', 'server': YT, 'key': '', 'logo': True})
+    # ... or by itself (/live): nothing else of the destination is written
+    saved = lambda: next(d for d in app.load_dests('main') if d['id'] == a)
+    was = saved()
+    assert app.tick_logo('main', a, False)['logo'] is False and saved() == {**was, 'logo': False}, saved()
+    assert app.tick_logo('main', a, True)['logo'] is True and saved() == was, saved()
+    for bad in (None, 1, 'true'):
+        assert 'ติ๊กโลโก้' in refused(lambda: app.tick_logo('main', a, bad), BadRequest) and saved() == was
+    assert 'ไม่พบปลายทาง' in refused(lambda: app.tick_logo('main', 'f' * 32, True), BadRequest)
 
     # ---- an unticked destination: exactly the push of before (no encoder, the stage read, "-c copy") ----
     plan()
     assert all(r['ok'] for r in start('main', [c]))
     wait('main', c, 'streaming')
+    assert 'กำลังส่งอยู่' in refused(lambda: app.tick_logo('main', c, True), ClipError) and not view('main', c)['logo'], 'fixed while it sends'
     argv = calls('k-clean')[0]
     assert argv[argv.index('-i') + 1].startswith('srt://') and '-readrate' not in argv and not app.LOGO_RUN and not lcalls('main'), argv
     assert argv == ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-progress', 'pipe:2', *app.restream_input('main', 'srt'),
