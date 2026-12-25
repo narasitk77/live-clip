@@ -1261,17 +1261,24 @@ CANVAS_SHOWN = {'live': 'ภาพสด', 'hold': 'ภาพค้าง', 'sla
 # Like StreamYard's overlays: beside its logo a stage keeps a few full-frame PNGs (1920x1080, transparent), each with a
 # tick. What is ticked, and the logo on top, is drawn by ffmpeg into ONE transparent 1920x1080 picture when it is saved
 # (gfx_build), and the encoder draws that one picture over the stage's: on air it is one overlay, however many graphics.
-# The encoder opens that file again GFX_RATE times a second (image2 -loop 1), so a save reaches the output within seconds
-# and neither the encoder nor a push restarts. Off (0): one logo per stage, fixed while it is on air, exactly as before.
+# The encoder opens that picture again GFX_RATE times a second (image2 -loop 1), so a save reaches the output within seconds
+# and neither the encoder nor a push restarts. What it opens is the picture's raw twin (gfx_raw), not the PNG: nothing to
+# decode, nothing to convert. Off (0): one logo per stage, fixed while it is on air, exactly as before.
 LOGO_GFX = os.environ.get('LOGO_GFX') == '1'
-GFX = LOGOS / 'gfx'                # <stage>.json {layers, sha256}, <stage>.png (what the encoder draws), <stage>.<id>.png + .thumb.png
+GFX = LOGOS / 'gfx'                # <stage>.json {layers, sha256, raw}, <stage>.png (the drawn picture), <stage>.yuva (the encoder's), <stage>.<id>.png + .thumb.png
 GFX_MAX_LAYERS, GFX_MAX_BYTES, GFX_MAX_PX = 8, 8 << 20, 3840
 # Times a second the encoder opens the picture again. ffmpeg reads ~15 of them ahead (and 9.1 has no input option to
 # shorten that), so a save reaches the encoder's output 15/GFX_RATE s later - measured 7.5 s at 2, 2.8 s at 5, 1.4 s at
-# 10, 0.7 s at 25 - and every read is a 1080p PNG decoded and converted again (+0.02 cores each per second on the Mac
-# this was measured on; the full-frame overlay itself +0.12 against the corner logo's +0.01).
-# ponytail: PNG because it is the file png_check knows; a raw yuva420p still would make the reads nearly free
+# 10, 0.7 s at 25.
+# Read as a PNG, every one of those was inflated and converted to YUV again: on the VM (25 Dec 2026, 1080p50, ultrafast)
+# the encoder took 2.10 cores against the corner logo's 1.19 - 0.57 of the difference for the reads, 0.31 for laying a
+# whole frame over a whole frame. So the picture has a raw twin, already yuva420p in BT.709 limited range (what the
+# encoder's own scale made of the PNG on a BT.709 stage: luma byte-identical, chroma within rounding), read as it is:
+# 1.59 cores, and 1.65 at 10 reads a second.
 GFX_RATE = 5
+GFX_RAW_BYTES = CANVAS_W * CANVAS_H * 5 // 2      # yuva420p: Y, U/4, V/4, A
+GFX_RAW_VF = 'scale=out_color_matrix=bt709:out_range=tv,format=yuva420p'
+GFX_RAW_TAG = 'setparams=colorspace=bt709:range=tv'    # a raw file says nothing about itself: without this the stage's scale guesses
 GFX_SIZE = (3, 100)                # a placed graphic's width, % of the frame's (one that is not placed fills the frame)
 GFX_SAVE = threading.Lock()        # one save (logo or graphic) at a time: each reads the list, draws, then writes it back
 GFX_REV = {}                       # stage -> a number that moves with every save: the canvas redraws its slate (RESTREAM_LOCK)
@@ -2117,14 +2124,23 @@ LOGO_COLOUR_TAGS = ('unknown cHRM primaries', 'unrecognized cICP primaries', 'un
                     'tv-range cICP tag found', 'nonzero cICP matrix')
 
 
+def logo_chatter(line):
+    """What the encoder says at a start that is no fault and explains none: on a stage that names no colour standard the
+    raw twin (BT.709) is converted to the stage's, and an x86 swscale says it has no fast path for that (measured on the
+    VM, 9.1: drawn right, said once or twice). Kept out of the lines that explain a later end."""
+    return '[swscaler @' in line and 'No accelerated colorspace conversion found' in line
+
+
 def logo_dec_line(line):
     """ffmpeg's PNG decoder saying anything at all about the logo (but a colour tag). ONE rule, at upload (save_logo)
     and on air (run_logo): what would cut the encoder on air is refused when it is uploaded.
     LOGO_GFX: also the reader of the stage's picture ("[in#1/image2 @ ..] Could not open file") - measured on 9.1, once
     it has said that it never reads the file again: the picture on air stays as it was and every later save is ignored. So
-    the encoder is cut. Under LOGO_GFX that cut is not final (run_logo, run_canvas): the next spawn reads the picture's
+    the encoder is cut. So is it for the raw picture's decoder ("[rawvideo @ ..] Packet too small" or "Invalid buffer size",
+    measured on 9.1 with a file cut short: said for every read, no frame ever again, the encoder stalled). Under LOGO_GFX that cut is not final (run_logo, run_canvas): the next spawn reads the picture's
     sha256 again under the lock - gone or changed = stopped with that true reason, intact = back within seconds."""
-    return (('[png @' in line or 'dec:png' in line) and not any(t in line for t in LOGO_COLOUR_TAGS)) or (LOGO_GFX and '/image2 @' in line)
+    return ((('[png @' in line or 'dec:png' in line) and not any(t in line for t in LOGO_COLOUR_TAGS))
+            or (LOGO_GFX and ('/image2 @' in line or '[rawvideo @' in line or 'dec:rawvideo' in line)))
 
 
 def logo_own(stage, missing_ok=False):
@@ -2168,7 +2184,8 @@ def logo_filter(cfg, head=None, live=False):
     head: the canvas's picture (canvas_head), always CANVAS_W wide, so there the logo is sized once against that.
     cfg['full'] (LOGO_GFX): input 1 is the stage's one drawn picture, CANVAS_W x CANVAS_H with the logo already in its
     place, laid over the whole frame (fitted and centred on a stage that is not 16:9).
-    live: input 1 is read again and again (logo_png_input) and so never ends. shortest=1 is not decoration: without it
+    live: input 1 is the picture's raw twin, read again and again (logo_png_input), and so never ends; it is tagged as
+    what gfx_build made it (GFX_RAW_TAG), so on a BT.709 1920x1080 stage the scale has nothing to do. shortest=1 is not decoration: without it
     the encoder outlives the stage's read, the last picture frozen for ever (measured on 9.1: 45 s in, 150 MB out and
     counting). With it the VIDEO ends when that input does - not the process, which goes on with the sound (measured, with the
     app's own command: a file swapped for an empty one outside the program is read as nothing, said nowhere, the playlist
@@ -2176,9 +2193,13 @@ def logo_filter(cfg, head=None, live=False):
     only ever swaps in a picture it drew and checked itself, by one rename."""
     end = ':shortest=1' if live else ''
     if cfg.get('full'):
+        tag, pic = (f'[1:v]{GFX_RAW_TAG}[pic];', '[pic]') if live else ('', '[1:v]')     # (live: the raw twin; else the PNG, one frame)
         if head:
-            return f'{head}[base];[base][1:v]overlay=x=0:y=0{end}[v]'
-        return ('[0:v:0]split[base][ref];[1:v][ref]scale=w=rw:h=rh:force_original_aspect_ratio=decrease[lg];'
+            # (live: the stage's own picture carries the same tag. There is no scale on the graphics' side here to take up
+            # a difference, so without it an untagged or BT.601 stage is the one converted - every frame, through RGB,
+            # the whole picture off-colour. Measured on 9.1; a BT.709 stage is byte for byte the same either way.)
+            return f'{head}{"," + GFX_RAW_TAG if live else ""}[base];{tag}[base]{pic}overlay=x=0:y=0{end}[v]'
+        return (f'{tag}[0:v:0]split[base][ref];{pic}[ref]scale=w=rw:h=rh:force_original_aspect_ratio=decrease[lg];'
                 f'[base][lg]overlay=x=(W-w)/2:y=(H-h)/2{end}[v]')
     x, y = logo_xy(cfg['corner'])
     if head:
@@ -2189,14 +2210,21 @@ def logo_filter(cfg, head=None, live=False):
 def logo_png_input(cfg):
     """The encoder's second input. One logo: its file, one frame held by the overlay (no -loop: that hangs on a bad
     file). LOGO_GFX: the stage's drawn picture opened again GFX_RATE times a second, so what a save swaps in is on air
-    without a restart - a file this program's own ffmpeg wrote and png_check passed, replaced in one rename.
+    without a restart - the raw twin of a file this program's own ffmpeg wrote and png_check passed, replaced in one rename.
     -pattern_type none: the path is a path, never a sequence pattern."""
     if cfg.get('full'):
-        return ['-f', 'image2', '-pattern_type', 'none', '-loop', '1', '-framerate', str(GFX_RATE), '-i', cfg['path']]
+        return ['-f', 'image2', '-c:v', 'rawvideo', '-pixel_format', 'yuva420p', '-video_size', f'{CANVAS_W}x{CANVAS_H}',
+                '-chroma_sample_location', 'left',      # (unsaid, the canvas's graph warns at every start: the first words of any later failure)
+                '-pattern_type', 'none', '-loop', '1', '-framerate', str(GFX_RATE), '-i', cfg['raw']]
     return ['-i', cfg['path']]
 
 
 # ---- LOGO_GFX: a stage's graphics and the one picture drawn from them ----
+def gfx_raw(png):
+    """The drawn picture's raw twin, beside it (and a temporary picture's beside that): what the encoder reads."""
+    return png.with_suffix('.yuva')
+
+
 def gfx_paths(stage, lid=None):
     """(record, drawn picture) of a stage's graphics, or (file as uploaded, thumbnail) of one of them."""
     if not NAME_RE.match(stage or ''):
@@ -2244,10 +2272,11 @@ def gfx_of(logo, layers):
             [[x['id'], x['sha256'], *([x['place']] if x.get('place') else [])] for x in layers if x.get('on')]]
 
 
-def gfx_conf(stage):
-    """logo_conf under LOGO_GFX: the stage's drawn picture and its record, read together (RESTREAM_LOCK held: gfx_commit
-    swaps both under it). 'any': something is drawn on it - a stage whose graphics were all unticked on air goes on with an
-    empty picture, but nothing STARTS with one (logo_admit)."""
+def gfx_conf(stage, quick=False):
+    """logo_conf under LOGO_GFX: the stage's drawn picture, its raw twin and their record, read together (RESTREAM_LOCK
+    held: gfx_commit swaps the three under it). 'any': something is drawn on it - a stage whose graphics were all unticked on
+    air goes on with an empty picture, but nothing STARTS with one (logo_admit).
+    quick (the page's poll): the twin by its size only, not 5 MB hashed every two seconds for every open page."""
     js, png = gfx_paths(stage)
     try:
         st = json.loads(js.read_text())
@@ -2270,7 +2299,15 @@ def gfx_conf(stage):
     of = st.get('of') if isinstance(st, dict) else None
     if not isinstance(of, list) or len(of) != 2 or hashlib.sha256(raw).hexdigest() != st.get('sha256'):
         raise ClipError(f'ภาพกราฟิกของเวที {stage} บนดิสก์ไม่ตรงกับที่บันทึกไว้ บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
-    return {'path': str(png), 'full': True, 'any': bool(of[0] or of[1]), 'sha256': st['sha256']}
+    twin = gfx_raw(png)
+    try:
+        ok = (twin.stat().st_size == GFX_RAW_BYTES and isinstance(st.get('raw'), str)
+              and (quick or hashlib.sha256(twin.read_bytes()).hexdigest() == st['raw']))
+    except OSError:
+        ok = False
+    if not ok:      # (a record from before the twin existed has none: gfx_boot draws it)
+        raise ClipError(f'ภาพกราฟิกของเวที {stage} ฉบับที่ตัวใส่โลโก้อ่าน หายหรือไม่ตรงกับที่บันทึกไว้ บันทึกโลโก้หรือกราฟิกของเวทีอีกครั้ง')
+    return {'path': str(png), 'raw': str(twin), 'full': True, 'any': bool(of[0] or of[1]), 'sha256': st['sha256']}
 
 
 def gfx_opaque(png):
@@ -2347,7 +2384,8 @@ def gfx_render(cmd, out, what):
 
 def gfx_build(stage, layers, logo):
     """Draw the stage's picture from this logo (None: no logo) and these layers into a temporary file, the encoder's
-    rules applied to it as to an upload (png_check). -> (file, its sha256). Runs ffmpeg: never under RESTREAM_LOCK.
+    rules applied to it as to an upload (png_check), and its raw twin from that file (gfx_raw: what the encoder reads).
+    -> (file, its sha256, the twin's sha256). Runs ffmpeg: never under RESTREAM_LOCK.
     A ticked graphic whose file is gone or changed raises; nothing is changed by a build that fails."""
     files, places = [], []
     for x in layers:
@@ -2369,20 +2407,33 @@ def gfx_build(stage, layers, logo):
         w, h, alpha = png_check(raw, GFX_MAX_PX, 'กราฟิก')
         if (w, h, alpha) != (CANVAS_W, CANVAS_H, True):
             raise BadRequest(f'ภาพกราฟิกที่ประกอบได้ผิดขนาด ({w}x{h}) จึงไม่บันทึก')
+        twin = gfx_raw(tmp)
+        gfx_render(LOGO_FFMPEG + ['-nostdin', '-hide_banner', '-loglevel', 'warning', '-y', '-i', str(tmp), '-vf', GFX_RAW_VF,
+                                  '-frames:v', '1', '-f', 'rawvideo', str(twin)], twin, 'แปลงภาพกราฟิกให้ตัวใส่โลโก้')
+        yuva = twin.read_bytes()
+        if len(yuva) != GFX_RAW_BYTES:      # (a short one stalls the encoder that reads it: never swapped in)
+            raise BadRequest(f'ภาพกราฟิกฉบับที่ตัวใส่โลโก้อ่านผิดขนาด ({len(yuva)} ไบต์) จึงไม่บันทึก')
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        gfx_drop(tmp)
         raise
-    return tmp, hashlib.sha256(raw).hexdigest()
+    return tmp, hashlib.sha256(raw).hexdigest(), hashlib.sha256(yuva).hexdigest()
 
 
-def gfx_commit(stage, layers, logo, tmp, sha):
-    """The drawn picture and the record that describes it, swapped in together. RESTREAM_LOCK held by the caller (with
-    whatever else changes in the same breath: save_logo's own three files)."""
+def gfx_drop(tmp):
+    """A built picture that was not swapped in (or was: then there is nothing left to remove), with its twin."""
+    for f in (tmp, gfx_raw(tmp)):
+        f.unlink(missing_ok=True)
+
+
+def gfx_commit(stage, layers, logo, tmp, sha, raw_sha):
+    """The drawn picture, its raw twin and the record that describes them, swapped in together. RESTREAM_LOCK held by the
+    caller (with whatever else changes in the same breath: save_logo's own three files)."""
     js, png = gfx_paths(stage)
     tmp_js = GFX / f'.{stage}.{uuid.uuid4().hex[:8]}.json'
     try:
-        tmp_js.write_text(json.dumps({'layers': layers, 'of': gfx_of(logo, layers), 'sha256': sha, 'at': time.time()}, ensure_ascii=False))
-        os.replace(tmp, png)       # (the encoder on air reads this one again within the second)
+        tmp_js.write_text(json.dumps({'layers': layers, 'of': gfx_of(logo, layers), 'sha256': sha, 'raw': raw_sha, 'at': time.time()}, ensure_ascii=False))
+        os.replace(gfx_raw(tmp), gfx_raw(png))       # (the encoder on air reads this one again within the second)
+        os.replace(tmp, png)
         os.replace(tmp_js, js)
     finally:
         tmp_js.unlink(missing_ok=True)
@@ -2402,12 +2453,12 @@ def gfx_sync(stage):
                 pass
             if not logo and not st['layers'] and not gfx_paths(stage)[0].exists():
                 return False               # a stage with nothing to draw and nothing saved stays without a picture
-        tmp, sha = gfx_build(stage, st['layers'], logo)
+        tmp, sha, raw_sha = gfx_build(stage, st['layers'], logo)
         try:
             with RESTREAM_LOCK:
-                gfx_commit(stage, st['layers'], logo, tmp, sha)
+                gfx_commit(stage, st['layers'], logo, tmp, sha, raw_sha)
         finally:
-            tmp.unlink(missing_ok=True)
+            gfx_drop(tmp)
     return True
 
 
@@ -2564,11 +2615,11 @@ def save_gfx(stage, body):
                     did = f'ย้าย/ย่อขยายกราฟิก "{cur.get("name")}"'
                 else:
                     raise BadRequest('คำสั่งกราฟิกไม่ถูกต้อง')
-            tmp, sha = gfx_build(stage, layers, logo)
+            tmp, sha, raw_sha = gfx_build(stage, layers, logo)
             with RESTREAM_LOCK:
                 if logo_own(stage, missing_ok=True) != logo:
                     raise ClipError('โลโก้ของเวทีถูกแก้ระหว่างที่กำลังบันทึกกราฟิก กดใหม่อีกครั้ง')    # (save_logo holds GFX_SAVE too: not expected)
-                gfx_commit(stage, layers, logo, tmp, sha)
+                gfx_commit(stage, layers, logo, tmp, sha, raw_sha)
                 made = []
                 on_air = bool(logo_users(stage))
                 on_air = on_air and sha != st.get('sha256')     # (an upload, or an unticked one removed: the same picture)
@@ -2578,7 +2629,7 @@ def save_gfx(stage, body):
                                                     + ') ไม่ได้กราฟิกนี้ ติ๊กได้เฉพาะตอนยังไม่ส่ง']))
                 rs_event(stage, 'กราฟิก', did + (' (กำลังส่งอยู่: ภาพที่ออกเปลี่ยนในราว 10 วินาที)' if on_air else ''))
         finally:
-            for f in made + ([tmp] if tmp else []):
+            for f in made + ([tmp, gfx_raw(tmp)] if tmp else []):
                 f.unlink(missing_ok=True)
         if gone:
             for f in gfx_paths(stage, gone):
@@ -2740,6 +2791,8 @@ def logo_read(enc, proc, stage, fed):
         elif '[png @' in line or 'dec:png' in line:
             # a colour tag of the logo file (LOGO_COLOUR_TAGS), said on every spawn: drawn the same, so never
             # the first words of a failure that has another cause (a lost stage read would read as "the logo")
+            continue
+        elif logo_chatter(line):
             continue
         elif enc['fed_at'] and re.search(r'error while decoding|concealing \d+', line):
             # after the start, a broken picture coming IN: the read of the stage is falling behind
@@ -2994,7 +3047,7 @@ def save_logo_do(stage, body):
                     pass
     finally:
         if built:
-            built[2].unlink(missing_ok=True)
+            gfx_drop(built[2])
     return {**logo_view(stage), 'note': None if alpha else 'ไฟล์นี้ไม่มีพื้นโปร่งใส: โลโก้จะออกเป็นสี่เหลี่ยมทึบ',
             'ticked': ticked}
 
@@ -3017,7 +3070,7 @@ def logo_view(stage):
     if LOGO_GFX and not v['error'] and (v['has'] or gfx_paths(stage)[0].exists()):
         try:
             with RESTREAM_LOCK:     # (never between gfx_commit's two renames)
-                gfx_conf(stage)     # and the stage's drawn picture, the one that goes on air
+                gfx_conf(stage, quick=True)     # and the stage's drawn picture, the one that goes on air
                 v['error'] = gfx_stale(stage)
         except ClipError as e:
             v['error'] = str(e)
