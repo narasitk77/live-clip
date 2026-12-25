@@ -34,7 +34,7 @@ setenv() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else prin
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 setenv PUBLIC_HOST "$HOST"
 setenv SRT_PUBLIC_HOST "$HOST"
-setenv IMAGE_TAG sha-4b4ccd8   # /live: paste a YouTube link, pick channels, Go Live; a source that ended is no longer replayed for ever (17 Dec 2026)
+setenv IMAGE_TAG sha-c1cf678   # /live: cover picture, logo upload, simple graphics (LOGO_GFX stays 0 until measured on the VM); mobile page, full-frame graphics code (25 Dec 2026)
 setenv COMPOSE_FILE docker-compose.cloud.yml:docker-compose.rtmp.yml
 for v in MAIN_PUBLISH_PASS XSTAGE_PUBLISH_PASS RELAY_PUBLISH_PASS; do
   [ -n "$(val "$v")" ] || setenv "$v" "$(gen 32)"
