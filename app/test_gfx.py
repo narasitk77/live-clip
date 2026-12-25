@@ -93,6 +93,16 @@ if '-vf' in a and 'alphaextract' in a[a.index('-vf') + 1]:
     print('frame:0    pts:0       pts_time:0')
     print('lavfi.signalstats.YMIN=%d' % low)
     sys.exit(1 if fails_after else 0)
+if '-frames:v' in a and a[-3:-1] == ['-f', 'rawvideo']:
+    src = a[a.index('-i') + 1]
+    with open(d + '/renders', 'a') as f:
+        f.write(json.dumps({'kind': 'raw', 'argv': a}) + '\n')
+    if os.path.exists(d + '/rawfail'):
+        print('Error while filtering: Cannot allocate memory', file=sys.stderr)
+        sys.exit(1)
+    body = hashlib.sha256(open(src, 'rb').read()).digest()
+    open(a[-1], 'wb').write(body + bytes((1000 if os.path.exists(d + '/rawshort') else 1920 * 1080 * 5 // 2) - len(body)))
+    sys.exit(0)
 if '-frames:v' in a:
     ins = [(a[i + 1], a[i - 2:i] == ['-f', 'lavfi']) for i, x in enumerate(a) if x == '-i']
     files = [f for f, lavfi in ins if not lavfi]
@@ -199,7 +209,8 @@ def png(w=64, h=36, ctype=6, extra=b'', a=120, hole=False):
 
 def b64(raw): return base64.b64encode(raw).decode()
 def sha(x): return hashlib.sha256(x if isinstance(x, bytes) else Path(x).read_bytes()).hexdigest()
-def pic(stage): return app.GFX / f'{stage}.png'                       # the stage's drawn picture: what the encoder reads
+def pic(stage): return app.GFX / f'{stage}.png'                       # the stage's drawn picture
+def twin(stage): return app.GFX / f'{stage}.yuva'                     # its raw twin: what the encoder reads
 def rec(stage): return json.loads((app.GFX / f'{stage}.json').read_text())
 def ids(stage): return [x['id'] for x in rec(stage)['layers']]
 def lfile(stage, lid): return app.GFX / f'{stage}.{lid}.png'
@@ -294,15 +305,22 @@ def main():
     # ---- the commands, as measured (docs/gfx/loop_overlay.py's REF is the filter below). The picture is read again
     # and again, so it never ends: shortest=1 is what ends the encoder with the stage's read - and it is exactly what a
     # ONE-frame input must not get (the slate would be one frame long) ----
-    P = '/x/gfx/main.png'
-    full, plain = {'path': P, 'full': True, 'any': True, 'sha256': 'x'}, {'path': P, 'corner': 'tr', 'size': 12}
+    # On air the encoder reads the picture's raw twin (already yuva420p, BT.709 limited: nothing to decode or convert, which
+    # was two thirds of what the graphics cost on the VM), tagged as what it is; the slate, one frame, still reads the PNG.
+    P, R = '/x/gfx/main.png', '/x/gfx/main.yuva'
+    full, plain = {'path': P, 'raw': R, 'full': True, 'any': True, 'sha256': 'x'}, {'path': P, 'corner': 'tr', 'size': 12}
     fit = ('[0:v:0]split[base][ref];[1:v][ref]scale=w=rw:h=rh:force_original_aspect_ratio=decrease[lg];'
            '[base][lg]overlay=x=(W-w)/2:y=(H-h)/2')
-    assert app.logo_filter(full) == fit + '[v]' and app.logo_filter(full, live=True) == fit + ':shortest=1[v]', app.logo_filter(full, live=True)
+    tag = '[1:v]setparams=colorspace=bt709:range=tv[pic];'
+    live_fit = tag + fit.replace('[1:v][ref]', '[pic][ref]') + ':shortest=1[v]'
+    assert app.logo_filter(full) == fit + '[v]' and app.logo_filter(full, live=True) == live_fit, app.logo_filter(full, live=True)
     assert app.logo_filter(full, 'HEAD') == 'HEAD[base];[base][1:v]overlay=x=0:y=0[v]', app.logo_filter(full, 'HEAD')
-    assert app.logo_filter(full, 'HEAD', live=True) == 'HEAD[base];[base][1:v]overlay=x=0:y=0:shortest=1[v]'
-    loop = ['-f', 'image2', '-pattern_type', 'none', '-loop', '1', '-framerate', str(app.GFX_RATE), '-i', P]
+    # (the canvas tags the stage's picture too: with the twin alone tagged, ffmpeg converts the STAGE to match - measured)
+    assert app.logo_filter(full, 'HEAD', live=True) == f'HEAD,setparams=colorspace=bt709:range=tv[base];{tag}[base][pic]overlay=x=0:y=0:shortest=1[v]', app.logo_filter(full, 'HEAD', live=True)
+    loop = ['-f', 'image2', '-c:v', 'rawvideo', '-pixel_format', 'yuva420p', '-video_size', '1920x1080', '-chroma_sample_location', 'left',
+            '-pattern_type', 'none', '-loop', '1', '-framerate', str(app.GFX_RATE), '-i', R]
     assert app.logo_png_input(full) == loop and app.logo_png_input(plain) == ['-i', P], app.logo_png_input(full)
+    assert app.GFX_RAW_BYTES == 5184000 == 1920 * 1080 * 5 // 2 and app.gfx_raw(Path(P)) == Path(R) and app.gfx_raw(Path('/x/gfx/.main.ab12.png')) == Path('/x/gfx/.main.ab12.yuva')
 
     def swapped(cmd, flt, looping=True):
         """cmd (built for one logo file) with the looping picture as its second input and this filter: the ONLY two
@@ -312,11 +330,11 @@ def main():
         cmd[cmd.index('-filter_complex') + 1] = flt
         return cmd
     got = app.logo_cmd('main', full, Path('/x/feed'), 'srt')
-    assert got == swapped(app.logo_cmd('main', plain, Path('/x/feed'), 'srt'), fit + ':shortest=1[v]'), got
+    assert got == swapped(app.logo_cmd('main', plain, Path('/x/feed'), 'srt'), live_fit), got
     head, was = app.canvas_head(30), app.canvas_cmd('main', plain, Path('/x/enc-1'), 'srt', 30)
     sound = was[was.index('-filter_complex') + 1].split('[v]', 1)[1]
     got = app.canvas_cmd('main', full, Path('/x/enc-1'), 'srt', 30)
-    assert got == swapped(was, f'{head}[base];[base][1:v]overlay=x=0:y=0:shortest=1[v]{sound}'), got
+    assert got == swapped(was, f'{head},setparams=colorspace=bt709:range=tv[base];{tag}[base][pic]overlay=x=0:y=0:shortest=1[v]{sound}'), got
     was = app.canvas_slate_cmd(plain, 30, Path('/x/slate.ts'))
     sound = was[was.index('-filter_complex') + 1].split('[v]', 1)[1]
     got = app.canvas_slate_cmd(full, 30, Path('/x/slate.ts'))
@@ -342,6 +360,15 @@ def main():
     # what cuts the encoder on air: as before, and now also the reader of the picture saying it cannot open the file
     # (after that line it never reads the file again: what is on air would stay, every later save ignored)
     assert app.logo_dec_line('[in#1/image2 @ 0x55] Could not open file : /x.png')
+    # ... and the raw twin's decoder: a file cut short is "too small" at every read and no frame ever comes again (measured)
+    assert app.logo_dec_line('[rawvideo @ 0xffffa53d1a30] Packet too small (1000)')
+    assert app.logo_dec_line('[rawvideo @ 0x7f] Invalid buffer size, packet size 2592000 < expected frame_size 5184000')
+    # what an x86 swscale says once when the twin is converted for a stage that names no colour standard: no fault, so it
+    # neither cuts the encoder nor becomes the first words of a later failure (and nothing else of swscale's is hidden)
+    said = '[swscaler @ 0x7efd693f9580] [swscaler @ 0x7efd67856880] No accelerated colorspace conversion found from yuva420p to bgra.'
+    assert app.logo_chatter(said) and not app.logo_dec_line(said) and not app.logo_chatter('[swscaler @ 0x1] deprecated pixel format used')
+    assert not app.logo_chatter('[srt @ 0x9] Connection to the stage lost') and not app.logo_chatter('[rawvideo @ 0x1] Packet too small (1000)')
+    assert app.logo_dec_line('[vist#1:0/rawvideo @ 0x1] [dec:rawvideo @ 0x2] Error submitting packet to decoder: Invalid data found when processing input')
     assert not app.logo_dec_line('[png @ 0x5] unknown cHRM primaries') and not app.logo_dec_line('[png @ 0x5] nonzero cICP matrix')
     assert app.logo_dec_line('[png @ 0x5] 4 undecompressed bytes left in buffer')
     assert not app.logo_dec_line('[srt @ 0x9] Connection to the stage lost') and not app.logo_dec_line('[h264 @ 0x5] concealing 1200 DC errors')
@@ -355,19 +382,26 @@ def main():
     A = v['layers'][0]['id']
     assert v['layers'] == [{'id': A, 'name': 'แถบชื่อ', 'on': False, 'w': 64, 'h': 36, 'alpha': True, 'at': v['layers'][0]['at']}], v
     assert re.fullmatch('[0-9a-f]{32}', A) and (v['note'], v['on_air'], v['error'], v['max'], v['max_mb']) == (None, False, None, 8, 8), v
-    assert sorted(f.name for f in app.GFX.iterdir()) == sorted([f'main.{A}.png', f'main.{A}.thumb.png', 'main.json', 'main.png']), list(app.GFX.iterdir())
-    assert lfile('main', A).read_bytes() == raw_a and [r['kind'] for r in renders()[n:]] == ['thumb', 'compose'], renders()[n:]
+    assert sorted(f.name for f in app.GFX.iterdir()) == sorted([f'main.{A}.png', f'main.{A}.thumb.png', 'main.json', 'main.png', 'main.yuva']), list(app.GFX.iterdir())
+    assert lfile('main', A).read_bytes() == raw_a and [r['kind'] for r in renders()[n:]] == ['thumb', 'compose', 'raw'], renders()[n:]
+    # the picture's raw twin: made from the picture just drawn and checked, the size the encoder is told, named by the record
+    made = renders()[-1]['argv']
+    assert made[made.index('-i') + 1].endswith('.png') and made[made.index('-vf') + 1] == 'scale=out_color_matrix=bt709:out_range=tv,format=yuva420p' \
+        and made[-3:-1] == ['-f', 'rawvideo'] and made[made.index('-loglevel') + 1] == 'warning', made
+    assert twin('main').stat().st_size == 5184000 and twin('main').read_bytes()[:32] == hashlib.sha256(pic('main').read_bytes()).digest()
+    assert rec('main')['raw'] == sha(twin('main')), rec('main')
     assert composed()[-1][:-1] == app.gfx_compose_cmd(None, [], 'x')[len(app.LOGO_FFMPEG):-1], 'the save draws with the ONE command'
     empty = sha(pic('main'))        # (a picture is there from the first save on: nothing on it yet)
     assert rec('main')['of'] == [None, []] and v['rev'] == empty[:12], (rec('main'), v)
     cfg = app.gfx_conf('main')      # what the encoder is handed: that picture, laid over the whole frame, nothing on it yet
-    assert (cfg['path'], cfg['full'], cfg['any'], cfg['sha256']) == (str(pic('main')), True, False, empty), cfg
+    assert (cfg['path'], cfg['raw'], cfg['full'], cfg['any'], cfg['sha256']) == (str(pic('main')), str(twin('main')), True, False, empty), cfg
 
     # ---- ticked on: the picture is another one, and its record says what it was drawn from ----
     rev = app.GFX_REV.get('main', 0)
     v = tick('main', A)
     one = sha(pic('main'))
     assert one != empty and v['rev'] == one[:12] and v['layers'][0]['on'] is True and v['on_air'] is False, v
+    assert rec('main')['raw'] == sha(twin('main')) and twin('main').read_bytes()[:32] == hashlib.sha256(pic('main').read_bytes()).digest(), 'the twin moves with the picture'
     assert rec('main')['of'] == [None, [[A, sha(raw_a)]]] and rec('main')['sha256'] == one, rec('main')
     cfg = app.logo_conf('main')
     assert (cfg['path'], cfg['full'], cfg['any'], cfg['sha256']) == (str(pic('main')), True, True, one) and cfg == app.gfx_conf('main'), cfg
@@ -605,7 +639,7 @@ def main():
     n = len(renders())
     v = app.save_logo('lg', {'corner': 'tr', 'size': 12, 'data': b64(logo)})
     assert v['has'] and v['error'] is None and (v['corner'], v['size'], v['w'], v['h'], v['note']) == ('tr', 12, 40, 20, None), v
-    assert [r['kind'] for r in renders()[n:]] == ['preview', 'compose'] and (app.LOGOS / 'lg.png').read_bytes() == logo, renders()[n:]
+    assert [r['kind'] for r in renders()[n:]] == ['preview', 'compose', 'raw'] and (app.LOGOS / 'lg.png').read_bytes() == logo, renders()[n:]
     p1 = sha(pic('lg'))
     assert rec('lg')['of'] == [[sha(logo), 'tr', 12], []] and rec('lg')['layers'] == [] and app.logo_conf('lg')['any'], rec('lg')
     v = app.save_logo('lg', {'corner': 'bl', 'size': 20})       # the corner and the size alone: drawn again
@@ -652,7 +686,7 @@ def main():
     assert not list(app.GFX.glob('abad.*')) and 'ยังไม่ถูกวาด' in admit('abad'), 'no picture drawn from a logo nobody uploaded'
     after = disk()
     assert {k: x for k, x in after.items() if not k.startswith('gfx/zold.')} == before, 'every other stage was in line: untouched'
-    assert [r['kind'] for r in renders()[n:]] == ['compose'], f'one stage needed its picture, {len(renders()) - n} were drawn'
+    assert [r['kind'] for r in renders()[n:]] == ['compose', 'raw'], f'one stage needed its picture, {len(renders()) - n} were drawn'
     n = len(renders())
     assert app.gfx_sync('zold') is False and app.gfx_sync('main') is False and len(renders()) == n, 'in line: no work'
     assert app.gfx_sync('void') is False and len(renders()) == n and not list(app.GFX.glob('void.*')), 'nothing saved: nothing made'
@@ -914,11 +948,18 @@ def main():
     assert len(lcalls('air')) == 1, f'{len(lcalls("air"))} encoders for one stage'
     e = lcalls('air')[0]['argv']
     given = e[e.index('-i', e.index('image2')) + 1]
-    assert given == str(pic('air')) and e == app.logo_cmd('air', app.gfx_conf('air'), Path(e[-1]).parent, 'srt')[len(app.LOGO_FFMPEG):], e
+    assert given == str(twin('air')) and e == app.logo_cmd('air', app.gfx_conf('air'), Path(e[-1]).parent, 'srt')[len(app.LOGO_FFMPEG):], e
     for key in ('k-yt', 'k-fb'):
         assert calls(key)[0][calls(key)[0].index('-i') + 1] == e[-1], calls(key)[0]
     proc = app.LOGO_RUN['air']['proc']
     assert proc.pid == lcalls('air')[0]['pid']
+
+    def onair():
+        """The picture on air, by the file the encoder was given: the raw twin of the drawn picture, as the record names it."""
+        raw = Path(given).read_bytes()
+        assert len(raw) == 5184000 and raw[:32] == hashlib.sha256(pic('air').read_bytes()).digest() and sha(raw) == rec('air')['raw'], \
+            'the file the encoder reads is not the twin of the picture the record names'
+        return sha(pic('air'))
 
     def same(p, spawns):
         """Still that encoder process, and no push was reconnected: (why not) or ''."""
@@ -930,9 +971,9 @@ def main():
                                ('a channel is not sending', all(view('air', x)['status'] == 'streaming' for x in (a, b, c)))) if not ok]
         return ', '.join(bad)
 
-    was, t0 = sha(given), time.time()
+    was, t0 = onair(), time.time()
     v = tick('air', B)
-    now = sha(given)
+    now = onair()
     assert v['on_air'] is True and now != was and now == app.gfx_conf('air')['sha256'] and v['rev'] == now[:12], (v, was, now)
     # the channel that does not carry the tick never gets the picture: said, by name - and only it, not the two that do
     assert 'Partner (clean)' in (v['note'] or '') and 'YouTube' not in v['note'] and 'Facebook' not in v['note'], v
@@ -941,17 +982,17 @@ def main():
     assert same(proc, 1) == '', same(proc, 1)
     # an upload on air changes nothing that is sent, and says so (on_air false: the page does not announce a change)
     v = app.save_gfx('air', {'data': b64(good), 'name': 'ยังไม่เปิด'})
-    assert v['on_air'] is False and sha(given) == now and same(proc, 1) == '', v
+    assert v['on_air'] is False and onair() == now and same(proc, 1) == '', v
     assert v['note'] is None, 'nothing that is sent changed: no word about the channel that is not ticked either'
     v = app.save_gfx('air', {'id': v['layers'][-1]['id'], 'remove': True})
-    assert v['on_air'] is False and sha(given) == now
+    assert v['on_air'] is False and onair() == now
     # the logo too (with the flag off it is locked from Start to Stop - test_logo.py): saved and removed on air
     assert 'air' in app.LOGO_RUN and sum(st == 'air' and r['logo'] for (st, _), r in app.RESTREAM_RUN.items()) == 2
     v = app.save_logo('air', {'corner': 'tr', 'size': 12, 'data': b64(logo)})
     assert v['has'] and v['error'] is None and v['enc']['status'] == 'streaming' and rec('air')['of'][0] == [sha(logo), 'tr', 12], v
-    assert sha(given) not in (was, now) and sha(given) == app.gfx_conf('air')['sha256'] and same(proc, 1) == '', same(proc, 1)
+    assert onair() not in (was, now) and onair() == app.gfx_conf('air')['sha256'] and same(proc, 1) == '', same(proc, 1)
     v = app.save_logo('air', {'remove': True})
-    assert not v['has'] and v['note'] is None and sha(given) == now and same(proc, 1) == '', (v, same(proc, 1))
+    assert not v['has'] and v['note'] is None and onair() == now and same(proc, 1) == '', (v, same(proc, 1))
     # everything unticked on air: the channels go on with an empty picture (their encoder is asked nothing), nothing
     # new starts on it - and when that encoder dies its successor is started on the same empty picture, not refused
     tick('air', A, False)
@@ -967,7 +1008,7 @@ def main():
     assert proc2 is not proc and proc.poll() is not None and proc2.pid == lcalls('air')[1]['pid'] and e2[-1] != e[-1]
     assert e2[e2.index('-i', e2.index('image2')) + 1] == given and calls('k-yt')[1][calls('k-yt')[1].index('-i') + 1] == e2[-1], e2
     v = tick('air', A)
-    assert v['on_air'] is True and sha(given) == app.gfx_conf('air')['sha256'] and same(proc2, 2) == '', (v, same(proc2, 2))
+    assert v['on_air'] is True and onair() == app.gfx_conf('air')['sha256'] and same(proc2, 2) == '', (v, same(proc2, 2))
     # a save that stopped half way (the logo's files swapped, the picture not redrawn) while channels are sending: the page says
     # so, a new start is refused and a restart's resume is not - and nothing that is sending is touched. The next save heals it
     old_logo('air', png(w=48, h=24, extra=b'half a save'))
@@ -1436,6 +1477,42 @@ sys.exit(1 if os.path.exists(d + '/probe-fails') else 0)
     code, got = post(tick_url, {**pin, 'on': True})
     assert code == 200 and got['logo'] is True and view('web', did)['logo'] is True, (code, got)
     srv.shutdown()
+
+    # ---- the raw twin (the file the encoder reads) is part of the picture: lost, cut short or changed is said, never read ----
+    T = app.save_gfx('tw', {'data': b64(png(extra=b'twin')), 'name': 'twin', 'on': True})['layers'][0]['id']
+    WORD = 'ฉบับที่ตัวใส่โลโก้อ่าน'
+    assert admit('tw') == '' and stage_view('tw')['logo']['error'] is None and rec('tw')['raw'] == sha(twin('tw'))
+    good_twin = twin('tw').read_bytes()
+    # changed on disk at the same size: the page's quick look hashes nothing and passes; a start reads it all and does not
+    twin('tw').write_bytes(bytes(5184000))
+    assert app.gfx_conf('tw', quick=True)['raw'] == str(twin('tw')) and WORD in refused(lambda: app.logo_conf('tw'), ClipError) and WORD in admit('tw')
+    # cut short, or gone: the page says so too
+    for spoil in (lambda: twin('tw').write_bytes(good_twin[:1000]), lambda: twin('tw').unlink()):
+        spoil()
+        assert WORD in (stage_view('tw')['logo']['error'] or '') and WORD in admit('tw'), stage_view('tw')['logo']
+    # a record from before the twin existed (no file, no "raw" in it): the start-up pass draws it, once
+    old = rec('tw')
+    del old['raw']
+    (app.GFX / 'tw.json').write_text(json.dumps(old))
+    # ... and a file of the right size beside a record that names none (a save on an older build leaves the old twin
+    # there) is not a twin: the page says so as a start does, it does not pass on its size
+    twin('tw').write_bytes(good_twin)
+    assert WORD in (stage_view('tw')['logo']['error'] or '') and WORD in admit('tw') and WORD in refused(lambda: app.gfx_conf('tw', quick=True), ClipError)
+    twin('tw').unlink()
+    n = len(renders())
+    assert app.gfx_sync('tw') is True and [x['kind'] for x in renders()[n:]] == ['compose', 'raw'] and twin('tw').read_bytes() == good_twin
+    assert rec('tw')['raw'] == sha(good_twin) and admit('tw') == '' and stage_view('tw')['logo']['error'] is None and app.gfx_sync('tw') is False
+    # the twin cannot be made, or comes out short (the encoder stalls on a short one): the save is refused whole -
+    # picture, twin and record as they were, nothing temporary left
+    before = disk()
+    for flag, word in (('rawfail', 'แปลงภาพกราฟิกให้ตัวใส่โลโก้'), ('rawshort', 'ผิดขนาด (1000 ไบต์)')):
+        (tmp / flag).touch()
+        try:
+            assert word in refused(lambda: tick('tw', T, False), BadRequest), flag
+        finally:
+            (tmp / flag).unlink()
+        assert disk() == before and not list(app.GFX.glob('.*')), f'{flag}: something changed or was left behind'
+    assert tick('tw', T, False)['layers'][0]['on'] is False and rec('tw')['raw'] == sha(twin('tw')) != sha(good_twin)
 
     assert not list(app.LOGOS.rglob('.*')), f'a temporary file was left behind: {list(app.LOGOS.rglob(".*"))}'
 
